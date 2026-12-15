@@ -1,0 +1,11 @@
+# Rust / Cargo
+/target/
+
+# macOS / Windows OS files
+.DS_Store
+Thumbs.db
+
+# Crash recovery & local runtime data
+/recovery/
+*.wal
+*.vstpreset.tmp

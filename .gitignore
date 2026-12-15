@@ -6,6 +6,7 @@
 Thumbs.db
 
 # Crash recovery & local runtime data
+/recordings/
 /recovery/
 *.wal
 *.vstpreset.tmp

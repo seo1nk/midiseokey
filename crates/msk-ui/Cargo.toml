@@ -1,0 +1,30 @@
+[package]
+name = "msk-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "gpui 0.3 desktop UI, high-FPS PianoVisualizerElement, ControlWindowView, and zero-UI OBS ViewOnlyWindowView for midiseokey."
+
+[dependencies]
+async-channel.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+msk-audio.workspace = true
+msk-core.workspace = true
+msk-midi.workspace = true
+msk-plugin.workspace = true
+msk-scene.workspace = true
+raw-window-handle.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSObject", "NSProcessInfo", "NSString"] }
+
+[lints]
+workspace = true

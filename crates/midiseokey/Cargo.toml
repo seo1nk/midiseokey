@@ -1,0 +1,24 @@
+[package]
+name = "midiseokey"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ultra-lightweight studio-grade MIDI player, recorder, plugin host, and OBS piano visualizer."
+
+[[bin]]
+name = "midiseokey"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+msk-audio.workspace = true
+msk-core.workspace = true
+msk-midi.workspace = true
+msk-plugin.workspace = true
+msk-scene.workspace = true
+msk-ui.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

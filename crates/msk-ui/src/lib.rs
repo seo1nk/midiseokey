@@ -1,0 +1,82 @@
+//! `gpui` 0.3 user interface, high-FPS GPU visualizer, and zero-UI OBS ViewOnly window for `midiseokey`.
+//!
+//! Provides:
+//! - [`AppController`]: central `gpui` entity wiring `msk-audio`, `msk-midi`, `msk-plugin`, and `msk-scene`
+//! - [`piano_visualizer_element`]: batched `canvas` / `paint_quad` / `paint_drop_shadows` /
+//!   `paint_inset_shadows` renderer with 0% GPU idle scheduling
+//! - [`ControlWindowView`]: sleek studio dark control window with minimap seekbar, FX rack, PDC warning,
+//!   velocity curves, themes, and OBS presets
+//! - [`ViewOnlyWindowView`]: separated zero-UI transparent OBS capture window with macOS
+//!   `NSWindow.setHasShadow(false)` and `NSProcessInfo` App Nap guards
+//! - [`launch_gui_app`]: top-level GUI startup entry point
+
+pub mod controller;
+pub mod control_view;
+pub mod error;
+pub mod macos_window;
+pub mod view_only;
+pub mod visualizer;
+
+pub use control_view::ControlWindowView;
+pub use controller::{
+    AppController, CrashRecoveryInfo, DEFAULT_KEYBOARD_HEIGHT_RATIO, InstrumentSelection,
+    MINIMAP_BUCKET_COUNT, PLAYBACK_SPEED_PRESETS, RECORDINGS_DIR, ViewOnlyPreset,
+    WAL_RECOVERY_PATH, format_time_us, init_controller, pc_key_to_midi_pitch,
+};
+pub use error::UiError;
+pub use macos_window::{AppNapGuard, configure_transparent_obs_window};
+pub use view_only::ViewOnlyWindowView;
+pub use visualizer::{paint_visualizer_scene, piano_visualizer_element};
+
+use gpui::{
+    App, AppContext as _, Bounds, QuitMode, SharedString, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
+};
+use gpui_platform::application;
+use std::path::PathBuf;
+
+/// Launches the `gpui` 0.3 desktop application, optionally loading `initial_midi_path` on startup.
+pub fn launch_gui_app(initial_midi_path: Option<PathBuf>) {
+    application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            let controller = match init_controller(initial_midi_path, cx) {
+                Ok(ctrl) => ctrl,
+                Err(err) => {
+                    eprintln!("midiseokey failed to initialize controller: {err}");
+                    cx.quit();
+                    return;
+                }
+            };
+
+            let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("midiseokey — Studio Piano Visualizer")),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                window_min_size: Some(size(px(960.0), px(580.0))),
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            };
+
+            let opening = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| ControlWindowView::new(controller.clone(), window, cx))
+            });
+            cx.spawn(async move |_cx| {
+                if let Err(err) = opening.await {
+                    eprintln!("midiseokey failed to open main window: {err}");
+                }
+            })
+            .detach();
+
+            cx.activate(true);
+        });
+}

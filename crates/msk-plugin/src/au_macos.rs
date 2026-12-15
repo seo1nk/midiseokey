@@ -379,13 +379,12 @@ unsafe extern "C" fn au_effect_input_callback(
         let byte_size = (frames * size_of::<f32>()) as u32;
         let num_bufs = (list.number_buffers as usize).min(2);
 
-        for ch in 0..num_bufs {
+        for (ch, buf) in list.buffers.iter_mut().take(num_bufs).enumerate() {
             let src = if ch == 0 {
                 scratch.left.as_mut_ptr()
             } else {
                 scratch.right.as_mut_ptr()
             };
-            let buf = &mut list.buffers[ch];
             buf.number_channels = 1;
             buf.data_byte_size = byte_size;
             if buf.data.is_null() {

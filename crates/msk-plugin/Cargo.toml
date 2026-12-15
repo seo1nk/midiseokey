@@ -1,0 +1,18 @@
+[package]
+name = "msk-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Plugin host abstraction, quarantine scanner/cache, VST3 lock-free parameter bridge, built-in grand piano & reverb, SoundFont (rustysynth), and macOS AudioUnit v2 FFI host."
+
+[dependencies]
+msk-core.workspace = true
+rtrb.workspace = true
+rustysynth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

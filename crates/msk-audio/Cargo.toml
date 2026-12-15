@@ -1,0 +1,20 @@
+[package]
+name = "msk-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lock-free real-time audio engine for midiseokey: FTZ/DAZ guard, sub-block slicer, non-destructive SlotArena, TripleBuffer velocity curves, sample-accurate SMF scheduler, atomic telemetry, and cpal + CoreAudio latency output."
+
+[dependencies]
+cpal.workspace = true
+msk-core.workspace = true
+msk-midi.workspace = true
+msk-plugin.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+triple_buffer.workspace = true
+
+[lints]
+workspace = true

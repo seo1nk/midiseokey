@@ -1,0 +1,665 @@
+//! Sample-accurate SMF playback scheduler and zero-delay live MIDI event dispatcher.
+//!
+//! Responsibilities:
+//! - Live MIDI events from `midir` are processed through [`Cc88StateMachine`] and the latest
+//!   [`RtVelocityCurve`], tracked in `live_active_voices`, and emitted at **`sample_offset = 0`**
+//!   (zero artificial delay for performers per `docs/architecture.md` §5.2).
+//! - SMF playback events are scheduled with sample-accurate `sample_offset` (`0..frames`),
+//!   supporting variable playback speed (`0.25x..=2.0x`), Seek, and mid-block A-B loop wrap-around.
+//! - Seek and A-B loop wrap-around silence ONLY active voices tracked in [`ActiveVoiceBitset`]
+//!   and restore controller state (`CC64`/`CC66`/`CC67`/`PitchBend`/`ProgramChange`) computed from
+//!   [`MidiStateChaseIndex`] with **zero heap allocation on the real-time audio thread**.
+
+use crate::error::AudioError;
+use crate::velocity_bridge::RtVelocityCurve;
+use msk_core::{
+    Cc88StateMachine, ParsedMidiMessage, ResolvedMidiEvent, TempoMap, TimestampedMidiEvent,
+};
+use msk_midi::{AbLoopRange, ActiveVoiceBitset, LoadedSmf, MidiStateChaseIndex};
+use msk_plugin::{PluginEventKind, SampleAccurateEvent};
+use std::sync::Arc;
+
+/// Pre-built SMF playback payload prepared off the audio thread so loading never allocates on RT.
+#[derive(Debug, Clone)]
+pub struct PreparedSmfPlayback {
+    /// Immutable parsed SMF song.
+    pub smf: Arc<LoadedSmf>,
+    /// Pre-indexed O(log N) MIDI State Chase table for this SMF.
+    pub chase_index: Arc<MidiStateChaseIndex>,
+}
+
+impl PreparedSmfPlayback {
+    /// Prepares a [`LoadedSmf`] together with its [`MidiStateChaseIndex`] on a non-RT thread.
+    #[must_use]
+    pub fn from_smf(smf: Arc<LoadedSmf>) -> Self {
+        let chase_index = Arc::new(MidiStateChaseIndex::from_smf(&smf));
+        Self { smf, chase_index }
+    }
+}
+
+/// Pre-computed seek payload built off the audio thread using [`MidiStateChaseIndex`].
+#[derive(Debug, Clone)]
+pub struct PreparedSeek {
+    /// Target song position in microseconds.
+    pub target_us: u64,
+    /// First event index in `LoadedSmf::events` with `time_us >= target_us`.
+    pub event_cursor: usize,
+    /// Pre-computed MIDI controller restoration events (`CC64`/`CC66`/`CC67`/`PitchBend`/etc.).
+    pub chase_events: Vec<TimestampedMidiEvent>,
+}
+
+impl PreparedSeek {
+    /// Computes a [`PreparedSeek`] using [`MidiStateChaseIndex::build_seek_transition`] off-RT.
+    #[must_use]
+    pub fn compute(playback: &PreparedSmfPlayback, target_us: u64) -> Self {
+        let clamped_us = target_us.min(playback.smf.duration_us);
+        let event_cursor = playback
+            .smf
+            .events
+            .partition_point(|ev| ev.time_us < clamped_us);
+        let mut empty_voices = ActiveVoiceBitset::new();
+        let transition =
+            playback
+                .chase_index
+                .build_seek_transition(&mut empty_voices, clamped_us, clamped_us);
+        Self {
+            target_us: clamped_us,
+            event_cursor,
+            chase_events: transition.chase_events,
+        }
+    }
+}
+
+/// Pre-computed A-B loop configuration with cached loop-start MIDI State Chase events.
+///
+/// Precomputing `loop_start_chase_events` off-RT guarantees that mid-block `B -> A` wrap-arounds
+/// on the audio thread perform **zero heap allocations** while restoring exact `MidiStateChaseIndex` state!
+#[derive(Debug, Clone)]
+pub struct PreparedAbLoop {
+    /// Validated A-B loop microsecond range (`start_us < end_us`).
+    pub range: AbLoopRange,
+    /// Event cursor corresponding to `range.start_us`.
+    pub start_cursor: usize,
+    /// Pre-computed MIDI controller restoration events at `range.start_us`.
+    pub loop_start_chase_events: Vec<TimestampedMidiEvent>,
+}
+
+impl PreparedAbLoop {
+    /// Builds a [`PreparedAbLoop`] off-RT from `playback` and `range`.
+    #[must_use]
+    pub fn compute(playback: &PreparedSmfPlayback, range: AbLoopRange) -> Self {
+        let start_cursor = playback
+            .smf
+            .events
+            .partition_point(|ev| ev.time_us < range.start_us);
+        let mut empty_voices = ActiveVoiceBitset::new();
+        let transition = playback.chase_index.build_seek_transition(
+            &mut empty_voices,
+            range.start_us,
+            range.start_us,
+        );
+        Self {
+            range,
+            start_cursor,
+            loop_start_chase_events: transition.chase_events,
+        }
+    }
+}
+
+/// Real-time sample-accurate scheduler combining zero-delay live MIDI input and SMF playback.
+pub struct SampleAccurateScheduler {
+    playback: Option<Box<PreparedSmfPlayback>>,
+    ab_loop: Option<Box<PreparedAbLoop>>,
+    is_playing: bool,
+    playback_speed: f64,
+    song_pos_us: f64,
+    event_cursor: usize,
+
+    live_cc88: Cc88StateMachine,
+    smf_cc88: Cc88StateMachine,
+    live_active_voices: ActiveVoiceBitset,
+    smf_active_voices: ActiveVoiceBitset,
+}
+
+impl Default for SampleAccurateScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SampleAccurateScheduler {
+    /// Creates an idle scheduler with no loaded SMF.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            playback: None,
+            ab_loop: None,
+            is_playing: false,
+            playback_speed: 1.0,
+            song_pos_us: 0.0,
+            event_cursor: 0,
+            live_cc88: Cc88StateMachine::new(),
+            smf_cc88: Cc88StateMachine::new(),
+            live_active_voices: ActiveVoiceBitset::new(),
+            smf_active_voices: ActiveVoiceBitset::new(),
+        }
+    }
+
+    /// Installs a newly prepared SMF playback object, returning any previous one for off-RT disposal.
+    pub fn load_smf(
+        &mut self,
+        playback: Box<PreparedSmfPlayback>,
+    ) -> (Option<Box<PreparedSmfPlayback>>, Option<Box<PreparedAbLoop>>) {
+        let old_smf = self.playback.replace(playback);
+        let old_ab = self.ab_loop.take();
+        self.is_playing = false;
+        self.song_pos_us = 0.0;
+        self.event_cursor = 0;
+        self.smf_cc88.reset();
+        self.smf_active_voices.clear();
+        (old_smf, old_ab)
+    }
+
+    /// Sets playing state. When pausing, caller may pass an output buffer to emit active NoteOffs.
+    pub fn set_playing(&mut self, playing: bool, out_events: &mut Vec<SampleAccurateEvent>) {
+        if self.is_playing && !playing {
+            // Release active SMF notes cleanly on pause without hard-cutting reverb tails.
+            emit_active_voice_note_offs(&mut self.smf_active_voices, 0, out_events);
+        }
+        self.is_playing = playing;
+    }
+
+    /// Updates playback speed multiplier (`0.25..=2.0`).
+    pub fn set_playback_speed(&mut self, speed: f64) -> Result<(), AudioError> {
+        let validated = TempoMap::validate_speed(speed)?;
+        self.playback_speed = validated;
+        Ok(())
+    }
+
+    /// Installs or clears a pre-computed A-B loop, returning any previous one for off-RT disposal.
+    pub fn set_ab_loop(
+        &mut self,
+        ab_loop: Option<Box<PreparedAbLoop>>,
+    ) -> Option<Box<PreparedAbLoop>> {
+        let prev = self.ab_loop.take();
+        self.ab_loop = ab_loop;
+        prev
+    }
+
+    /// Executes a click-free Seek on the audio thread with ZERO heap allocation:
+    /// 1. Emits `NoteOff` only for voices currently sounding in `smf_active_voices` (`sample_offset = 0`).
+    /// 2. Replays precomputed controller chase events from `MidiStateChaseIndex` (`sample_offset = 0`).
+    /// 3. Moves `song_pos_us` and `event_cursor` to `seek.target_us`.
+    pub fn apply_prepared_seek(
+        &mut self,
+        seek: &PreparedSeek,
+        out_events: &mut Vec<SampleAccurateEvent>,
+    ) {
+        emit_active_voice_note_offs(&mut self.smf_active_voices, 0, out_events);
+        self.smf_cc88.reset();
+        for &ev in &seek.chase_events {
+            if let Some(plugin_ev) = convert_non_note_chase_event(ev, 0)
+                && out_events.len() < out_events.capacity()
+            {
+                out_events.push(plugin_ev);
+            }
+        }
+        self.song_pos_us = seek.target_us as f64;
+        self.event_cursor = seek.event_cursor;
+    }
+
+    /// Resets live and SMF voice bitsets and CA-031 state machines (called on emergency Panic).
+    pub fn reset_panic(&mut self) {
+        self.live_cc88.reset();
+        self.smf_cc88.reset();
+        self.live_active_voices.clear();
+        self.smf_active_voices.clear();
+        self.is_playing = false;
+    }
+
+    /// Returns current SMF song position in microseconds.
+    #[inline]
+    #[must_use]
+    pub fn song_position_us(&self) -> u64 {
+        self.song_pos_us.round().max(0.0) as u64
+    }
+
+    /// Returns whether SMF transport is actively playing.
+    #[inline]
+    #[must_use]
+    pub const fn is_playing(&self) -> bool {
+        self.is_playing
+    }
+
+    /// Returns the active musical tempo in BPM at the current song position (or `120.0` if none).
+    #[must_use]
+    pub fn current_tempo_bpm(&self) -> f64 {
+        let Some(pb) = self.playback.as_ref() else {
+            return 120.0;
+        };
+        let tick = pb.smf.tempo_map.us_to_tick(self.song_position_us());
+        pb.smf.tempo_map.bpm_at_tick(tick) * self.playback_speed
+    }
+
+    /// Returns the currently held SMF physical voice bitset.
+    #[inline]
+    #[must_use]
+    pub const fn smf_active_voices(&self) -> ActiveVoiceBitset {
+        self.smf_active_voices
+    }
+
+    /// Returns the currently held live physical voice bitset.
+    #[inline]
+    #[must_use]
+    pub const fn live_active_voices(&self) -> ActiveVoiceBitset {
+        self.live_active_voices
+    }
+
+    /// Converts a live hardware MIDI event into a [`SampleAccurateEvent`] pinned at
+    /// **`sample_offset = 0`** (immediate zero-delay performer monitoring), applying CA-031
+    /// `CC88` resolution and the latest [`RtVelocityCurve`].
+    #[inline]
+    pub fn push_live_event(
+        &mut self,
+        event: TimestampedMidiEvent,
+        velocity_curve: &RtVelocityCurve,
+        out_events: &mut Vec<SampleAccurateEvent>,
+    ) {
+        if let Some(ev) = translate_midi_event(
+            event,
+            0,
+            &mut self.live_cc88,
+            &mut self.live_active_voices,
+            velocity_curve,
+        ) && out_events.len() < out_events.capacity()
+        {
+            out_events.push(ev);
+        }
+    }
+
+    /// Advances the SMF timeline by `block_frames` at `sample_rate` Hz, emitting sample-accurate
+    /// events (`0..block_frames`) into `out_events` with **zero heap allocation**.
+    ///
+    /// Handles exact mid-block A-B loop wrap-around with `ActiveVoiceBitset` silencing and
+    /// `MidiStateChaseIndex` controller restoration.
+    pub fn advance_smf_block(
+        &mut self,
+        block_frames: usize,
+        sample_rate: u32,
+        velocity_curve: &RtVelocityCurve,
+        out_events: &mut Vec<SampleAccurateEvent>,
+    ) {
+        if !self.is_playing || block_frames == 0 || sample_rate == 0 {
+            return;
+        }
+        if self.playback.is_none() {
+            return;
+        }
+
+        let us_per_sample = (1_000_000.0 / f64::from(sample_rate)) * self.playback_speed;
+        let mut frame_cursor = 0_usize;
+
+        while frame_cursor < block_frames {
+            let remaining_frames = block_frames - frame_cursor;
+            let block_start_us = self.song_pos_us;
+            let block_end_us = block_start_us + (remaining_frames as f64) * us_per_sample;
+
+            // Check whether an enabled A-B loop wraps before `block_end_us`.
+            let wrap_info = self.ab_loop.as_ref().and_then(|ab| {
+                if ab.range.enabled && block_end_us >= ab.range.end_us as f64 {
+                    Some((ab.range.start_us, ab.range.end_us, ab.start_cursor))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((loop_a_us, loop_b_us, start_cursor)) = wrap_info {
+                let delta_to_b_us = ((loop_b_us as f64) - block_start_us).max(0.0);
+                let frames_to_b = ((delta_to_b_us / us_per_sample).floor() as usize)
+                    .min(remaining_frames);
+                let wrap_sample_offset = (frame_cursor + frames_to_b).min(block_frames - 1) as u32;
+
+                // 1. Dispatch events strictly before loop end B.
+                self.dispatch_smf_window(
+                    block_start_us,
+                    loop_b_us as f64,
+                    frame_cursor,
+                    block_frames,
+                    us_per_sample,
+                    velocity_curve,
+                    out_events,
+                );
+
+                // 2. At exact wrap offset, silence ONLY active SMF voices & replay chased CCs at A.
+                emit_active_voice_note_offs(
+                    &mut self.smf_active_voices,
+                    wrap_sample_offset,
+                    out_events,
+                );
+                self.smf_cc88.reset();
+                if let Some(ab) = self.ab_loop.as_ref() {
+                    for &ev in &ab.loop_start_chase_events {
+                        if let Some(pe) = convert_non_note_chase_event(ev, wrap_sample_offset)
+                            && out_events.len() < out_events.capacity()
+                        {
+                            out_events.push(pe);
+                        }
+                    }
+                }
+
+                // 3. Jump timeline to A and continue consuming the remainder of this audio block!
+                self.song_pos_us = loop_a_us as f64;
+                self.event_cursor = start_cursor;
+                if frames_to_b == 0 {
+                    // Guard against degenerate zero-length advance; still advance at least 1 frame
+                    // after jumping to A so the loop always terminates cleanly.
+                    let rest_frames = remaining_frames;
+                    let rest_end_us = self.song_pos_us + (rest_frames as f64) * us_per_sample;
+                    self.dispatch_smf_window(
+                        self.song_pos_us,
+                        rest_end_us,
+                        frame_cursor,
+                        block_frames,
+                        us_per_sample,
+                        velocity_curve,
+                        out_events,
+                    );
+                    self.song_pos_us = rest_end_us;
+                    break;
+                }
+                frame_cursor += frames_to_b;
+            } else {
+                // Normal non-wrapping advance through this block.
+                self.dispatch_smf_window(
+                    block_start_us,
+                    block_end_us,
+                    frame_cursor,
+                    block_frames,
+                    us_per_sample,
+                    velocity_curve,
+                    out_events,
+                );
+                self.song_pos_us = block_end_us;
+                let duration_us = self
+                    .playback
+                    .as_ref()
+                    .map_or(0, |pb| pb.smf.duration_us);
+                let total_events = self
+                    .playback
+                    .as_ref()
+                    .map_or(0, |pb| pb.smf.events.len());
+                if self.event_cursor >= total_events && self.song_pos_us >= duration_us as f64 {
+                    // Song reached natural end: release any lingering notes and stop transport.
+                    let end_off = (block_frames - 1) as u32;
+                    emit_active_voice_note_offs(&mut self.smf_active_voices, end_off, out_events);
+                    self.is_playing = false;
+                }
+                break;
+            }
+        }
+
+        // Preserve non-decreasing sample_offset ordering across merged live + SMF events.
+        // In-place insertion sort is O(N) for already-nearly-sorted buffers and 100% zero-alloc!
+        insertion_sort_by_offset(out_events);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_smf_window(
+        &mut self,
+        window_start_us: f64,
+        window_end_us: f64,
+        frame_base: usize,
+        total_block_frames: usize,
+        us_per_sample: f64,
+        velocity_curve: &RtVelocityCurve,
+        out_events: &mut Vec<SampleAccurateEvent>,
+    ) {
+        let Some(pb) = self.playback.as_ref() else {
+            return;
+        };
+        let events = &pb.smf.events;
+
+        while self.event_cursor < events.len() {
+            let ev = events[self.event_cursor];
+            let ev_us = ev.time_us as f64;
+            if ev_us >= window_end_us {
+                break;
+            }
+            let rel_us = (ev_us - window_start_us).max(0.0);
+            let rel_frame = (rel_us / us_per_sample).round() as usize;
+            let sample_offset = (frame_base + rel_frame).min(total_block_frames - 1) as u32;
+
+            if let Some(plugin_ev) = translate_midi_event(
+                ev.event,
+                sample_offset,
+                &mut self.smf_cc88,
+                &mut self.smf_active_voices,
+                velocity_curve,
+            ) && out_events.len() < out_events.capacity()
+            {
+                out_events.push(plugin_ev);
+            }
+            self.event_cursor += 1;
+        }
+    }
+}
+
+/// Zero-allocation helper emitting `NoteOff` events for every bit set in `voices` and clearing it.
+fn emit_active_voice_note_offs(
+    voices: &mut ActiveVoiceBitset,
+    sample_offset: u32,
+    out_events: &mut Vec<SampleAccurateEvent>,
+) {
+    if voices.is_empty() {
+        return;
+    }
+    for ch in 0..16_u8 {
+        for pitch in 0..128_u8 {
+            if voices.is_active(ch, pitch) {
+                voices.note_off(ch, pitch);
+                if out_events.len() < out_events.capacity() {
+                    out_events.push(SampleAccurateEvent::note_off(sample_offset, ch, pitch, 0.0));
+                }
+            }
+        }
+    }
+}
+
+fn translate_midi_event(
+    event: TimestampedMidiEvent,
+    sample_offset: u32,
+    cc88: &mut Cc88StateMachine,
+    voices: &mut ActiveVoiceBitset,
+    velocity_curve: &RtVelocityCurve,
+) -> Option<SampleAccurateEvent> {
+    match cc88.process_event(event) {
+        ResolvedMidiEvent::NoteOn {
+            channel,
+            pitch,
+            velocity_norm,
+            ..
+        } => {
+            voices.note_on(channel, pitch);
+            let (mapped_norm, mapped_14bit) = velocity_curve.evaluate_with_14bit(velocity_norm);
+            Some(SampleAccurateEvent::note_on_14bit(
+                sample_offset,
+                channel,
+                pitch,
+                mapped_norm,
+                mapped_14bit,
+            ))
+        }
+        ResolvedMidiEvent::NoteOff {
+            channel,
+            pitch,
+            release_velocity_norm,
+            ..
+        } => {
+            voices.note_off(channel, pitch);
+            Some(SampleAccurateEvent::note_off(
+                sample_offset,
+                channel,
+                pitch,
+                release_velocity_norm,
+            ))
+        }
+        ResolvedMidiEvent::Cc88PrefixLatched { .. } => None,
+        ResolvedMidiEvent::PassThrough { message, .. } => match message {
+            ParsedMidiMessage::ControlChange {
+                channel,
+                controller,
+                value,
+            } => Some(SampleAccurateEvent::control_change(
+                sample_offset,
+                channel,
+                controller,
+                value,
+            )),
+            ParsedMidiMessage::PitchBend { channel, value } => {
+                Some(SampleAccurateEvent::pitch_bend(sample_offset, channel, value))
+            }
+            ParsedMidiMessage::ProgramChange { channel, program } => {
+                Some(SampleAccurateEvent::program_change(
+                    sample_offset,
+                    channel,
+                    program,
+                ))
+            }
+            ParsedMidiMessage::PolyPressure {
+                channel,
+                pitch,
+                pressure,
+            } => Some(SampleAccurateEvent::new(
+                sample_offset,
+                PluginEventKind::PolyPressure {
+                    channel,
+                    pitch,
+                    pressure,
+                },
+            )),
+            ParsedMidiMessage::ChannelPressure { channel, pressure } => {
+                Some(SampleAccurateEvent::new(
+                    sample_offset,
+                    PluginEventKind::ChannelPressure { channel, pressure },
+                ))
+            }
+            ParsedMidiMessage::NoteOn { .. }
+            | ParsedMidiMessage::NoteOff { .. }
+            | ParsedMidiMessage::Other { .. } => None,
+        },
+    }
+}
+
+fn convert_non_note_chase_event(
+    event: TimestampedMidiEvent,
+    sample_offset: u32,
+) -> Option<SampleAccurateEvent> {
+    match event.parse() {
+        ParsedMidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } => Some(SampleAccurateEvent::control_change(
+            sample_offset,
+            channel,
+            controller,
+            value,
+        )),
+        ParsedMidiMessage::PitchBend { channel, value } => {
+            Some(SampleAccurateEvent::pitch_bend(sample_offset, channel, value))
+        }
+        ParsedMidiMessage::ProgramChange { channel, program } => {
+            Some(SampleAccurateEvent::program_change(
+                sample_offset,
+                channel,
+                program,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Stable, zero-allocation in-place insertion sort by `sample_offset`.
+#[inline]
+fn insertion_sort_by_offset(events: &mut [SampleAccurateEvent]) {
+    for i in 1..events.len() {
+        let key = events[i];
+        let mut j = i;
+        while j > 0 && events[j - 1].sample_offset > key.sample_offset {
+            events[j] = events[j - 1];
+            j -= 1;
+        }
+        events[j] = key;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use msk_core::{CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER};
+    use msk_midi::{load_smf_bytes, write_smf_960_from_events};
+
+    #[test]
+    fn live_events_emit_at_offset_zero_and_smf_ab_loop_chases_state_and_silences_active_voices()
+    -> Result<(), AudioError> {
+        // At 960 PPQN / 120 BPM (500_000 us/quarter), 12 ticks = 6_250 us = 300 samples @ 48 kHz exactly.
+        // Build an SMF where CC64=115 at 0us, NoteOn(60) at 12_500us (frame 600, held past loop end!),
+        // CC64=0 at 18_750us (frame 900), and loop range is [6_250us, 25_000us) (wrap at frame 1200).
+        let raw_events = vec![
+            TimestampedMidiEvent::control_change(0, 0, CC_SUSTAIN, 115, 0, 0),
+            TimestampedMidiEvent::note_on(12_500, 0, 60, 100, 0, 0),
+            TimestampedMidiEvent::control_change(18_750, 0, CC_SUSTAIN, 0, 0, 0),
+            TimestampedMidiEvent::note_off(50_000, 0, 60, 0, 0, 0),
+        ];
+        let bytes = write_smf_960_from_events(&raw_events, DEFAULT_TEMPO_US_PER_QUARTER)?;
+        let smf = Arc::new(load_smf_bytes(&bytes)?);
+        let prepared = PreparedSmfPlayback::from_smf(smf);
+        let ab_range = AbLoopRange::new(6_250, 25_000, true)?;
+        let prepared_ab = PreparedAbLoop::compute(&prepared, ab_range);
+
+        let mut sched = SampleAccurateScheduler::new();
+        let _ = sched.load_smf(Box::new(prepared));
+        let _ = sched.set_ab_loop(Some(Box::new(prepared_ab)));
+
+        let curve = RtVelocityCurve::default();
+        let mut out = Vec::with_capacity(128);
+        sched.set_playing(true, &mut out);
+
+        // Live event must ALWAYS land at sample_offset = 0.
+        sched.push_live_event(TimestampedMidiEvent::note_on(999, 0, 72, 110, 0, 0), &curve, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sample_offset, 0);
+
+        // Advance 1500 frames at 48 kHz (= 31_250 us):
+        // - Crosses NoteOn(60) at 12_500 us (= frame 600)
+        // - Crosses CC64=0 at 18_750 us (= frame 900)
+        // - Hits A-B wrap at 25_000 us (= frame 1200): emits NoteOff(60) + chases CC64=115!
+        // - Continues from 6_250 us to 12_500 us (remaining 6_250 us = 300 frames).
+        sched.advance_smf_block(1500, 48_000, &curve, &mut out);
+
+        let note_on_60 = out.iter().find(|e| {
+            matches!(e.kind, PluginEventKind::NoteOn { pitch: 60, .. })
+        });
+        assert_eq!(note_on_60.map(|e| e.sample_offset), Some(600));
+
+        let note_off_60 = out.iter().find(|e| {
+            matches!(e.kind, PluginEventKind::NoteOff { pitch: 60, .. })
+        });
+        assert_eq!(note_off_60.map(|e| e.sample_offset), Some(1200));
+
+        // Chased CC64=115 restored right at wrap offset 1200!
+        let chased_sustain = out.iter().find(|e| {
+            e.sample_offset == 1200
+                && matches!(
+                    e.kind,
+                    PluginEventKind::ControlChange {
+                        controller: CC_SUSTAIN,
+                        value: 115,
+                        ..
+                    }
+                )
+        });
+        assert!(chased_sustain.is_some(), "expected CC64=115 chased at loop wrap");
+        Ok(())
+    }
+}

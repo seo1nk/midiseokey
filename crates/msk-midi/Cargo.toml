@@ -1,0 +1,18 @@
+[package]
+name = "msk-midi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MIDI engine for midiseokey: SMF Format 0/1 reader & 960 PPQN writer, MIDI State Chase, density minimap, demo song generator, retrospective ring buffer, WAL recovery, and midir hardware input."
+
+[dependencies]
+midir.workspace = true
+midly.workspace = true
+msk-core.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

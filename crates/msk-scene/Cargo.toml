@@ -1,0 +1,15 @@
+[package]
+name = "msk-scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Resolution-independent visualizer scene projection for midiseokey: 88-key geometry, asymmetric live visual delay queue, and Falling/Rising projector with Dark/Transparent/ChromaKey modes."
+
+[dependencies]
+msk-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -190,7 +190,20 @@ impl SlotArena {
                 max_slots: MAX_SLOTS,
             });
         }
-        let retired = self.slots[slot_id].replace(slot);
+        Ok(self.insert_slot_rt(slot_id, slot, new_routing))
+    }
+
+    // Never consume ownership on rejection: the RT caller must retire even an invalid slot.
+    pub(crate) fn insert_slot_rt(
+        &mut self,
+        slot_id: usize,
+        slot: Box<PluginSlot>,
+        new_routing: Option<RoutingPlan>,
+    ) -> Option<Box<PluginSlot>> {
+        let Some(target) = self.slots.get_mut(slot_id) else {
+            return Some(slot);
+        };
+        let retired = target.replace(slot);
         if let Some(plan) = new_routing {
             self.routing = plan;
         } else if !self.routing.slots().contains(&(slot_id as u8))
@@ -201,7 +214,7 @@ impl SlotArena {
             self.routing.len += 1;
         }
         self.recompute_pdc();
-        Ok(retired)
+        retired
     }
 
     /// Removes `slot_id` from the arena and returns it so the caller can dispose of it off-RT.

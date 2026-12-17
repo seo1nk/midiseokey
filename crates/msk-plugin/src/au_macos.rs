@@ -13,10 +13,11 @@ use crate::processor::{
     ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent, validate_prepare_params,
 };
 use crate::scan::{AuComponentDesc, PluginDescriptor, fourcc_to_string};
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::mem::{size_of, zeroed};
 use core::ptr;
-use msk_core::CC_HIGH_RES_VELOCITY;
+use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_HIGH_RES_VELOCITY, CC_SUSTAIN};
 
 /// FourCC for AudioUnit MusicDevice instruments (`'aumu'`).
 pub const AU_TYPE_MUSIC_DEVICE: u32 = u32::from_be_bytes(*b"aumu");
@@ -153,7 +154,6 @@ unsafe extern "C" {
 
     fn AudioUnitInitialize(in_unit: AudioUnit) -> OsStatus;
     fn AudioUnitUninitialize(in_unit: AudioUnit) -> OsStatus;
-    fn AudioUnitReset(in_unit: AudioUnit, in_scope: u32, in_element: u32) -> OsStatus;
     fn AudioUnitGetProperty(
         in_unit: AudioUnit,
         in_id: u32,
@@ -345,54 +345,113 @@ struct AuInputScratch {
     left: [f32; MAX_PLUGIN_BLOCK_FRAMES],
     right: [f32; MAX_PLUGIN_BLOCK_FRAMES],
     valid_frames: usize,
+    sample_time: f64,
 }
 
 impl AuInputScratch {
-    fn new_boxed() -> Box<Self> {
-        Box::new(Self {
+    fn new() -> Self {
+        Self {
             left: [0.0; MAX_PLUGIN_BLOCK_FRAMES],
             right: [0.0; MAX_PLUGIN_BLOCK_FRAMES],
             valid_frames: 0,
-        })
+            sample_time: 0.0,
+        }
     }
 }
 
-/// C render input callback used by `aufx` AudioUnits to pull stereo input frames from `AuInputScratch`.
+const PARAM_ERR: OsStatus = -50;
+
+fn overlaps(a: usize, len_a: usize, b: usize, len_b: usize) -> bool {
+    a < b.saturating_add(len_b) && b < a.saturating_add(len_a)
+}
+
+/// Only a single full-block pull from input bus zero is supported.
+///
+/// # Safety
+/// AudioToolbox must supply live storage for the timestamp, the list header and its
+/// advertised descriptors, and writable storage for advertised data capacities.
+/// The refcon is owned by the processor for the duration of synchronous AudioUnitRender.
 unsafe extern "C" fn au_effect_input_callback(
     in_ref_con: *mut c_void,
     _io_action_flags: *mut u32,
-    _in_time_stamp: *const AudioTimeStamp,
-    _in_bus_number: u32,
+    in_time_stamp: *const AudioTimeStamp,
+    in_bus_number: u32,
     in_number_frames: u32,
     io_data: *mut AudioBufferList2,
 ) -> OsStatus {
-    if in_ref_con.is_null() || io_data.is_null() {
-        return -50; // paramErr
+    let scratch = in_ref_con.cast::<AuInputScratch>();
+    let frames = in_number_frames as usize;
+    if scratch.is_null()
+        || !scratch.is_aligned()
+        || io_data.is_null()
+        || !io_data.is_aligned()
+        || in_time_stamp.is_null()
+        || !in_time_stamp.is_aligned()
+        || in_bus_number != 0
+        || !(1..=MAX_PLUGIN_BLOCK_FRAMES).contains(&frames)
+    {
+        return PARAM_ERR;
     }
-    // SAFETY: `in_ref_con` points to the heap-stable `AuInputScratch` owned by the live
-    // `AudioUnitProcessor` currently executing `AudioUnitRender` synchronously on this thread.
-    // `io_data` is a valid `AudioBufferList` supplied by AudioToolbox.
-    unsafe {
-        let scratch = &mut *(in_ref_con as *mut AuInputScratch);
-        let list = &mut *io_data;
-        let frames = (in_number_frames as usize).min(scratch.valid_frames);
-        let byte_size = (frames * size_of::<f32>()) as u32;
-        let num_bufs = (list.number_buffers as usize).min(2);
 
-        for (ch, buf) in list.buffers.iter_mut().take(num_bufs).enumerate() {
-            let src = if ch == 0 {
-                scratch.left.as_mut_ptr()
-            } else {
-                scratch.right.as_mut_ptr()
-            };
-            buf.number_channels = 1;
-            buf.data_byte_size = byte_size;
-            if buf.data.is_null() {
-                buf.data = src as *mut c_void;
-            } else if frames > 0 {
-                ptr::copy_nonoverlapping(src, buf.data as *mut f32, frames);
-            }
+    // SAFETY: Only the header is known to exist. Do not form an AudioBufferList2
+    // reference or project its array until the variable-length list has two entries.
+    if unsafe { io_data.cast::<u32>().read() } != 2 {
+        return PARAM_ERR;
+    }
+    // SAFETY: The synchronous caller owns the aligned timestamp and scratch.
+    unsafe {
+        if (*scratch).valid_frames != frames
+            || (*in_time_stamp).flags & AUDIO_TIME_STAMP_SAMPLE_TIME_VALID == 0
+            || !(*in_time_stamp).sample_time.is_finite()
+            || (*in_time_stamp).sample_time != (*scratch).sample_time
+        {
+            return PARAM_ERR;
         }
+    }
+    let bytes = frames * size_of::<f32>();
+    // SAFETY: The count and alignment above establish two complete C descriptors.
+    let descriptors = unsafe { (&raw const (*io_data).buffers).read() };
+    for buf in descriptors {
+        let dst = buf.data.cast::<f32>();
+        if buf.number_channels != 1
+            || dst.is_null()
+            || !dst.is_aligned()
+            || (buf.data_byte_size as usize) < bytes
+            || dst.addr().checked_add(bytes).is_none()
+            || overlaps(
+                dst.addr(),
+                bytes,
+                scratch.addr(),
+                size_of::<AuInputScratch>(),
+            )
+            || overlaps(
+                dst.addr(),
+                bytes,
+                io_data.addr(),
+                size_of::<AudioBufferList2>(),
+            )
+            || overlaps(
+                dst.addr(),
+                bytes,
+                in_time_stamp.addr(),
+                size_of::<AudioTimeStamp>(),
+            )
+        {
+            return PARAM_ERR;
+        }
+    }
+    let [left, right] = descriptors.map(|buf| buf.data.cast::<f32>());
+    if overlaps(left.addr(), bytes, right.addr(), bytes) {
+        return PARAM_ERR;
+    }
+    // SAFETY: Both mono destinations were checked before the first write. Each
+    // covers the entire pull and is disjoint from the source, metadata and peer.
+    unsafe {
+        ptr::copy_nonoverlapping((&raw const (*scratch).left).cast::<f32>(), left, frames);
+        ptr::copy_nonoverlapping((&raw const (*scratch).right).cast::<f32>(), right, frames);
+        (*io_data).buffers[0].data_byte_size = bytes as u32;
+        (*io_data).buffers[1].data_byte_size = bytes as u32;
+        (*scratch).valid_frames = 0;
     }
     0
 }
@@ -411,7 +470,7 @@ pub struct AudioUnitProcessor {
     /// Per `docs/architecture.md` §6.4: emit `CC88` prefix before `NoteOn` for 14-bit AU instruments.
     send_au_cc88: bool,
     has_cocoa_ui: bool,
-    input_scratch: Box<AuInputScratch>,
+    input_scratch: Box<UnsafeCell<AuInputScratch>>,
 }
 
 // SAFETY: `AudioUnitProcessor` exclusively owns its `AudioUnit` instance and boxed `AuInputScratch`;
@@ -487,7 +546,7 @@ impl AudioUnitProcessor {
             sample_time_cursor: 0.0,
             send_au_cc88: true,
             has_cocoa_ui,
-            input_scratch: AuInputScratch::new_boxed(),
+            input_scratch: Box::new(UnsafeCell::new(AuInputScratch::new())),
         })
     }
 
@@ -714,8 +773,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
                 );
                 let cb = AuRenderCallbackStruct {
                     input_proc: Some(au_effect_input_callback),
-                    input_proc_ref_con: (&mut *self.input_scratch as *mut AuInputScratch)
-                        .cast::<c_void>(),
+                    input_proc_ref_con: self.input_scratch.get().cast::<c_void>(),
                 };
                 let s2 = AudioUnitSetProperty(
                     self.unit,
@@ -775,9 +833,11 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
         // For `aufx` effects, copy incoming stereo block into heap-stable `AuInputScratch` so
         // the input render callback feeds clean samples without aliasing output buffers.
         if self.category == PluginCategory::Effect {
-            self.input_scratch.left[..frames].copy_from_slice(&left[..frames]);
-            self.input_scratch.right[..frames].copy_from_slice(&right[..frames]);
-            self.input_scratch.valid_frames = frames;
+            let scratch = self.input_scratch.get_mut();
+            scratch.left[..frames].copy_from_slice(&left[..frames]);
+            scratch.right[..frames].copy_from_slice(&right[..frames]);
+            scratch.valid_frames = frames;
+            scratch.sample_time = self.sample_time_cursor;
         } else {
             left[..frames].fill(0.0);
             right[..frames].fill(0.0);
@@ -817,6 +877,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
                 &mut abl,
             )
         };
+        self.input_scratch.get_mut().valid_frames = 0;
         if status != 0 {
             left[..frames].fill(0.0);
             right[..frames].fill(0.0);
@@ -825,10 +886,12 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
     }
 
     fn reset(&mut self) {
-        if self.initialized {
-            // SAFETY: `AudioUnitReset` clears internal DSP buffers on an initialized unit.
-            unsafe {
-                let _ = AudioUnitReset(self.unit, AU_SCOPE_GLOBAL, 0);
+        // Called on the audio thread. Avoid AudioUnitReset and its unbounded DSP work.
+        if self.initialized && self.category == PluginCategory::Instrument {
+            for channel in 0..16 {
+                for cc in [CC_SUSTAIN, CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF] {
+                    self.send_midi_event(0xB0 | channel, cc, 0, 0);
+                }
             }
         }
     }
@@ -857,6 +920,111 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_input_rejects_malformed_lists_and_split_pulls_before_writing() {
+        let mut scratch = AuInputScratch::new();
+        scratch.valid_frames = 4;
+        scratch.sample_time = 512.0;
+        scratch.left[..4].fill(1.0);
+        scratch.right[..4].fill(2.0);
+        let mut left = [0.0_f32; 5];
+        let mut right = [0.0_f32; 5];
+        let timestamp = AudioTimeStamp {
+            sample_time: 512.0,
+            flags: AUDIO_TIME_STAMP_SAMPLE_TIME_VALID,
+            ..Default::default()
+        };
+        let mut list = AudioBufferList2 {
+            number_buffers: 2,
+            buffers: [left.as_mut_ptr(), right.as_mut_ptr()].map(|data| AudioBufferRaw {
+                number_channels: 1,
+                data_byte_size: 20,
+                data: data.cast(),
+            }),
+        };
+        let context = (&raw mut scratch).cast::<c_void>();
+        // SAFETY: Valid inputs point into the stack objects above. Null, misaligned and
+        // short inputs exercise checks that must precede any corresponding dereference.
+        let pull = |ctx, ts, bus, frames, data| unsafe {
+            au_effect_input_callback(ctx, ptr::null_mut(), ts, bus, frames, data)
+        };
+        let invalid = |data| {
+            assert_eq!(pull(context, &timestamp, 0, 4, data), PARAM_ERR);
+        };
+        invalid(ptr::null_mut());
+        invalid((&raw mut list).wrapping_byte_add(1));
+        // No descriptor storage exists. Even a reference to AudioBufferList2 would be invalid.
+        for count in [0_u64, 1, 3] {
+            let mut header = count;
+            invalid((&raw mut header).cast());
+        }
+        for ctx in [ptr::null_mut(), context.wrapping_byte_add(1)] {
+            assert_eq!(pull(ctx, &timestamp, 0, 4, &mut list), PARAM_ERR);
+        }
+        for frames in [0, 2, 5, MAX_PLUGIN_BLOCK_FRAMES as u32 + 1, u32::MAX] {
+            assert_eq!(pull(context, &timestamp, 0, frames, &mut list), PARAM_ERR);
+        }
+        assert_eq!(pull(context, &timestamp, 1, 4, &mut list), PARAM_ERR);
+        assert_eq!(pull(context, ptr::null(), 0, 4, &mut list), PARAM_ERR);
+        for ts in [
+            AudioTimeStamp {
+                sample_time: 514.0,
+                ..timestamp
+            },
+            AudioTimeStamp {
+                flags: 0,
+                ..timestamp
+            },
+            AudioTimeStamp {
+                sample_time: f64::NAN,
+                ..timestamp
+            },
+        ] {
+            assert_eq!(pull(context, &ts, 0, 4, &mut list), PARAM_ERR);
+        }
+        for index in 0..2 {
+            let buf = list.buffers[index];
+            for bad in [
+                AudioBufferRaw {
+                    number_channels: 2,
+                    ..buf
+                },
+                AudioBufferRaw {
+                    data_byte_size: 15,
+                    ..buf
+                },
+                AudioBufferRaw {
+                    data: ptr::null_mut(),
+                    ..buf
+                },
+                AudioBufferRaw {
+                    data: buf.data.wrapping_byte_add(1),
+                    ..buf
+                },
+                AudioBufferRaw {
+                    data: list.buffers[1 - index].data,
+                    ..buf
+                },
+                AudioBufferRaw {
+                    data: context,
+                    ..buf
+                },
+            ] {
+                let mut malformed = list;
+                malformed.buffers[index] = bad;
+                invalid(&mut malformed);
+                assert_eq!(malformed.buffers[1 - index].data_byte_size, 20);
+            }
+        }
+        assert_eq!(left, [0.0; 5]);
+        assert_eq!(right, [0.0; 5]);
+        assert_eq!(pull(context, &timestamp, 0, 4, &mut list), 0);
+        assert_eq!(left, [1.0, 1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(right, [2.0, 2.0, 2.0, 2.0, 0.0]);
+        assert_eq!(list.buffers.map(|buf| buf.data_byte_size), [16, 16]);
+        invalid(&mut list);
+    }
 
     #[test]
     fn macos_scans_installed_audiounits_including_apple_builtins() {

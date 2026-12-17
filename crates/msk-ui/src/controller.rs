@@ -19,8 +19,8 @@ use gpui::{
     WindowHandle, WindowOptions, point, px, size,
 };
 use msk_audio::{
-    AudioEngineConfig, AudioEngineHandle, AudioTelemetrySnapshot, CpalAudioStream,
-    create_default_audio_engine,
+    AudioEngineConfig, AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot,
+    CpalAudioStream,
 };
 use msk_core::{
     CC_SUSTAIN, ColorThemeId, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_LIVE_INPUT, PedalSmoother,
@@ -181,11 +181,9 @@ pub fn pc_key_to_midi_pitch(key: &str) -> Option<u8> {
 /// Central `gpui` application entity coordinating audio, MIDI, recording, visualization, and windows.
 pub struct AppController {
     clock: MonotonicClock,
-    audio_handle: AudioEngineHandle,
-    _audio_stream: Option<CpalAudioStream>,
+    audio: Option<(AudioEngineHandle, CpalAudioStream)>,
     audio_device_name: String,
     sample_rate: u32,
-    buffer_frames: u32,
 
     // Hardware MIDI & PC keyboard test input
     midi_ports: Vec<MidiPortInfo>,
@@ -253,28 +251,31 @@ impl AppController {
     /// Automatically starts the audio engine (with Built-in Piano + Built-in Reverb),
     /// checks for a previous crash-recovery WAL, scans macOS AUv2 instruments,
     /// enumerates hardware MIDI ports, and loads `initial_midi_path` (or the built-in demo song).
-    pub fn new(initial_midi_path: Option<PathBuf>, cx: &mut Context<Self>) -> Result<Self, UiError> {
-        let clock = MonotonicClock::new();
-        let config = AudioEngineConfig::default();
-        let (mut audio_handle, kernel) = create_default_audio_engine(config)?;
+    pub fn new(
+        initial_midi_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, UiError> {
+        let (mut controller, midi_rx) = Self::build(initial_midi_path)?;
+        controller.start_tasks(midi_rx, cx);
+        Ok(controller)
+    }
 
-        let (audio_stream, audio_device_name, sample_rate, buffer_frames) =
-            match CpalAudioStream::start(kernel, None, Some(config.buffer_frames), clock) {
-                Ok(stream) => {
-                    let dev = stream.device_name.clone();
-                    let sr = stream.sample_rate;
-                    let buf = stream.buffer_frames;
-                    (Some(stream), dev, sr, buf)
+    fn build(initial_midi_path: Option<PathBuf>) -> Result<(Self, Receiver<()>), UiError> {
+        let clock = MonotonicClock::new();
+        let (audio, audio_device_name, cached_telemetry) =
+            match CpalAudioStream::start(AudioEngineConfig::default(), None, clock) {
+                Ok((handle, stream)) => {
+                    let name = stream.device_name.clone();
+                    let telemetry = handle.telemetry_snapshot();
+                    (Some((handle, stream)), name, telemetry)
                 }
                 Err(err) => (
                     None,
                     format!("Offline ({err})"),
-                    config.sample_rate,
-                    config.buffer_frames,
+                    AudioTelemetry::new(0, 0).snapshot(),
                 ),
             };
-
-        let cached_telemetry = audio_handle.telemetry_snapshot();
+        let online = audio.is_some();
 
         // Check for a prior session WAL before creating a fresh WAL file.
         let wal_path = PathBuf::from(WAL_RECOVERY_PATH);
@@ -293,19 +294,13 @@ impl AppController {
         let visualizer_config = VisualizerConfig::default();
         let projector = VisualizerProjector::new(default_viewport, visualizer_config.clone())?;
 
-        // Publish initial audio curve to audio thread.
-        let audio_curve = VelocityCurve::from_preset(VelocityCurvePreset::Linear);
-        audio_handle.set_velocity_curve(&audio_curve);
-
         let now_us = clock.now_us();
 
         let mut controller = Self {
             clock,
-            audio_handle,
-            _audio_stream: audio_stream,
+            audio,
             audio_device_name,
-            sample_rate,
-            buffer_frames,
+            sample_rate: cached_telemetry.sample_rate,
             midi_ports,
             selected_midi_port: None,
             _midi_input: None,
@@ -344,13 +339,13 @@ impl AppController {
             cached_telemetry,
             available_au_instruments,
             selected_instrument: InstrumentSelection::BuiltInPiano,
-            reverb_enabled: true,
+            reverb_enabled: online,
             high_pdc_fx_added: false,
             live_bypass_high_pdc: false,
             view_only_preset: ViewOnlyPreset::Hd720,
             view_only_window: None,
             hud_hidden: false,
-            status_message: String::from("Ready — Built-in Piano + Reverb active"),
+            status_message: String::new(),
             _app_nap_guard: None,
             _background_tasks: Vec::new(),
         };
@@ -370,14 +365,39 @@ impl AppController {
             let _ = controller.connect_midi_port_internal(0);
         }
 
-        // Spawn event-driven MIDI wake listener (0% CPU/GPU while idle!).
-        let midi_task = spawn_midi_wake_task(midi_wake_rx, cx);
-        // Spawn 1 Hz maintenance task for WAL flushing & off-RT audio garbage collection.
-        let maint_task = spawn_maintenance_task(cx);
-        controller._background_tasks.push(midi_task);
-        controller._background_tasks.push(maint_task);
+        if !online {
+            controller
+                .status_message
+                .clone_from(&controller.audio_device_name);
+        } else if controller.status_message.is_empty() {
+            controller.status_message = String::from("Ready — Built-in Piano + Reverb active");
+        }
+        Ok((controller, midi_wake_rx))
+    }
 
-        Ok(controller)
+    fn start_tasks(&mut self, midi_rx: Receiver<()>, cx: &mut Context<Self>) {
+        self._background_tasks
+            .push(spawn_midi_wake_task(midi_rx, cx));
+        self._background_tasks.push(spawn_maintenance_task(cx));
+    }
+
+    // Only commit UI state after the audio command has been accepted.
+    fn send_audio(
+        &mut self,
+        cx: &mut Context<Self>,
+        send: impl FnOnce(&mut AudioEngineHandle) -> Result<(), AudioError>,
+    ) -> bool {
+        let result = self
+            .audio
+            .as_mut()
+            .ok_or(AudioError::Offline)
+            .and_then(|(handle, _)| send(handle));
+        if let Err(err) = result {
+            self.status_message = err.to_string();
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     /// Returns whether any visual animation is currently active.
@@ -386,7 +406,7 @@ impl AppController {
     /// frames, keeping GPU usage at **0% idle** until user input or incoming MIDI wakes the view.
     #[must_use]
     pub fn needs_animation(&self) -> bool {
-        let snap = self.audio_handle.telemetry_snapshot();
+        let snap = self.telemetry();
         if snap.is_playing {
             return true;
         }
@@ -411,7 +431,7 @@ impl AppController {
         let dt_sec = ((now_us.saturating_sub(self.last_frame_us)) as f32 * 1e-6).clamp(0.0, 0.1);
         self.last_frame_us = now_us;
 
-        let telemetry = self.audio_handle.telemetry_snapshot();
+        let telemetry = self.telemetry();
         self.cached_telemetry = telemetry;
         self.refresh_app_nap_guard();
 
@@ -516,9 +536,8 @@ impl AppController {
         );
     }
 
-    /// Periodic 1-second maintenance: flushes crash-recovery WAL and drops retired audio garbage.
+    /// Periodic 1-second maintenance: flushes the crash-recovery WAL.
     pub fn run_maintenance(&mut self) {
-        let _ = self.audio_handle.collect_garbage();
         if !self.wal_pending.is_empty()
             && let Some(ref mut writer) = self.wal_writer
         {
@@ -528,7 +547,7 @@ impl AppController {
             self.wal_pending.clear();
         }
         // Keep telemetry snapshot fresh when playback ends naturally.
-        self.cached_telemetry = self.audio_handle.telemetry_snapshot();
+        self.cached_telemetry = self.telemetry();
         self.refresh_app_nap_guard();
     }
 
@@ -554,19 +573,20 @@ impl AppController {
     /// 3. Explicit recording buffer (when recording is ON)
     /// 4. Asymmetric `LiveVisualDelayQueue`
     pub fn ingest_live_midi_event(&mut self, event: TimestampedMidiEvent) {
-        let _ = self.audio_handle.push_live_midi(event);
+        if let Some((handle, _)) = &mut self.audio
+            && let Err(err) = handle.push_live_midi(event)
+        {
+            self.status_message = err.to_string();
+        }
         self.retrospective.push(event);
         self.wal_pending.push(event);
         if self.is_recording {
             self.recorded_events.push(event);
         }
 
-        let snap = self.audio_handle.telemetry_snapshot();
-        let sr = if snap.sample_rate > 0 {
-            snap.sample_rate
-        } else {
-            self.sample_rate
-        };
+        let snap = self.telemetry();
+        // With no audio stream all latency terms are zero. Keep visual input and recording live.
+        let sr = snap.sample_rate.max(1);
         if let Ok(timing) = LiveSyncTiming::new(
             sr,
             snap.buffer_frames,
@@ -662,7 +682,9 @@ impl AppController {
             arc_smf.duration_us,
             MINIMAP_BUCKET_COUNT,
         )?;
-        self.audio_handle.load_smf(Arc::clone(&arc_smf))?;
+        if let Some((handle, _)) = &mut self.audio {
+            handle.load_smf(Arc::clone(&arc_smf))?;
+        }
         self.loaded_smf = Some(arc_smf);
         self.loaded_smf_name = name;
         self.chase_index = Some(chase);
@@ -677,16 +699,20 @@ impl AppController {
 
     /// Toggles SMF Play / Pause.
     pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
-        let currently_playing = self.audio_handle.telemetry_snapshot().is_playing;
+        let currently_playing = self.telemetry().is_playing;
         let next = !currently_playing;
         if next
             && let Some(ref smf) = self.loaded_smf
             && self.last_song_us >= smf.duration_us.saturating_sub(50_000)
         {
-            let _ = self.audio_handle.seek_us(0);
+            if !self.send_audio(cx, |handle| handle.seek_us(0)) {
+                return;
+            }
             self.last_song_us = 0;
         }
-        let _ = self.audio_handle.set_playing(next);
+        if !self.send_audio(cx, |handle| handle.set_playing(next)) {
+            return;
+        }
         self.cached_telemetry.is_playing = next;
         self.refresh_app_nap_guard();
         self.status_message = if next {
@@ -699,8 +725,12 @@ impl AppController {
 
     /// Stops playback and returns playhead to `0:00` with MIDI State Chase.
     pub fn stop_playback(&mut self, cx: &mut Context<Self>) {
-        let _ = self.audio_handle.set_playing(false);
-        let _ = self.audio_handle.seek_us(0);
+        if !self.send_audio(cx, |handle| {
+            handle.set_playing(false)?;
+            handle.seek_us(0)
+        }) {
+            return;
+        }
         self.cached_telemetry.is_playing = false;
         self.last_song_us = 0;
         self.pedal_smoother.reset();
@@ -711,7 +741,8 @@ impl AppController {
 
     /// Emergency all-sound-off Panic (resets every plugin slot and active note).
     pub fn panic(&mut self, cx: &mut Context<Self>) {
-        let _ = self.audio_handle.panic();
+        self.drain_hardware_midi_ring();
+        let sent = self.send_audio(cx, AudioEngineHandle::panic);
         self.live_tracker.clear();
         self.delay_queue.clear();
         self.pc_held_pitches.clear();
@@ -719,7 +750,9 @@ impl AppController {
         self.pedal_smoother.reset();
         self.cached_telemetry.is_playing = false;
         self.refresh_app_nap_guard();
-        self.status_message = String::from("PANIC — All voices & plugin buffers reset");
+        if sent {
+            self.status_message = String::from("PANIC — All voices silenced");
+        }
         cx.notify();
     }
 
@@ -735,7 +768,9 @@ impl AppController {
 
     /// Seeks to exact microsecond position `target_us` with click-free MIDI State Chase.
     pub fn seek_to_us(&mut self, target_us: u64, cx: &mut Context<Self>) {
-        let _ = self.audio_handle.seek_us(target_us);
+        if !self.send_audio(cx, |handle| handle.seek_us(target_us)) {
+            return;
+        }
         self.last_song_us = target_us;
         if let Some(ref chase) = self.chase_index {
             let state = chase.state_at(target_us);
@@ -750,8 +785,10 @@ impl AppController {
     /// Sets SMF playback speed multiplier (`0.25..=2.0`).
     pub fn set_playback_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
         let clamped = speed.clamp(0.25, 2.0);
+        if !self.send_audio(cx, |handle| handle.set_playback_speed(clamped)) {
+            return;
+        }
         self.playback_speed = clamped;
-        let _ = self.audio_handle.set_playback_speed(clamped);
         self.status_message = format!("Playback speed: {clamped:.2}x");
         cx.notify();
     }
@@ -759,14 +796,10 @@ impl AppController {
     /// Marks A-B loop start point A at the current playhead.
     pub fn set_loop_a(&mut self, cx: &mut Context<Self>) {
         let pos = self.current_song_us();
-        self.ab_loop_a_us = Some(pos);
-        if let Some(b) = self.ab_loop_b_us
-            && b <= pos
-        {
-            self.ab_loop_b_us = None;
-            self.ab_loop_enabled = false;
+        let end = self.ab_loop_b_us.filter(|&b| b > pos);
+        if !self.apply_ab_loop(Some(pos), end, end.is_some() && self.ab_loop_enabled, cx) {
+            return;
         }
-        self.sync_ab_loop_to_audio();
         self.status_message = format!("Loop A set at {}", format_time_us(pos));
         cx.notify();
     }
@@ -776,10 +809,9 @@ impl AppController {
         let pos = self.current_song_us();
         let a = self.ab_loop_a_us.unwrap_or(0);
         if pos > a {
-            self.ab_loop_a_us = Some(a);
-            self.ab_loop_b_us = Some(pos);
-            self.ab_loop_enabled = true;
-            self.sync_ab_loop_to_audio();
+            if !self.apply_ab_loop(Some(a), Some(pos), true, cx) {
+                return;
+            }
             self.status_message = format!(
                 "A-B Loop ON: {} → {}",
                 format_time_us(a),
@@ -793,18 +825,19 @@ impl AppController {
 
     /// Toggles the A-B loop ON/OFF (if no points are set, defaults to 25%..75% of song).
     pub fn toggle_ab_loop(&mut self, cx: &mut Context<Self>) {
-        if self.ab_loop_a_us.is_none() || self.ab_loop_b_us.is_none() {
-            if let Some(ref smf) = self.loaded_smf
-                && smf.duration_us > 1_000_000
-            {
-                self.ab_loop_a_us = Some(smf.duration_us / 4);
-                self.ab_loop_b_us = Some((smf.duration_us * 3) / 4);
-                self.ab_loop_enabled = true;
+        let (a, b, enabled) = match self.ab_loop_state() {
+            (Some(a), Some(b), enabled) => (a, b, !enabled),
+            _ => {
+                let duration = self.song_duration_us();
+                if duration <= 1_000_000 {
+                    return;
+                }
+                (duration / 4, (duration * 3) / 4, true)
             }
-        } else {
-            self.ab_loop_enabled = !self.ab_loop_enabled;
+        };
+        if !self.apply_ab_loop(Some(a), Some(b), enabled, cx) {
+            return;
         }
-        self.sync_ab_loop_to_audio();
         self.status_message = if self.ab_loop_enabled {
             String::from("A-B Loop enabled")
         } else {
@@ -815,20 +848,30 @@ impl AppController {
 
     /// Clears the A-B loop markers.
     pub fn clear_ab_loop(&mut self, cx: &mut Context<Self>) {
-        self.ab_loop_a_us = None;
-        self.ab_loop_b_us = None;
-        self.ab_loop_enabled = false;
-        self.sync_ab_loop_to_audio();
+        if !self.apply_ab_loop(None, None, false, cx) {
+            return;
+        }
         self.status_message = String::from("A-B Loop cleared");
         cx.notify();
     }
 
-    fn sync_ab_loop_to_audio(&mut self) {
-        let range = match (self.ab_loop_a_us, self.ab_loop_b_us) {
-            (Some(a), Some(b)) if b > a => AbLoopRange::new(a, b, self.ab_loop_enabled).ok(),
-            _ => None,
-        };
-        let _ = self.audio_handle.set_ab_loop(range);
+    fn apply_ab_loop(
+        &mut self,
+        start: Option<u64>,
+        end: Option<u64>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let range = start
+            .zip(end)
+            .and_then(|(a, b)| AbLoopRange::new(a, b, enabled).ok());
+        if !self.send_audio(cx, |handle| handle.set_ab_loop(range)) {
+            return false;
+        }
+        self.ab_loop_a_us = start;
+        self.ab_loop_b_us = end;
+        self.ab_loop_enabled = enabled;
+        true
     }
 
     // -------------------------------------------------------------------------
@@ -999,13 +1042,18 @@ impl AppController {
 
     /// Switches Slot 0 to the built-in zero-allocation grand piano.
     pub fn select_builtin_piano(&mut self, cx: &mut Context<Self>) {
+        let Some((handle, _)) = &mut self.audio else {
+            self.status_message = AudioError::Offline.to_string();
+            cx.notify();
+            return;
+        };
         let mut piano = Box::new(BuiltInPianoProcessor::new());
         if let Err(err) = piano.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES) {
             self.status_message = format!("Built-in Piano prepare failed: {err}");
             cx.notify();
             return;
         }
-        if let Err(err) = self.audio_handle.insert_processor(0, piano, None) {
+        if let Err(err) = handle.insert_processor(0, piano, None) {
             self.status_message = format!("Instrument switch failed: {err}");
         } else {
             self.selected_instrument = InstrumentSelection::BuiltInPiano;
@@ -1018,14 +1066,17 @@ impl AppController {
     pub fn select_au_instrument(&mut self, desc: &PluginDescriptor, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
+            let Some((handle, _)) = &mut self.audio else {
+                self.status_message = AudioError::Offline.to_string();
+                cx.notify();
+                return;
+            };
             match msk_plugin::AudioUnitProcessor::open_uid(&desc.uid) {
                 Ok(mut au) => {
                     if let Err(err) = au.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
                     {
                         self.status_message = format!("AU prepare failed ({}): {err}", desc.name);
-                    } else if let Err(err) =
-                        self.audio_handle.insert_processor(0, Box::new(au), None)
-                    {
+                    } else if let Err(err) = handle.insert_processor(0, Box::new(au), None) {
                         self.status_message = format!("AU insert failed: {err}");
                     } else {
                         self.selected_instrument = InstrumentSelection::AudioUnit {
@@ -1051,8 +1102,11 @@ impl AppController {
 
     /// Toggles the Built-in Reverb FX (Slot 1) ON/OFF without disturbing Slot 0.
     pub fn toggle_reverb(&mut self, cx: &mut Context<Self>) {
-        self.reverb_enabled = !self.reverb_enabled;
-        let _ = self.audio_handle.set_slot_bypass(1, !self.reverb_enabled);
+        let bypass = self.reverb_enabled;
+        if !self.send_audio(cx, |handle| handle.set_slot_bypass(1, bypass)) {
+            return;
+        }
+        self.reverb_enabled = !bypass;
         self.status_message = if self.reverb_enabled {
             String::from("FX Slot 1: Built-in Reverb ON")
         } else {
@@ -1065,6 +1119,11 @@ impl AppController {
     /// non-destructively (without touching Slot 0 or Slot 1) to demonstrate high-PDC warnings
     /// and Live Low-Latency FX Bypass.
     pub fn toggle_simulated_high_pdc_fx(&mut self, cx: &mut Context<Self>) {
+        let Some((handle, _)) = &mut self.audio else {
+            self.status_message = AudioError::Offline.to_string();
+            cx.notify();
+            return;
+        };
         if !self.high_pdc_fx_added {
             let mut fx = Box::new(SimulatedHighPdcFxProcessor::new(DEFAULT_SIMULATED_PDC_SAMPLES));
             if let Err(err) = fx.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES) {
@@ -1072,7 +1131,7 @@ impl AppController {
                 cx.notify();
                 return;
             }
-            if let Err(err) = self.audio_handle.insert_processor(2, fx, None) {
+            if let Err(err) = handle.insert_processor(2, fx, None) {
                 self.status_message = format!("High-PDC FX insert failed: {err}");
             } else {
                 self.high_pdc_fx_added = true;
@@ -1082,7 +1141,7 @@ impl AppController {
                 );
             }
         } else {
-            if let Err(err) = self.audio_handle.remove_slot(2, None) {
+            if let Err(err) = handle.remove_slot(2, None) {
                 self.status_message = format!("High-PDC FX remove failed: {err}");
             } else {
                 self.high_pdc_fx_added = false;
@@ -1094,10 +1153,11 @@ impl AppController {
 
     /// 1-click Live Low-Latency Bypass: bypasses all high-PDC FX slots so effective PDC drops to 0 ms.
     pub fn toggle_live_bypass_high_pdc(&mut self, cx: &mut Context<Self>) {
-        self.live_bypass_high_pdc = !self.live_bypass_high_pdc;
-        let _ = self
-            .audio_handle
-            .set_live_bypass_high_pdc(self.live_bypass_high_pdc);
+        let enabled = !self.live_bypass_high_pdc;
+        if !self.send_audio(cx, |handle| handle.set_live_bypass_high_pdc(enabled)) {
+            return;
+        }
+        self.live_bypass_high_pdc = enabled;
         self.status_message = if self.live_bypass_high_pdc {
             String::from("Live Low-Latency Bypass ON (high-PDC FX bypassed → 0 ms PDC)")
         } else {
@@ -1112,9 +1172,14 @@ impl AppController {
 
     /// Switches the Audio Velocity Curve preset and publishes immediately via `TripleBuffer`.
     pub fn set_audio_curve_preset(&mut self, preset: VelocityCurvePreset, cx: &mut Context<Self>) {
-        self.audio_curve_preset = preset;
         let curve = VelocityCurve::from_preset(preset);
-        self.audio_handle.set_velocity_curve(&curve);
+        if !self.send_audio(cx, |handle| {
+            handle.set_velocity_curve(&curve);
+            Ok(())
+        }) {
+            return;
+        }
+        self.audio_curve_preset = preset;
         self.visualizer_config.velocity_curves.audio = curve;
         let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = format!("Audio Velocity Curve: {preset:?}");
@@ -1281,7 +1346,11 @@ impl AppController {
     /// Returns the latest cached [`AudioTelemetrySnapshot`].
     #[must_use]
     pub fn telemetry(&self) -> AudioTelemetrySnapshot {
-        self.audio_handle.telemetry_snapshot()
+        self.audio
+            .as_ref()
+            .map_or(self.cached_telemetry, |(handle, _)| {
+                handle.telemetry_snapshot()
+            })
     }
 
     /// Returns the active audio device display name.
@@ -1292,8 +1361,8 @@ impl AppController {
 
     /// Returns the negotiated audio buffer size in frames.
     #[must_use]
-    pub const fn buffer_frames(&self) -> u32 {
-        self.buffer_frames
+    pub fn buffer_frames(&self) -> u32 {
+        self.telemetry().buffer_frames
     }
 
     /// Returns the loaded SMF song display title.
@@ -1311,7 +1380,7 @@ impl AppController {
     /// Returns the current song playhead position in microseconds.
     #[must_use]
     pub fn current_song_us(&self) -> u64 {
-        let snap = self.audio_handle.telemetry_snapshot();
+        let snap = self.telemetry();
         if snap.is_playing {
             self.last_song_us
         } else {
@@ -1554,120 +1623,11 @@ pub fn init_controller(
     initial_midi_path: Option<PathBuf>,
     cx: &mut App,
 ) -> Result<Entity<AppController>, UiError> {
-    let clock = MonotonicClock::new();
-    let config = AudioEngineConfig::default();
-    let (mut audio_handle, kernel) = create_default_audio_engine(config)?;
-
-    let (audio_stream, audio_device_name, sample_rate, buffer_frames) =
-        match CpalAudioStream::start(kernel, None, Some(config.buffer_frames), clock) {
-            Ok(stream) => {
-                let dev = stream.device_name.clone();
-                let sr = stream.sample_rate;
-                let buf = stream.buffer_frames;
-                (Some(stream), dev, sr, buf)
-            }
-            Err(err) => (
-                None,
-                format!("Offline ({err})"),
-                config.sample_rate,
-                config.buffer_frames,
-            ),
-        };
-
-    let cached_telemetry = audio_handle.telemetry_snapshot();
-    let wal_path = PathBuf::from(WAL_RECOVERY_PATH);
-    let crash_recovery = detect_crash_recovery_wal(&wal_path);
-    let wal_writer = MidiWalWriter::create(&wal_path).ok();
-    let midi_ports = list_input_ports().unwrap_or_default();
-    let (midi_wake_tx, midi_wake_rx) = async_channel::bounded::<()>(1);
-    let available_au_instruments = scan_au_instruments_metadata();
-
-    let default_viewport = Viewport::new(1280.0, 720.0, DEFAULT_KEYBOARD_HEIGHT_RATIO)?;
-    let visualizer_config = VisualizerConfig::default();
-    let projector = VisualizerProjector::new(default_viewport, visualizer_config.clone())?;
-
-    let audio_curve = VelocityCurve::from_preset(VelocityCurvePreset::Linear);
-    audio_handle.set_velocity_curve(&audio_curve);
-    let now_us = clock.now_us();
-
-    let entity = cx.new(move |cx| {
-        let mut controller = AppController {
-            clock,
-            audio_handle,
-            _audio_stream: audio_stream,
-            audio_device_name,
-            sample_rate,
-            buffer_frames,
-            midi_ports,
-            selected_midi_port: None,
-            _midi_input: None,
-            midi_rx: None,
-            midi_wake_tx,
-            pc_held_pitches: HashSet::new(),
-            pc_sustain_held: false,
-            retrospective: RetrospectiveMidiBuffer::new(),
-            wal_writer,
-            wal_pending: Vec::with_capacity(256),
-            crash_recovery,
-            is_recording: false,
-            recorded_events: Vec::new(),
-            loaded_smf: None,
-            loaded_smf_name: String::from("No MIDI Loaded"),
-            chase_index: None,
-            minimap: None,
-            playback_speed: 1.0,
-            ab_loop_a_us: None,
-            ab_loop_b_us: None,
-            ab_loop_enabled: false,
-            last_song_us: 0,
-            manual_av_offset_ms: 0.0,
-            obs_visual_offset_ms: 0.0,
-            projector,
-            visualizer_config,
-            audio_curve_preset: VelocityCurvePreset::Linear,
-            visual_curve_preset: VelocityCurvePreset::Linear,
-            delay_queue: LiveVisualDelayQueue::default(),
-            live_tracker: LiveNoteStateTracker::new(),
-            pedal_smoother: PedalSmoother::default(),
-            last_pedal_target: 0.0,
-            ready_visual_scratch: Vec::with_capacity(256),
-            projectable_scratch: Vec::with_capacity(512),
-            last_frame_us: now_us,
-            cached_telemetry,
-            available_au_instruments,
-            selected_instrument: InstrumentSelection::BuiltInPiano,
-            reverb_enabled: true,
-            high_pdc_fx_added: false,
-            live_bypass_high_pdc: false,
-            view_only_preset: ViewOnlyPreset::Hd720,
-            view_only_window: None,
-            hud_hidden: false,
-            status_message: String::from("Ready — Built-in Piano + Reverb active"),
-            _app_nap_guard: None,
-            _background_tasks: Vec::new(),
-        };
-
-        if let Some(path) = initial_midi_path {
-            if let Err(err) = controller.load_smf_from_path(&path) {
-                controller.status_message = format!("Failed to load {}: {err}", path.display());
-                let _ = controller.load_demo_song_internal();
-            }
-        } else {
-            let _ = controller.load_demo_song_internal();
-        }
-
-        if !controller.midi_ports.is_empty() {
-            let _ = controller.connect_midi_port_internal(0);
-        }
-
-        let midi_task = spawn_midi_wake_task(midi_wake_rx, cx);
-        let maint_task = spawn_maintenance_task(cx);
-        controller._background_tasks.push(midi_task);
-        controller._background_tasks.push(maint_task);
+    let (mut controller, midi_rx) = AppController::build(initial_midi_path)?;
+    Ok(cx.new(move |cx| {
+        controller.start_tasks(midi_rx, cx);
         controller
-    });
-
-    Ok(entity)
+    }))
 }
 
 #[cfg(test)]

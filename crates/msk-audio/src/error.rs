@@ -37,6 +37,10 @@ pub enum AudioError {
     #[error("invalid routing plan: {0}")]
     InvalidRoutingPlan(String),
 
+    /// No audio callback is available to receive commands.
+    #[error("audio output is offline")]
+    Offline,
+
     /// Lock-free command ring buffer is full.
     #[error("audio command queue is full")]
     CommandQueueFull,

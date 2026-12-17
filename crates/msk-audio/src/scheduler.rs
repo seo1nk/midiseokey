@@ -11,9 +11,11 @@
 //!   [`MidiStateChaseIndex`] with **zero heap allocation on the real-time audio thread**.
 
 use crate::error::AudioError;
+use crate::slicer::{Admission, admit};
 use crate::velocity_bridge::RtVelocityCurve;
 use msk_core::{
-    Cc88StateMachine, ParsedMidiMessage, ResolvedMidiEvent, TempoMap, TimestampedMidiEvent,
+    CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, Cc88StateMachine, ParsedMidiMessage, ResolvedMidiEvent,
+    TempoMap, TimestampedMidiEvent,
 };
 use msk_midi::{AbLoopRange, ActiveVoiceBitset, LoadedSmf, MidiStateChaseIndex};
 use msk_plugin::{PluginEventKind, SampleAccurateEvent};
@@ -117,8 +119,7 @@ pub struct SampleAccurateScheduler {
 
     live_cc88: Cc88StateMachine,
     smf_cc88: Cc88StateMachine,
-    live_active_voices: ActiveVoiceBitset,
-    smf_active_voices: ActiveVoiceBitset,
+    accepted: AcceptedEvents,
 }
 
 impl Default for SampleAccurateScheduler {
@@ -140,9 +141,20 @@ impl SampleAccurateScheduler {
             event_cursor: 0,
             live_cc88: Cc88StateMachine::new(),
             smf_cc88: Cc88StateMachine::new(),
-            live_active_voices: ActiveVoiceBitset::new(),
-            smf_active_voices: ActiveVoiceBitset::new(),
+            accepted: AcceptedEvents {
+                live: ActiveVoiceBitset::new(),
+                smf: ActiveVoiceBitset::new(),
+                drops: 0,
+            },
         }
+    }
+
+    pub(crate) fn load_retirements(&self) -> usize {
+        usize::from(self.playback.is_some()) + self.loop_retirements()
+    }
+
+    pub(crate) fn loop_retirements(&self) -> usize {
+        usize::from(self.ab_loop.is_some())
     }
 
     /// Installs a newly prepared SMF playback object, returning any previous one for off-RT disposal.
@@ -156,7 +168,7 @@ impl SampleAccurateScheduler {
         self.song_pos_us = 0.0;
         self.event_cursor = 0;
         self.smf_cc88.reset();
-        self.smf_active_voices.clear();
+        self.accepted.smf.clear();
         (old_smf, old_ab)
     }
 
@@ -164,7 +176,7 @@ impl SampleAccurateScheduler {
     pub fn set_playing(&mut self, playing: bool, out_events: &mut Vec<SampleAccurateEvent>) {
         if self.is_playing && !playing {
             // Release active SMF notes cleanly on pause without hard-cutting reverb tails.
-            emit_active_voice_note_offs(&mut self.smf_active_voices, 0, out_events);
+            self.accepted.release_smf(0, out_events);
         }
         self.is_playing = playing;
     }
@@ -195,13 +207,11 @@ impl SampleAccurateScheduler {
         seek: &PreparedSeek,
         out_events: &mut Vec<SampleAccurateEvent>,
     ) {
-        emit_active_voice_note_offs(&mut self.smf_active_voices, 0, out_events);
+        self.accepted.release_smf(0, out_events);
         self.smf_cc88.reset();
         for &ev in &seek.chase_events {
-            if let Some(plugin_ev) = convert_non_note_chase_event(ev, 0)
-                && out_events.len() < out_events.capacity()
-            {
-                out_events.push(plugin_ev);
+            if let Some(plugin_ev) = convert_non_note_chase_event(ev, 0) {
+                self.accepted.emit(Source::Smf, plugin_ev, out_events);
             }
         }
         self.song_pos_us = seek.target_us as f64;
@@ -212,9 +222,13 @@ impl SampleAccurateScheduler {
     pub fn reset_panic(&mut self) {
         self.live_cc88.reset();
         self.smf_cc88.reset();
-        self.live_active_voices.clear();
-        self.smf_active_voices.clear();
+        self.accepted.live.clear();
+        self.accepted.smf.clear();
         self.is_playing = false;
+    }
+
+    pub(crate) fn take_event_drops(&mut self) -> u64 {
+        core::mem::take(&mut self.accepted.drops)
     }
 
     /// Returns current SMF song position in microseconds.
@@ -245,14 +259,14 @@ impl SampleAccurateScheduler {
     #[inline]
     #[must_use]
     pub const fn smf_active_voices(&self) -> ActiveVoiceBitset {
-        self.smf_active_voices
+        self.accepted.smf
     }
 
     /// Returns the currently held live physical voice bitset.
     #[inline]
     #[must_use]
     pub const fn live_active_voices(&self) -> ActiveVoiceBitset {
-        self.live_active_voices
+        self.accepted.live
     }
 
     /// Converts a live hardware MIDI event into a [`SampleAccurateEvent`] pinned at
@@ -265,15 +279,8 @@ impl SampleAccurateScheduler {
         velocity_curve: &RtVelocityCurve,
         out_events: &mut Vec<SampleAccurateEvent>,
     ) {
-        if let Some(ev) = translate_midi_event(
-            event,
-            0,
-            &mut self.live_cc88,
-            &mut self.live_active_voices,
-            velocity_curve,
-        ) && out_events.len() < out_events.capacity()
-        {
-            out_events.push(ev);
+        if let Some(ev) = translate_midi_event(event, 0, &mut self.live_cc88, velocity_curve) {
+            self.accepted.emit(Source::Live, ev, out_events);
         }
     }
 
@@ -331,18 +338,12 @@ impl SampleAccurateScheduler {
                 );
 
                 // 2. At exact wrap offset, silence ONLY active SMF voices & replay chased CCs at A.
-                emit_active_voice_note_offs(
-                    &mut self.smf_active_voices,
-                    wrap_sample_offset,
-                    out_events,
-                );
+                self.accepted.release_smf(wrap_sample_offset, out_events);
                 self.smf_cc88.reset();
                 if let Some(ab) = self.ab_loop.as_ref() {
                     for &ev in &ab.loop_start_chase_events {
-                        if let Some(pe) = convert_non_note_chase_event(ev, wrap_sample_offset)
-                            && out_events.len() < out_events.capacity()
-                        {
-                            out_events.push(pe);
+                        if let Some(pe) = convert_non_note_chase_event(ev, wrap_sample_offset) {
+                            self.accepted.emit(Source::Smf, pe, out_events);
                         }
                     }
                 }
@@ -391,7 +392,7 @@ impl SampleAccurateScheduler {
                 if self.event_cursor >= total_events && self.song_pos_us >= duration_us as f64 {
                     // Song reached natural end: release any lingering notes and stop transport.
                     let end_off = (block_frames - 1) as u32;
-                    emit_active_voice_note_offs(&mut self.smf_active_voices, end_off, out_events);
+                    self.accepted.release_smf(end_off, out_events);
                     self.is_playing = false;
                 }
                 break;
@@ -429,36 +430,78 @@ impl SampleAccurateScheduler {
             let rel_frame = (rel_us / us_per_sample).round() as usize;
             let sample_offset = (frame_base + rel_frame).min(total_block_frames - 1) as u32;
 
-            if let Some(plugin_ev) = translate_midi_event(
-                ev.event,
-                sample_offset,
-                &mut self.smf_cc88,
-                &mut self.smf_active_voices,
-                velocity_curve,
-            ) && out_events.len() < out_events.capacity()
+            if let Some(plugin_ev) =
+                translate_midi_event(ev.event, sample_offset, &mut self.smf_cc88, velocity_curve)
             {
-                out_events.push(plugin_ev);
+                self.accepted.emit(Source::Smf, plugin_ev, out_events);
             }
             self.event_cursor += 1;
         }
     }
 }
 
-/// Zero-allocation helper emitting `NoteOff` events for every bit set in `voices` and clearing it.
-fn emit_active_voice_note_offs(
-    voices: &mut ActiveVoiceBitset,
-    sample_offset: u32,
-    out_events: &mut Vec<SampleAccurateEvent>,
-) {
-    if voices.is_empty() {
-        return;
+enum Source {
+    Live,
+    Smf,
+}
+
+struct AcceptedEvents {
+    live: ActiveVoiceBitset,
+    smf: ActiveVoiceBitset,
+    drops: u64,
+}
+
+impl AcceptedEvents {
+    fn emit(
+        &mut self,
+        source: Source,
+        event: SampleAccurateEvent,
+        out: &mut Vec<SampleAccurateEvent>,
+    ) {
+        let result = admit(out, event);
+        self.drops += result.drops();
+        match result {
+            Admission::Rejected => return,
+            Admission::Silenced(_) => {
+                self.live.clear();
+                self.smf.clear();
+            }
+            Admission::Accepted | Admission::Displaced => {}
+        }
+        let voices = match source {
+            Source::Live => &mut self.live,
+            Source::Smf => &mut self.smf,
+        };
+        match event.kind {
+            PluginEventKind::NoteOn { channel, pitch, .. } => voices.note_on(channel, pitch),
+            PluginEventKind::NoteOff { channel, pitch, .. } => voices.note_off(channel, pitch),
+            PluginEventKind::ControlChange {
+                channel,
+                controller: CC_ALL_NOTES_OFF | CC_ALL_SOUND_OFF,
+                ..
+            } => {
+                // Both sources address the same instrument channel.
+                for pitch in 0..128 {
+                    self.smf.note_off(channel, pitch);
+                    self.live.note_off(channel, pitch);
+                }
+            }
+            _ => {}
+        }
     }
-    for ch in 0..16_u8 {
-        for pitch in 0..128_u8 {
-            if voices.is_active(ch, pitch) {
-                voices.note_off(ch, pitch);
-                if out_events.len() < out_events.capacity() {
-                    out_events.push(SampleAccurateEvent::note_off(sample_offset, ch, pitch, 0.0));
+
+    fn release_smf(&mut self, sample_offset: u32, out: &mut Vec<SampleAccurateEvent>) {
+        if self.smf.is_empty() {
+            return;
+        }
+        for ch in 0..16 {
+            for pitch in 0..128 {
+                if self.smf.is_active(ch, pitch) {
+                    self.emit(
+                        Source::Smf,
+                        SampleAccurateEvent::note_off(sample_offset, ch, pitch, 0.0),
+                        out,
+                    );
                 }
             }
         }
@@ -469,7 +512,6 @@ fn translate_midi_event(
     event: TimestampedMidiEvent,
     sample_offset: u32,
     cc88: &mut Cc88StateMachine,
-    voices: &mut ActiveVoiceBitset,
     velocity_curve: &RtVelocityCurve,
 ) -> Option<SampleAccurateEvent> {
     match cc88.process_event(event) {
@@ -479,7 +521,6 @@ fn translate_midi_event(
             velocity_norm,
             ..
         } => {
-            voices.note_on(channel, pitch);
             let (mapped_norm, mapped_14bit) = velocity_curve.evaluate_with_14bit(velocity_norm);
             Some(SampleAccurateEvent::note_on_14bit(
                 sample_offset,
@@ -494,15 +535,12 @@ fn translate_midi_event(
             pitch,
             release_velocity_norm,
             ..
-        } => {
-            voices.note_off(channel, pitch);
-            Some(SampleAccurateEvent::note_off(
-                sample_offset,
-                channel,
-                pitch,
-                release_velocity_norm,
-            ))
-        }
+        } => Some(SampleAccurateEvent::note_off(
+            sample_offset,
+            channel,
+            pitch,
+            release_velocity_norm,
+        )),
         ResolvedMidiEvent::Cc88PrefixLatched { .. } => None,
         ResolvedMidiEvent::PassThrough { message, .. } => match message {
             ParsedMidiMessage::ControlChange {
@@ -598,6 +636,36 @@ mod tests {
     use super::*;
     use msk_core::{CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER};
     use msk_midi::{load_smf_bytes, write_smf_960_from_events};
+
+    #[test]
+    fn saturated_note_burst_silences_all_channels_and_resynchronizes_both_sources() {
+        let mut scheduler = SampleAccurateScheduler::new();
+        let mut events = Vec::with_capacity(64);
+        for pitch in 0..64 {
+            let source = if pitch < 32 {
+                Source::Smf
+            } else {
+                Source::Live
+            };
+            scheduler.accepted.emit(
+                source,
+                SampleAccurateEvent::note_on(0, 1, pitch, 0.8),
+                &mut events,
+            );
+        }
+        scheduler.accepted.release_smf(5, &mut events);
+        assert_eq!(scheduler.take_event_drops(), 64);
+        assert!(scheduler.live_active_voices().is_empty());
+        assert!(scheduler.smf_active_voices().is_empty());
+        for channel in 0..16 {
+            assert!(events.contains(&SampleAccurateEvent::control_change(
+                5,
+                channel,
+                CC_ALL_SOUND_OFF,
+                0
+            )));
+        }
+    }
 
     #[test]
     fn live_events_emit_at_offset_zero_and_smf_ab_loop_chases_state_and_silences_active_voices()

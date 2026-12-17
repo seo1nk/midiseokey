@@ -135,3 +135,57 @@ fn audio_engine_kernel_performs_zero_allocs_and_zero_deallocs_in_rt_callback()
     );
     Ok(())
 }
+
+#[test]
+fn full_garbage_queue_defers_seek_and_preserves_fifo_without_rt_drop() -> Result<(), AudioError> {
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig {
+        garbage_capacity: 16,
+        ..Default::default()
+    })?;
+    handle.load_smf(Arc::new(generate_expressive_piano_demo()?))?;
+    for i in 1..=17 {
+        handle.seek_us(i * 1_000)?;
+    }
+    handle.remove_slot(1, None)?;
+    assert_no_rt_alloc("17 seeks with only 16 retirement slots", || {
+        for _ in 0..3 {
+            kernel.process_stereo(&mut [0.0; 32], &mut [0.0; 32], 0);
+        }
+    });
+    assert_eq!(handle.telemetry_snapshot().song_position_us, 16_000);
+    assert!(kernel.arena().is_slot_occupied(1));
+    assert_eq!(handle.collect_garbage(), 16);
+    assert_no_rt_alloc("resume deferred seek and slot removal", || {
+        kernel.process_stereo(&mut [0.0; 32], &mut [0.0; 32], 0);
+    });
+    assert_eq!(handle.telemetry_snapshot().song_position_us, 17_000);
+    assert!(!kernel.arena().is_slot_occupied(1));
+    assert_eq!(handle.collect_garbage(), 2);
+    Ok(())
+}
+
+#[test]
+fn replacing_smf_with_loop_needs_two_retirement_slots_before_pop() -> Result<(), AudioError> {
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig {
+        garbage_capacity: 16,
+        ..Default::default()
+    })?;
+    let demo = Arc::new(generate_expressive_piano_demo()?);
+    handle.load_smf(Arc::clone(&demo))?;
+    handle.set_ab_loop(Some(AbLoopRange::new(1_000, 50_000, true)?))?;
+    for _ in 0..15 {
+        handle.seek_us(25_000)?;
+    }
+    handle.load_smf(demo)?;
+    assert_no_rt_alloc("defer two retirements with one free slot", || {
+        kernel.process_stereo(&mut [0.0; 32], &mut [0.0; 32], 0);
+    });
+    assert_eq!(handle.telemetry_snapshot().song_position_us, 25_000);
+    assert_eq!(handle.collect_garbage(), 15);
+    assert_no_rt_alloc("retire old song and loop across ring wrap", || {
+        kernel.process_stereo(&mut [0.0; 32], &mut [0.0; 32], 0);
+    });
+    assert_eq!(handle.telemetry_snapshot().song_position_us, 0);
+    assert_eq!(handle.collect_garbage(), 2);
+    Ok(())
+}

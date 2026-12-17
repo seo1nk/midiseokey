@@ -8,7 +8,80 @@
 //! rebased relative to each sub-block (`0..sub_frames`) and zero heap allocation.
 
 use crate::error::AudioError;
-use msk_plugin::{MAX_PLUGIN_BLOCK_FRAMES, SampleAccurateEvent};
+use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_SOSTENUTO, CC_SUSTAIN};
+use msk_plugin::{MAX_PLUGIN_BLOCK_FRAMES, PluginEventKind, SampleAccurateEvent};
+
+pub(crate) fn is_release_cc(controller: u8, value: u8) -> bool {
+    matches!(controller, CC_ALL_SOUND_OFF | CC_ALL_NOTES_OFF)
+        || (matches!(controller, CC_SUSTAIN | CC_SOSTENUTO) && value <= 10)
+}
+
+fn is_release(kind: PluginEventKind) -> bool {
+    match kind {
+        PluginEventKind::NoteOff { .. } => true,
+        PluginEventKind::ControlChange {
+            controller, value, ..
+        } => is_release_cc(controller, value),
+        _ => false,
+    }
+}
+
+pub(crate) enum Admission {
+    Accepted,
+    Displaced,
+    Rejected,
+    Silenced(u64),
+}
+
+impl Admission {
+    pub(crate) fn drops(&self) -> u64 {
+        match self {
+            Self::Accepted => 0,
+            Self::Displaced | Self::Rejected => 1,
+            Self::Silenced(count) => *count,
+        }
+    }
+}
+
+// Never evict an individual NoteOn: its key may already be tracked by the scheduler.
+// Removing a controller and appending the release preserves ordering at equal offsets.
+pub(crate) fn admit(
+    events: &mut Vec<SampleAccurateEvent>,
+    event: SampleAccurateEvent,
+) -> Admission {
+    let result = if events.len() < events.capacity() {
+        Admission::Accepted
+    } else if !is_release(event.kind) {
+        return Admission::Rejected;
+    } else if let Some(index) = events
+        .iter()
+        .rposition(|ev| !matches!(ev.kind, PluginEventKind::NoteOn { .. }) && !is_release(ev.kind))
+    {
+        events.remove(index);
+        Admission::Displaced
+    } else if events.capacity() > 16 * 3 {
+        // Only notes and releases remain. Replace the whole burst with a bounded
+        // all-channel emergency release, including any pedals held in earlier blocks.
+        let lost = events.len() as u64;
+        events.clear();
+        for channel in 0..16 {
+            for cc in [CC_SUSTAIN, CC_SOSTENUTO, CC_ALL_SOUND_OFF] {
+                events.push(SampleAccurateEvent::control_change(
+                    event.sample_offset,
+                    channel,
+                    cc,
+                    0,
+                ));
+            }
+        }
+        Admission::Silenced(lost)
+    } else {
+        // Only possible with an undersized caller-provided scheduler buffer.
+        return Admission::Rejected;
+    };
+    events.push(event);
+    result
+}
 
 /// Default pre-allocated capacity for per-subblock event slicing scratch.
 pub const DEFAULT_SUBBLOCK_EVENT_CAPACITY: usize = 512;
@@ -32,6 +105,14 @@ impl Default for SubBlockSlicer {
 impl SubBlockSlicer {
     /// Creates a slicer enforcing `1 <= max_block_frames <= MAX_PLUGIN_BLOCK_FRAMES`.
     pub fn new(max_block_frames: usize) -> Result<Self, AudioError> {
+        Self::with_event_capacity(max_block_frames, DEFAULT_SUBBLOCK_EVENT_CAPACITY)
+    }
+
+    /// Creates a slicer with a custom pre-allocated event scratch capacity (avoiding any RT reallocation).
+    pub fn with_event_capacity(
+        max_block_frames: usize,
+        event_capacity: usize,
+    ) -> Result<Self, AudioError> {
         if max_block_frames == 0 || max_block_frames > MAX_PLUGIN_BLOCK_FRAMES {
             return Err(AudioError::InvalidBlockSize {
                 frames: max_block_frames,
@@ -40,18 +121,8 @@ impl SubBlockSlicer {
         }
         Ok(Self {
             max_block_frames,
-            event_scratch: Vec::with_capacity(DEFAULT_SUBBLOCK_EVENT_CAPACITY),
+            event_scratch: Vec::with_capacity(event_capacity.max(64)),
         })
-    }
-
-    /// Creates a slicer with a custom pre-allocated event scratch capacity (avoiding any RT reallocation).
-    pub fn with_event_capacity(
-        max_block_frames: usize,
-        event_capacity: usize,
-    ) -> Result<Self, AudioError> {
-        let mut slicer = Self::new(max_block_frames)?;
-        slicer.event_scratch = Vec::with_capacity(event_capacity.max(64));
-        Ok(slicer)
     }
 
     /// Returns the configured hard upper bound per sub-block (`<= MAX_PLUGIN_BLOCK_FRAMES`).
@@ -66,24 +137,23 @@ impl SubBlockSlicer {
     ///
     /// - Events with `sample_offset >= total_frames` are clamped into the final sub-block's last
     ///   sample so no event is silently lost on fractional rounding boundaries.
-    /// - Performs **zero heap allocations** as long as a single sub-block holds no more than
-    ///   `event_scratch.capacity()` events (excess events beyond capacity are dropped rather than
-    ///   allocating on the audio thread).
+    /// - Prioritizes releases without allocating and returns the number of dropped events.
     pub fn slice_process<F>(
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
         events: &[SampleAccurateEvent],
         mut f: F,
-    ) where
+    ) -> u64
+    where
         F: FnMut(usize, &mut [f32], &mut [f32], &[SampleAccurateEvent]),
     {
         let total_frames = left.len().min(right.len());
         if total_frames == 0 {
-            return;
+            return 0;
         }
 
-        let max_cap = self.event_scratch.capacity();
+        let mut drops = 0;
         let mut event_idx = 0_usize;
         let mut sub_start = 0_usize;
 
@@ -98,9 +168,7 @@ impl SubBlockSlicer {
                 let abs_off = ev.sample_offset as usize;
                 if abs_off < sub_end || is_last {
                     let rel_off = abs_off.saturating_sub(sub_start).min(sub_len - 1) as u32;
-                    if self.event_scratch.len() < max_cap {
-                        self.event_scratch.push(ev.with_offset(rel_off));
-                    }
+                    drops += admit(&mut self.event_scratch, ev.with_offset(rel_off)).drops();
                     event_idx += 1;
                 } else {
                     break;
@@ -115,6 +183,7 @@ impl SubBlockSlicer {
             );
             sub_start = sub_end;
         }
+        drops
     }
 }
 
@@ -122,6 +191,29 @@ impl SubBlockSlicer {
 mod tests {
     use super::*;
     use msk_plugin::PluginEventKind;
+
+    #[test]
+    fn full_slice_displaces_a_controller_and_preserves_release_order() {
+        let mut slicer = SubBlockSlicer::default();
+        let mut events = vec![SampleAccurateEvent::control_change(512, 0, 1, 1); 512];
+        events[0] = SampleAccurateEvent::note_on(512, 0, 60, 0.7);
+        events.push(SampleAccurateEvent::note_off(513, 0, 60, 0.0));
+        let drops = slicer.slice_process(
+            &mut [0.0; 514],
+            &mut [0.0; 514],
+            &events,
+            |start, _, _, slice| {
+                if start == 0 {
+                    assert!(slice.is_empty());
+                } else {
+                    assert_eq!(slice.len(), 512);
+                    assert_eq!(slice[0], events[0].with_offset(0));
+                    assert_eq!(slice[511], events[512].with_offset(1));
+                }
+            },
+        );
+        assert_eq!(drops, 1);
+    }
 
     #[test]
     fn slicer_handles_boundary_buffer_sizes_and_remaps_sample_offsets() -> Result<(), AudioError> {

@@ -35,7 +35,9 @@ pub struct AudioTelemetrySnapshot {
     pub peak_left: f32,
     /// Current right-channel linear peak amplitude (`0.0..=1.0+`).
     pub peak_right: f32,
-    /// Number of dropped events / queue overflows detected on the audio thread.
+    /// Number of dropped MIDI events, including lower-priority events displaced by releases.
+    pub event_drop_count: u64,
+    /// Stream errors and other non-MIDI overflows.
     pub overflow_count: u64,
 }
 
@@ -98,6 +100,7 @@ pub struct AudioTelemetry {
     peak_left_bits: AtomicU32,
     peak_right_bits: AtomicU32,
     overflow_count: AtomicU64,
+    event_drop_count: AtomicU64,
 }
 
 impl AudioTelemetry {
@@ -119,6 +122,7 @@ impl AudioTelemetry {
             peak_left_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_right_bits: AtomicU32::new(0.0_f32.to_bits()),
             overflow_count: AtomicU64::new(0),
+            event_drop_count: AtomicU64::new(0),
         }
     }
 
@@ -140,6 +144,7 @@ impl AudioTelemetry {
             peak_left: f32::from_bits(self.peak_left_bits.load(Ordering::Relaxed)),
             peak_right: f32::from_bits(self.peak_right_bits.load(Ordering::Relaxed)),
             overflow_count: self.overflow_count.load(Ordering::Relaxed),
+            event_drop_count: self.event_drop_count.load(Ordering::Relaxed),
         }
     }
 
@@ -155,6 +160,10 @@ impl AudioTelemetry {
         self.buffer_frames.store(buffer_frames, Ordering::Relaxed);
         self.driver_out_latency_frames
             .store(driver_out_latency_frames, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_buffer_frames(&self, frames: u32) {
+        self.buffer_frames.store(frames, Ordering::Relaxed);
     }
 
     /// Updates driver hardware output latency in frames.
@@ -208,7 +217,13 @@ impl AudioTelemetry {
             .store(total_frames, Ordering::Release);
     }
 
-    /// Increments the overflow / dropped-event diagnostic counter.
+    pub(crate) fn record_event_drops(&self, count: u64) {
+        if count != 0 {
+            self.event_drop_count.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Increments the stream overflow diagnostic counter.
     #[inline]
     pub fn record_overflow(&self, count: u64) {
         self.overflow_count.fetch_add(count, Ordering::Relaxed);

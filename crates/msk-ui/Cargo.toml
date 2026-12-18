@@ -16,7 +16,6 @@ msk-midi.workspace = true
 msk-plugin.workspace = true
 msk-scene.workspace = true
 raw-window-handle.workspace = true
-rtrb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

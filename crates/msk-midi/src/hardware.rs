@@ -5,9 +5,17 @@
 //! shared [`MonotonicClock`] anchored to `std::time::Instant`.
 
 use crate::error::MidiError;
+use crate::{ActiveVoiceBitset, recording::RecordingInput};
 use midir::{Ignore, MidiInput, MidiInputConnection};
-use msk_core::{EVENT_FLAG_LIVE_INPUT, TimestampedMidiEvent};
-use rtrb::Producer;
+use msk_core::{
+    CC_SOSTENUTO, CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT, EVENT_FLAG_SYNTHETIC, ParsedMidiMessage,
+    TimestampedMidiEvent,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 /// Application-wide monotonic clock anchor (`std::time::Instant`).
@@ -59,6 +67,8 @@ impl MonotonicClock {
 pub struct MidiPortInfo {
     /// Zero-based port index as reported by `midir`.
     pub index: usize,
+    /// Stable OS endpoint identifier for detecting hot-unplug and reordering.
+    pub id: String,
     /// Human-readable OS port name.
     pub name: String,
 }
@@ -109,9 +119,143 @@ pub fn list_input_ports() -> Result<Vec<MidiPortInfo>, MidiError> {
         let name = midi_in
             .port_name(port)
             .unwrap_or_else(|_| format!("Unknown MIDI Input #{index}"));
-        out.push(MidiPortInfo { index, name });
+        out.push(MidiPortInfo {
+            index,
+            name,
+            id: port.id(),
+        });
     }
     Ok(out)
+}
+
+/// One callback owns all three producers. Audio is supplied by msk-audio to
+/// keep its panic generation and overflow policy independent of the other sinks.
+pub struct HardwareMidiFanout<A> {
+    audio: A,
+    recording: RecordingInput,
+    visual: Producer<TimestampedMidiEvent>,
+    ready: Arc<AtomicBool>,
+    overflow: Arc<AtomicBool>,
+}
+
+/// Drawing-only receiver. Poll the flag off the callback thread to coalesce wakes.
+pub struct VisualMidiReceiver {
+    rx: Consumer<TimestampedMidiEvent>,
+    ready: Arc<AtomicBool>,
+    overflow: Arc<AtomicBool>,
+}
+
+impl<A: FnMut(TimestampedMidiEvent)> HardwareMidiFanout<A> {
+    /// Allocates the visual ring before installing the callback.
+    pub fn new(audio: A, recording: RecordingInput, capacity: usize) -> (Self, VisualMidiReceiver) {
+        let (visual, rx) = RingBuffer::new(capacity.max(1));
+        let ready = Arc::new(AtomicBool::new(false));
+        let overflow = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                audio,
+                recording,
+                visual,
+                ready: ready.clone(),
+                overflow: overflow.clone(),
+            },
+            VisualMidiReceiver {
+                rx,
+                ready,
+                overflow,
+            },
+        )
+    }
+
+    /// Bounded callback work. A full or stalled consumer never blocks another sink.
+    #[inline]
+    pub fn push(&mut self, event: TimestampedMidiEvent) {
+        (self.audio)(event);
+        self.recording.push(event);
+        if self.visual.push(event).is_err() {
+            self.overflow.store(true, Ordering::Relaxed);
+        }
+        self.ready.store(true, Ordering::Release);
+    }
+}
+
+impl VisualMidiReceiver {
+    /// Shared non-blocking notification flag for a background wake task.
+    pub fn notification(&self) -> Arc<AtomicBool> {
+        self.ready.clone()
+    }
+
+    /// Drains a bounded snapshot and reports whether a visual event was lost.
+    pub fn drain(&mut self, out: &mut Vec<TimestampedMidiEvent>) -> bool {
+        self.ready.store(false, Ordering::Release);
+        let overflow = self.overflow.swap(false, Ordering::AcqRel);
+        for _ in 0..self.rx.slots() {
+            if let Ok(event) = self.rx.pop() {
+                out.push(event);
+            }
+        }
+        overflow
+    }
+}
+
+/// Per-input key and pedal state. Each consumer tracks only events it received.
+#[derive(Clone, Default)]
+pub struct HeldMidi {
+    notes: ActiveVoiceBitset,
+    pedals: [[bool; 16]; 2],
+}
+
+impl HeldMidi {
+    /// Whether the key is currently down on the specified MIDI channel.
+    pub const fn key_down(&self, channel: u8, pitch: u8) -> bool {
+        self.notes.is_active(channel, pitch)
+    }
+
+    /// Whether sustain has a nonzero value on the specified channel.
+    pub const fn sustain_down(&self, channel: u8) -> bool {
+        self.pedals[0][(channel & 0x0f) as usize]
+    }
+
+    /// Tracks physical keys, including velocity-zero releases and half pedals.
+    pub fn apply(&mut self, event: TimestampedMidiEvent) {
+        self.notes.apply_event(event);
+        if let ParsedMidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } = event.parse()
+        {
+            match controller {
+                CC_SUSTAIN => self.pedals[0][channel as usize] = value != 0,
+                CC_SOSTENUTO => self.pedals[1][channel as usize] = value != 0,
+                _ => {}
+            }
+        }
+    }
+
+    /// Emits releases without allocating, including on the audio thread.
+    pub fn release(&mut self, now: u64, port: u16, mut emit: impl FnMut(TimestampedMidiEvent)) {
+        let flags = EVENT_FLAG_LIVE_INPUT | EVENT_FLAG_SYNTHETIC;
+        for ch in 0..16 {
+            for (index, cc) in [CC_SUSTAIN, CC_SOSTENUTO].into_iter().enumerate() {
+                if std::mem::take(&mut self.pedals[index][ch as usize]) {
+                    emit(TimestampedMidiEvent::control_change(
+                        now, ch, cc, 0, port, flags,
+                    ));
+                }
+            }
+            if !self.notes.is_empty() {
+                for pitch in 0..128 {
+                    if self.notes.is_active(ch, pitch) {
+                        emit(TimestampedMidiEvent::note_off(
+                            now, ch, pitch, 0, port, flags,
+                        ));
+                    }
+                }
+            }
+        }
+        self.notes.clear();
+    }
 }
 
 /// Active RAII connection to a hardware/virtual MIDI input port.
@@ -119,6 +263,7 @@ pub fn list_input_ports() -> Result<Vec<MidiPortInfo>, MidiError> {
 /// Dropping this handle cleanly closes the underlying `midir` stream.
 pub struct HardwareMidiInput {
     _connection: MidiInputConnection<()>,
+    endpoint_id: String,
     port_name: String,
     port_id: u16,
     clock: MonotonicClock,
@@ -165,6 +310,7 @@ impl HardwareMidiInput {
 
         Ok(Self {
             _connection: connection,
+            endpoint_id: port.id(),
             port_name,
             port_id,
             clock,
@@ -201,6 +347,11 @@ impl HardwareMidiInput {
         Self::connect_by_index_with_callback(port_index, port_id, clock, move |ev| {
             let _ = producer.push(ev);
         })
+    }
+
+    /// OS identifier of the connected endpoint.
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
     }
 
     /// Returns the connected OS port name.

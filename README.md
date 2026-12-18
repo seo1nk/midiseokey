@@ -18,7 +18,8 @@ Designed for experienced pianists, live streamers, and video creators who want t
   - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while `LiveVisualDelayQueue` aligns the visual keyboard & rising bars to `buffer + driver_out + effective_pdc - gpu + obs_offset`.
   - **SMF playback**: sample-accurate Format 0 / Format 1 playback with variable tempo maps, CA-031 14-bit `CC88` velocity support, `0.25x–2.00x` speed, click-free Seek & A-B Loop via O(log N) **MIDI State Chase**, and a 128-bucket **Note Density Minimap**.
   - **Always-on 30-minute Retrospective MIDI Capture** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `./recordings/`.
-  - **Crash-resilient MIDI WAL Journal** (`./recovery/live_session.wal`) with CRC32 frame verification and startup recovery banner.
+  - Hardware MIDI feeds audio, recording and drawing through independent SPSC rings. Audio and recording continue while the UI is busy.
+  - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `./recordings/` or **Discard WAL** to delete that session. Unresolved sessions survive subsequent launches.
 - **Broadcast-First `gpui` 0.3 UI & Zero-UI OBS ViewOnly Window (`msk-ui`)**
   - **Unified Falling & Rising modes** (physical key press duration only; `CC64` sustain never bloats note bars).
   - **Anti-flicker Sustain Pedal Ambient** (`PedalSmoother`: `180 ms` attack / `520 ms` release):

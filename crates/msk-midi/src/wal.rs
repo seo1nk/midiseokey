@@ -9,7 +9,7 @@ use crate::error::MidiError;
 use crate::smf::write_smf_960_from_events;
 use msk_core::{DEFAULT_TEMPO_US_PER_QUARTER, TimestampedMidiEvent};
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,31 +33,46 @@ pub struct WalRecoveryReport {
     pub truncated_tail_bytes: usize,
 }
 
+pub(crate) fn open_locked(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow reads and our own unlink, but no competing writer.
+        options.share_mode(1 | 4);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    Ok(file)
+}
+
 /// Append-only WAL writer for crash-safe MIDI session persistence.
 pub struct MidiWalWriter {
-    writer: BufWriter<File>,
+    writer: File,
+    retry_offset: Option<u64>,
     events_written: u64,
 }
 
 impl MidiWalWriter {
-    /// Creates (truncating if it already exists) a new WAL journal file with header synced.
+    /// Creates a new WAL exclusively. Never truncates an existing session.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, MidiError> {
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)?;
-        let mut writer = BufWriter::new(file);
+        Self::create_in_directory(path.as_ref())
+    }
+
+    pub(crate) fn create_in_directory(path: &Path) -> Result<Self, MidiError> {
+        let mut writer = open_locked(path, true)?;
         write_header(&mut writer)?;
-        writer.flush()?;
-        writer.get_ref().sync_data()?;
+        writer.sync_data()?;
         Ok(Self {
             writer,
+            retry_offset: None,
             events_written: 0,
         })
     }
@@ -65,22 +80,27 @@ impl MidiWalWriter {
     /// Opens an existing WAL journal for appending, or creates a fresh one if absent or empty.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, MidiError> {
         let p = path.as_ref();
-        if !p.exists() || std::fs::metadata(p)?.len() == 0 {
+        if !p.try_exists()? {
             return Self::create(p);
         }
 
-        let mut file = OpenOptions::new().read(true).write(true).open(p)?;
+        let mut file = open_locked(p, false)?;
+        if file.metadata()?.len() == 0 {
+            write_header(&mut file)?;
+            file.sync_data()?;
+            file.rewind()?;
+        }
         let mut header_buf = [0_u8; WAL_HEADER_SIZE];
-        file.read_exact(&mut header_buf).map_err(|_| {
-            MidiError::InvalidWalHeader {
+        file.read_exact(&mut header_buf)
+            .map_err(|_| MidiError::InvalidWalHeader {
                 reason: "file shorter than 24-byte header",
-            }
-        })?;
+            })?;
         parse_header(&header_buf)?;
         file.seek(SeekFrom::End(0))?;
 
         Ok(Self {
-            writer: BufWriter::new(file),
+            writer: file,
+            retry_offset: None,
             events_written: 0,
         })
     }
@@ -107,10 +127,18 @@ impl MidiWalWriter {
         }
         let crc = compute_frame_crc(count, &payload);
 
+        // Never append behind a torn frame. Only the current writer's own
+        // incomplete tail can be rolled back, never an earlier session.
+        if let Some(offset) = self.retry_offset {
+            self.writer.set_len(offset)?;
+            self.writer.seek(SeekFrom::Start(offset))?;
+        }
+        self.retry_offset = Some(self.writer.stream_position()?);
         self.writer.write_all(&FRAME_MAGIC.to_le_bytes())?;
         self.writer.write_all(&count.to_le_bytes())?;
         self.writer.write_all(&crc.to_le_bytes())?;
         self.writer.write_all(&payload)?;
+        self.retry_offset = None;
         self.events_written = self.events_written.saturating_add(events.len() as u64);
         Ok(())
     }
@@ -118,7 +146,7 @@ impl MidiWalWriter {
     /// Flushes buffered frames to the OS and calls `sync_data()` for crash durability.
     pub fn flush(&mut self) -> Result<(), MidiError> {
         self.writer.flush()?;
-        self.writer.get_ref().sync_data()?;
+        self.writer.sync_data()?;
         Ok(())
     }
 
@@ -297,6 +325,26 @@ fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use msk_core::{CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT};
+
+    #[test]
+    fn retry_after_torn_write_preserves_the_last_complete_frame() -> Result<(), MidiError> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("test.wal");
+        let mut writer = MidiWalWriter::create(&path)?;
+        let on = TimestampedMidiEvent::note_on(1, 0, 60, 90, 0, EVENT_FLAG_LIVE_INPUT);
+        let off = TimestampedMidiEvent::note_off(2, 0, 60, 0, 0, EVENT_FLAG_LIVE_INPUT);
+        writer.append_event(on)?;
+        writer.flush()?;
+        // Simulate write_all failing partway through a second frame.
+        writer.retry_offset = Some(writer.writer.stream_position()?);
+        writer.writer.write_all(&FRAME_MAGIC.to_le_bytes())?;
+        writer.append_event(off)?;
+        writer.flush()?;
+        let recovered = recover_wal_file(path)?;
+        assert_eq!(recovered.events, [on, off]);
+        assert_eq!(recovered.truncated_tail_bytes, 0);
+        Ok(())
+    }
 
     #[test]
     fn wal_recovers_intact_frames_and_ignores_truncated_tail() -> Result<(), MidiError> {

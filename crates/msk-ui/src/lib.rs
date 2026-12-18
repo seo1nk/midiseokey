@@ -20,8 +20,8 @@ pub mod visualizer;
 pub use control_view::ControlWindowView;
 pub use controller::{
     AppController, CrashRecoveryInfo, DEFAULT_KEYBOARD_HEIGHT_RATIO, InstrumentSelection,
-    MINIMAP_BUCKET_COUNT, PLAYBACK_SPEED_PRESETS, RECORDINGS_DIR, ViewOnlyPreset,
-    WAL_RECOVERY_PATH, format_time_us, init_controller, pc_key_to_midi_pitch,
+    MINIMAP_BUCKET_COUNT, PLAYBACK_SPEED_PRESETS, RECORDINGS_DIR, ViewOnlyPreset, format_time_us,
+    init_controller, pc_key_to_midi_pitch,
 };
 pub use error::UiError;
 pub use macos_window::{AppNapGuard, configure_transparent_obs_window};

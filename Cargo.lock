@@ -2951,6 +2951,7 @@ dependencies = [
  "msk-plugin",
  "rtrb",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "triple_buffer",
 ]
@@ -2967,11 +2968,15 @@ dependencies = [
 name = "msk-midi"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "dirs",
  "midir",
  "midly",
  "msk-core",
  "rtrb",
+ "rustix",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -3012,7 +3017,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
- "rtrb",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

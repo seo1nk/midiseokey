@@ -50,6 +50,10 @@ pub enum MidiError {
         reason: &'static str,
     },
 
+    /// The recording thread exited before a request could be queued.
+    #[error("recording worker unavailable")]
+    RecorderOffline,
+
     /// Failed to initialize `midir` MIDI input backend.
     #[error("failed to initialize MIDI input subsystem: {0}")]
     MidiInit(String),

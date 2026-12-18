@@ -96,7 +96,7 @@ fn audio_engine_kernel_performs_zero_allocs_and_zero_deallocs_in_rt_callback()
     let mut inter_2048 = vec![0.0_f32; 2048 * 2];
 
     // Push live MIDI, velocity curve change, routing reorder, live-bypass toggle, and seek off-RT.
-    handle.set_velocity_curve(&VelocityCurve::from_preset(VelocityCurvePreset::Soft));
+    handle.set_velocity_curve(&VelocityCurve::from_preset(VelocityCurvePreset::Soft))?;
     handle.push_live_midi(TimestampedMidiEvent::note_on(1_000, 0, 60, 100, 0, 0))?;
     handle.update_routing(RoutingPlan::from_order(&[0, 2, 1])?)?;
     handle.set_live_bypass_high_pdc(true)?;
@@ -187,5 +187,66 @@ fn replacing_smf_with_loop_needs_two_retirement_slots_before_pop() -> Result<(),
     });
     assert_eq!(handle.telemetry_snapshot().song_position_us, 0);
     assert_eq!(handle.collect_garbage(), 2);
+    Ok(())
+}
+
+#[test]
+fn hardware_plays_and_checkpoints_while_visual_consumer_is_stalled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use msk_midi::{
+        HardwareMidiFanout, recording::RecordingWorker, recover_wal_file, stamp_raw_midi_message,
+    };
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("wal");
+    let (mut worker, _updates) =
+        RecordingWorker::start(Some(dir.clone()), root.path().join("mid"))?;
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig::default())?;
+    let audio = handle.connect_hardware_midi()?;
+    let recording = worker.connect(3, 0)?;
+    // Leave the one-element drawing ring full. No GPUI or wake handler exists here.
+    let (mut callback, _visual) = HardwareMidiFanout::new(audio, recording, 1);
+    let pedal = stamp_raw_midi_message(&[0xb2, 64, 127], 1, 3).ok_or("pedal")?;
+    let note = stamp_raw_midi_message(&[0x92, 60, 110], 2, 3).ok_or("note")?;
+    assert_no_rt_alloc("hardware fanout and full drawing queue", || {
+        callback.push(pedal);
+        callback.push(note);
+    });
+    assert_no_rt_alloc("install and consume hardware MIDI", || {
+        kernel.process_stereo(&mut [0.; 512], &mut [0.; 512], 10);
+    });
+    assert!(handle.telemetry_snapshot().peak_left > 0.01);
+
+    // Assert persistence before any UI command, disconnect or shutdown.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut files) = std::fs::read_dir(&dir)
+            && let Some(Ok(file)) = files.next()
+            && let Ok(report) = recover_wal_file(file.path())
+            && !report.events.is_empty()
+        {
+            assert_eq!(report.events, [pedal, note]);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker did not checkpoint hardware events"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(worker.event_count(), 2);
+    drop(callback);
+    worker.disconnect(20)?;
+    let mut next = handle.connect_hardware_midi()?;
+    assert_no_rt_alloc("release notes and retire old hardware ring", || {
+        next(TimestampedMidiEvent::note_on(30, 1, 65, 80, 4, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 40);
+    });
+    assert_eq!(handle.collect_garbage(), 1);
+    worker.shutdown(50)?;
+    worker.completion().recv_blocking()?;
+    assert_eq!(worker.event_count(), 4);
+    assert_eq!(std::fs::read_dir(dir)?.count(), 0);
     Ok(())
 }

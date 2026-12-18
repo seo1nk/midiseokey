@@ -214,7 +214,7 @@ fn run_self_test_headless() -> Result<()> {
     println!("[self-test] 2/4 Driving AudioEngineKernel offline (Piano + Reverb + High-PDC + Live Bypass)...");
     let config = AudioEngineConfig::default();
     let (mut handle, mut kernel) = create_default_audio_engine(config)?;
-    handle.set_velocity_curve(&VelocityCurve::from_preset(VelocityCurvePreset::Soft));
+    handle.set_velocity_curve(&VelocityCurve::from_preset(VelocityCurvePreset::Soft))?;
     handle.load_smf(Arc::clone(&demo_smf))?;
     handle.set_playing(true)?;
 

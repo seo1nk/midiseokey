@@ -1,0 +1,560 @@
+//! Single owner of the retrospective buffer, explicit takes and session journal.
+//! The callback publishes only fixed-size events. Control requests carry a
+//! producer position so a delayed worker still cuts takes at the right event.
+
+use crate::session::{self, Candidate, Journal};
+use crate::{
+    DEFAULT_TAKE_SILENCE_GAP_US, HeldMidi, MidiError, RetrospectiveMidiBuffer, WalRecoveryReport,
+    write_smf_960_from_events,
+};
+use async_channel::{Receiver, Sender};
+use msk_core::{DEFAULT_TEMPO_US_PER_QUARTER, TimestampedMidiEvent};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+/// Prior session offered to the user. Cloning shares the recovered events.
+#[derive(Clone, Debug)]
+pub struct RecoveryInfo {
+    /// Identifies this candidate across asynchronous export/discard requests.
+    pub path: PathBuf,
+    /// Intact frames salvaged before any torn tail.
+    pub report: Arc<WalRecoveryReport>,
+}
+
+/// Worker-to-UI notifications, never sent by the MIDI callback.
+#[derive(Debug)]
+pub enum RecordingUpdate {
+    /// Status or error for the user.
+    Status(String),
+    /// Most recent unresolved prior session.
+    Recovery(Option<RecoveryInfo>),
+    /// Completed publication of a new MIDI file.
+    Saved(PathBuf),
+}
+
+#[derive(Default)]
+struct Position {
+    published: AtomicUsize,
+    requests: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+/// Dedicated SPSC producer owned by the hardware callback.
+pub struct RecordingInput {
+    tx: Producer<TimestampedMidiEvent>,
+    position: Arc<Position>,
+}
+
+impl RecordingInput {
+    pub(crate) fn push(&mut self, event: TimestampedMidiEvent) {
+        if self.tx.push(event).is_ok() {
+            self.position.published.fetch_add(1, Ordering::Release);
+        } else {
+            self.position.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct Source {
+    rx: Consumer<TimestampedMidiEvent>,
+    position: Arc<Position>,
+    consumed: usize,
+    port: u16,
+}
+
+enum Command {
+    Attach(Option<Source>, u64),
+    Pc(TimestampedMidiEvent),
+    Start,
+    Stop,
+    Retrospective,
+    Resolve(PathBuf, bool),
+    Shutdown(u64),
+}
+
+type Request = (usize, Command);
+
+/// Non-blocking control endpoint. Dropping it without shutdown preserves the WAL.
+pub struct RecordingWorker {
+    requests: mpsc::Sender<Request>,
+    position: Arc<Position>,
+    count: Arc<AtomicUsize>,
+    done: Receiver<()>,
+}
+
+impl RecordingWorker {
+    /// Starts a dedicated thread. Pass None for the platform application data directory.
+    pub fn start(
+        recovery: Option<PathBuf>,
+        recordings: PathBuf,
+    ) -> io::Result<(Self, Receiver<RecordingUpdate>)> {
+        let (requests, rx) = mpsc::channel();
+        let (updates, events) = async_channel::unbounded();
+        let (finish, done) = async_channel::bounded(1);
+        let count = Arc::new(AtomicUsize::new(0));
+        let worker_count = count.clone();
+        std::thread::Builder::new()
+            .name("msk-recording".into())
+            .spawn(move || {
+                let dir = recovery
+                    .or_else(|| dirs::data_local_dir().map(|p| p.join("midiseokey/recovery")));
+                let mut worker = Recorder::new(dir, recordings, updates, worker_count);
+                worker.run(rx);
+                drop(worker);
+                let _ = finish.try_send(());
+            })?;
+        Ok((
+            Self {
+                requests,
+                position: Arc::default(),
+                count,
+                done,
+            },
+            events,
+        ))
+    }
+
+    fn send(&self, command: Command) -> Result<(), MidiError> {
+        // Reserve the boundary before reading the hardware cursor. Otherwise
+        // a preemption between load and send can let the worker drain past it.
+        self.position.requests.fetch_add(1, Ordering::SeqCst);
+        let boundary = self.position.published.load(Ordering::SeqCst);
+        self.requests
+            .send((boundary, command))
+            .map_err(|_| MidiError::RecorderOffline)
+    }
+
+    /// Installs a fresh hardware input after the previous callback has stopped.
+    pub fn connect(&mut self, port: u16, now: u64) -> Result<RecordingInput, MidiError> {
+        let (tx, rx) = RingBuffer::new(16384);
+        let position = Arc::new(Position::default());
+        self.send(Command::Attach(
+            Some(Source {
+                rx,
+                position: position.clone(),
+                consumed: 0,
+                port,
+            }),
+            now,
+        ))?;
+        self.position = position.clone();
+        Ok(RecordingInput { tx, position })
+    }
+
+    /// Drains the stopped input and closes held notes and pedals.
+    pub fn disconnect(&mut self, now: u64) -> Result<(), MidiError> {
+        self.send(Command::Attach(None, now))?;
+        self.position = Arc::default();
+        Ok(())
+    }
+
+    /// Sends a keyboard event in order with control requests.
+    pub fn push_pc(&self, event: TimestampedMidiEvent) -> Result<(), MidiError> {
+        self.send(Command::Pc(event))
+    }
+
+    /// Starts an explicit recording or stops and exports it.
+    pub fn set_recording(&self, enabled: bool) -> Result<(), MidiError> {
+        self.send(if enabled {
+            Command::Start
+        } else {
+            Command::Stop
+        })
+    }
+
+    /// Exports the latest retrospective take.
+    pub fn save_retrospective(&self) -> Result<(), MidiError> {
+        self.send(Command::Retrospective)
+    }
+
+    /// Exports the indicated candidate. A failed save leaves it available.
+    pub fn recover(&self, info: &RecoveryInfo) -> Result<(), MidiError> {
+        self.send(Command::Resolve(info.path.clone(), true))
+    }
+
+    /// Explicitly discards only the indicated candidate.
+    pub fn discard(&self, info: &RecoveryInfo) -> Result<(), MidiError> {
+        self.send(Command::Resolve(info.path.clone(), false))
+    }
+
+    /// Latest number of events retained by the retrospective ring.
+    pub fn event_count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Requests final drain, sync and clean removal without waiting for I/O.
+    pub fn shutdown(&self, now: u64) -> Result<(), MidiError> {
+        self.send(Command::Shutdown(now))
+    }
+
+    /// Completion notification for async application shutdown.
+    pub fn completion(&self) -> Receiver<()> {
+        self.done.clone()
+    }
+}
+
+struct Recorder {
+    recovery: Option<PathBuf>,
+    recordings: PathBuf,
+    updates: Sender<RecordingUpdate>,
+    count: Arc<AtomicUsize>,
+    source: Option<Source>,
+    held: HeldMidi,
+    retrospective: RetrospectiveMidiBuffer,
+    explicit: Option<Vec<TimestampedMidiEvent>>,
+    journal: Journal,
+    candidates: Vec<Candidate>,
+    scanned: bool,
+    save_failed: bool,
+}
+
+impl Recorder {
+    fn new(
+        recovery: Option<PathBuf>,
+        recordings: PathBuf,
+        updates: Sender<RecordingUpdate>,
+        count: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            recovery,
+            recordings,
+            updates,
+            count,
+            source: None,
+            held: HeldMidi::default(),
+            retrospective: RetrospectiveMidiBuffer::new(),
+            explicit: None,
+            journal: Journal::default(),
+            candidates: Vec::new(),
+            scanned: false,
+            save_failed: false,
+        }
+    }
+
+    fn notify(&self, update: RecordingUpdate) {
+        let _ = self.updates.try_send(update);
+    }
+
+    fn status(&self, message: impl Into<String>) {
+        self.notify(RecordingUpdate::Status(message.into()));
+    }
+
+    fn announce_candidate(&self) {
+        self.notify(RecordingUpdate::Recovery(self.candidates.last().map(|c| {
+            RecoveryInfo {
+                path: c.path.clone(),
+                report: c.report.clone(),
+            }
+        })));
+    }
+
+    fn checkpoint(&mut self) -> Result<(), MidiError> {
+        let dir = self
+            .recovery
+            .as_deref()
+            .ok_or_else(|| io::Error::other("no application data directory"))?;
+        if !self.scanned {
+            self.candidates =
+                session::discover(dir, |err| self.status(format!("WAL read failed: {err}")))?;
+            self.scanned = true;
+            self.announce_candidate();
+        }
+        self.journal.checkpoint(dir)
+    }
+
+    fn run(&mut self, rx: mpsc::Receiver<Request>) {
+        let mut next = Instant::now();
+        loop {
+            if Instant::now() >= next {
+                if let Err(err) = self.checkpoint() {
+                    self.status(format!("WAL checkpoint failed, retrying: {err}"));
+                }
+                next = Instant::now() + Duration::from_secs(1);
+            }
+            let mut wait = next.saturating_duration_since(Instant::now());
+            if let Some(source) = &self.source {
+                let published = source.position.published.load(Ordering::SeqCst);
+                if source.position.requests.load(Ordering::SeqCst) == 0 {
+                    self.drain(published);
+                }
+                wait = wait.min(Duration::from_millis(4));
+            }
+            let request = match rx.recv_timeout(wait) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Unclean exit: retain the journal for the next launch.
+                    if let Some(source) = &self.source {
+                        self.drain(source.position.published.load(Ordering::Acquire));
+                    }
+                    if let Err(err) = self.checkpoint() {
+                        self.status(format!("Last WAL checkpoint failed: {err}"));
+                    }
+                    break;
+                }
+            };
+            if let Some(source) = &self.source {
+                source.position.requests.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.drain(request.0);
+            if let Command::Shutdown(now) = request.1 {
+                self.release(now);
+                if let Err(err) = self.finish() {
+                    self.status(format!("Recording shutdown failed: {err}"));
+                }
+                break;
+            }
+            if let Err(err) = self.handle(request.1) {
+                self.status(format!("Recording operation failed: {err}"));
+            }
+        }
+    }
+
+    fn drain(&mut self, boundary: usize) {
+        let Some(mut source) = self.source.take() else {
+            return;
+        };
+        while source.consumed < boundary {
+            let Ok(event) = source.rx.pop() else { break };
+            source.consumed += 1;
+            self.held.apply(event);
+            self.capture(event);
+        }
+        let lost = source.position.dropped.swap(0, Ordering::Relaxed);
+        if lost != 0 {
+            self.status(format!("Recording input overflow: {lost} events lost"));
+        }
+        self.source = Some(source);
+    }
+
+    fn release(&mut self, now: u64) {
+        if let Some(source) = self.source.take() {
+            std::mem::take(&mut self.held).release(now, source.port, |event| self.capture(event));
+        }
+    }
+
+    fn capture(&mut self, event: TimestampedMidiEvent) {
+        self.retrospective.push(event);
+        self.journal.push(event);
+        if let Some(take) = &mut self.explicit {
+            take.push(event);
+        }
+        self.count
+            .store(self.retrospective.len(), Ordering::Release);
+    }
+
+    fn handle(&mut self, command: Command) -> Result<(), MidiError> {
+        match command {
+            Command::Attach(source, now) => {
+                self.release(now);
+                self.source = source;
+            }
+            Command::Pc(event) => self.capture(event),
+            Command::Start => {
+                self.explicit.get_or_insert_with(Vec::new);
+            }
+            Command::Stop => self.stop()?,
+            Command::Retrospective => {
+                if let Some(bytes) = self
+                    .retrospective
+                    .export_latest_take_smf_960(DEFAULT_TAKE_SILENCE_GAP_US)?
+                {
+                    let path = session::save(&self.recordings, "retro_take", &bytes)?;
+                    self.notify(RecordingUpdate::Saved(path));
+                } else {
+                    self.status("No retrospective MIDI events captured");
+                }
+            }
+            Command::Resolve(path, export) => self.resolve(&path, export)?,
+            Command::Shutdown(_) => {}
+        }
+        Ok(())
+    }
+
+    fn export(&self, prefix: &str, events: &[TimestampedMidiEvent]) -> Result<PathBuf, MidiError> {
+        let bytes = write_smf_960_from_events(events, DEFAULT_TEMPO_US_PER_QUARTER)?;
+        Ok(session::save(&self.recordings, prefix, &bytes)?)
+    }
+
+    fn stop(&mut self) -> Result<(), MidiError> {
+        if let Some(take) = self.explicit.take() {
+            if take.is_empty() {
+                self.status("Recording stopped (no events)");
+            } else {
+                match self.export("rec", &take) {
+                    Ok(path) => self.notify(RecordingUpdate::Saved(path)),
+                    Err(err) => {
+                        // Keep this session recoverable even after a normal quit.
+                        self.save_failed = true;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, path: &Path, export: bool) -> Result<(), MidiError> {
+        // A queued double click must never resolve the following candidate.
+        let Some(candidate) = self.candidates.last().filter(|c| c.path == path) else {
+            return Ok(());
+        };
+        if export {
+            let saved = self.export("recovered", &candidate.report.events)?;
+            self.notify(RecordingUpdate::Saved(saved));
+        }
+        fs::remove_file(path)?;
+        self.candidates.pop();
+        self.announce_candidate();
+        if !export {
+            self.status("Recovery discarded");
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), MidiError> {
+        let checkpoint = self.checkpoint();
+        // A broken recovery directory must not prevent exporting a live take.
+        self.stop()?;
+        checkpoint?;
+        if !self.save_failed {
+            std::mem::take(&mut self.journal).clean()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MidiWalWriter, load_smf_file, recover_wal_file};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    const ON: TimestampedMidiEvent = TimestampedMidiEvent::note_on(10, 3, 62, 100, 5, 1);
+    const OFF: TimestampedMidiEvent = TimestampedMidiEvent::note_off(200_000, 3, 62, 0, 5, 1);
+
+    fn prior_session(dir: &Path) -> Result<PathBuf, MidiError> {
+        let path = dir.join("session_1000_42.wal");
+        let mut writer = MidiWalWriter::create(&path)?;
+        writer.append_batch(&[ON, OFF])?;
+        writer.flush()?;
+        Ok(path)
+    }
+
+    fn candidate(updates: &Receiver<RecordingUpdate>) -> io::Result<RecoveryInfo> {
+        match updates.recv_blocking() {
+            Ok(RecordingUpdate::Recovery(Some(info))) => Ok(info),
+            other => Err(io::Error::other(format!(
+                "expected recovery, got {other:?}"
+            ))),
+        }
+    }
+
+    #[test]
+    fn another_crash_during_startup_keeps_both_generations_recoverable() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("recovery");
+        let out = root.path().join("out");
+        let old = prior_session(&dir)?;
+        let original = fs::read(&old)?;
+        let (worker, updates) = RecordingWorker::start(Some(dir.clone()), out.clone())?;
+        assert_eq!(candidate(&updates)?.path, old);
+        worker.push_pc(ON)?;
+        let done = worker.completion();
+        // Abandon the second session before resolving the old candidate.
+        drop(worker);
+        done.recv_blocking()?;
+        assert_eq!(fs::read(&old)?, original);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+
+        let (worker, updates) = RecordingWorker::start(Some(dir.clone()), out)?;
+        let newest = candidate(&updates)?;
+        assert_ne!(newest.path, old);
+        assert_eq!(newest.report.events, [ON]);
+        worker.discard(&newest)?;
+        worker.discard(&newest)?;
+        let first = candidate(&updates)?;
+        assert_eq!(first.path, old);
+        assert_eq!(first.report.events, [ON, OFF]);
+        worker.shutdown(300_000)?;
+        worker.completion().recv_blocking()?;
+        assert_eq!(fs::read(&old)?, original);
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_export_keeps_wal_and_in_memory_candidate_for_retry() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("recovery");
+        let out = root.path().join("out");
+        fs::write(&out, b"not a directory")?;
+        let old = prior_session(&dir)?;
+        let (worker, updates) = RecordingWorker::start(Some(dir.clone()), out.clone())?;
+        let info = candidate(&updates)?;
+        worker.recover(&info)?;
+        assert!(
+            matches!(updates.recv_blocking()?, RecordingUpdate::Status(s) if s.contains("failed"))
+        );
+        assert_eq!(recover_wal_file(&old)?.events, [ON, OFF]);
+        fs::remove_file(out)?;
+        // No new scan or new worker. Retry the same in-memory candidate.
+        worker.recover(&info)?;
+        let RecordingUpdate::Saved(path) = updates.recv_blocking()? else {
+            return Err("retry failed".into());
+        };
+        assert_eq!(load_smf_file(path)?.notes.len(), 1);
+        assert!(matches!(
+            updates.recv_blocking()?,
+            RecordingUpdate::Recovery(None)
+        ));
+        assert!(!old.exists());
+        worker.shutdown(300_000)?;
+        worker.completion().recv_blocking()?;
+        assert_eq!(fs::read_dir(dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_boundaries_and_disconnect_releases_are_independent_of_worker_lag() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (mut worker, updates) =
+            RecordingWorker::start(Some(root.path().join("wal")), root.path().join("mid"))?;
+        let mut input = worker.connect(5, 0)?;
+        input.push(TimestampedMidiEvent::control_change(1, 3, 1, 75, 5, 1));
+        worker.set_recording(true)?;
+        input.push(ON);
+        input.push(TimestampedMidiEvent::control_change(20, 3, 64, 127, 5, 1));
+        drop(input);
+        worker.disconnect(200_000)?;
+        worker.set_recording(false)?;
+        worker.push_pc(TimestampedMidiEvent::note_on(300_000, 0, 42, 100, 0, 1))?;
+        worker.save_retrospective()?;
+        worker.shutdown(400_000)?;
+        worker.completion().recv_blocking()?;
+        assert_eq!(worker.event_count(), 6);
+        let mut saved = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            if let RecordingUpdate::Saved(path) = update {
+                saved.push(path);
+            }
+        }
+        assert_eq!(saved.len(), 2);
+        let explicit = load_smf_file(&saved[0])?;
+        let bytes: Vec<_> = explicit.events.iter().map(|e| e.event.bytes).collect();
+        assert_eq!(&bytes[..2], &[ON.bytes, [0xb3, 64, 127]]);
+        assert_eq!(bytes.len(), 4);
+        assert!(bytes[2..].contains(&OFF.bytes));
+        assert!(bytes[2..].contains(&[0xb3, 64, 0]));
+        assert!(load_smf_file(&saved[1])?.notes.len() >= 2);
+        Ok(())
+    }
+}

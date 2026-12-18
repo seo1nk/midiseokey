@@ -14,7 +14,9 @@ pub mod demo;
 pub mod error;
 pub mod hardware;
 pub mod minimap;
+pub mod recording;
 pub mod retrospective;
+mod session;
 pub mod smf;
 pub mod wal;
 
@@ -25,7 +27,8 @@ pub use chase::{
 pub use demo::{generate_expressive_piano_demo, generate_expressive_piano_demo_smf};
 pub use error::MidiError;
 pub use hardware::{
-    HardwareMidiInput, MidiPortInfo, MonotonicClock, list_input_ports, stamp_raw_midi_message,
+    HardwareMidiFanout, HardwareMidiInput, HeldMidi, MidiPortInfo, MonotonicClock,
+    VisualMidiReceiver, list_input_ports, stamp_raw_midi_message,
 };
 pub use minimap::{DensityBucket, NoteDensityMinimap, compute_note_density_minimap};
 pub use retrospective::{

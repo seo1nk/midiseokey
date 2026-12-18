@@ -51,7 +51,7 @@ impl Rgba {
     /// Parses `#RRGGBB` or `RRGGBB` hex color strings.
     pub fn from_hex(hex: &str) -> Result<Self, CoreError> {
         let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-        if trimmed.len() != 6 {
+        if trimmed.len() != 6 || !trimmed.is_ascii() {
             return Err(CoreError::InvalidHexColor {
                 input: hex.to_owned(),
             });
@@ -486,6 +486,16 @@ impl ColorTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_rejects_six_byte_non_ascii_input() {
+        for value in ["あい", "#あい", "1é234"] {
+            assert!(matches!(
+                Rgba::from_hex(value),
+                Err(CoreError::InvalidHexColor { .. })
+            ));
+        }
+    }
 
     #[test]
     fn oklch_srgb_round_trip_is_accurate() {

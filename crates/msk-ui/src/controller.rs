@@ -13,7 +13,7 @@
 use crate::error::UiError;
 use crate::macos_window::{AppNapGuard, configure_transparent_obs_window};
 use crate::view_only::ViewOnlyWindowView;
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Task, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowOptions, point, px, size,
@@ -23,14 +23,15 @@ use msk_audio::{
     CpalAudioStream,
 };
 use msk_core::{
-    CC_SUSTAIN, ColorThemeId, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_LIVE_INPUT, PedalSmoother,
-    TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset,
+    CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, TimestampedMidiEvent,
+    VelocityCurve, VelocityCurvePreset,
 };
+pub use msk_midi::recording::RecoveryInfo as CrashRecoveryInfo;
 use msk_midi::{
-    AbLoopRange, DEFAULT_TAKE_SILENCE_GAP_US, HardwareMidiInput, LoadedSmf, MidiPortInfo,
-    MidiStateChaseIndex, MidiWalWriter, MonotonicClock, NoteDensityMinimap,
-    RetrospectiveMidiBuffer, compute_note_density_minimap, generate_expressive_piano_demo,
-    list_input_ports, load_smf_file, recover_wal_file, write_smf_960_from_events, write_smf_file,
+    AbLoopRange, HardwareMidiFanout, HardwareMidiInput, HeldMidi, LoadedSmf, MidiPortInfo,
+    MidiStateChaseIndex, MonotonicClock, NoteDensityMinimap, VisualMidiReceiver,
+    compute_note_density_minimap, generate_expressive_piano_demo, list_input_ports, load_smf_file,
+    recording::{RecordingUpdate, RecordingWorker},
 };
 use msk_plugin::{
     BuiltInPianoProcessor, DEFAULT_SIMULATED_PDC_SAMPLES, MAX_PLUGIN_BLOCK_FRAMES, PluginCategory,
@@ -41,16 +42,13 @@ use msk_scene::{
     LiveVisualDelayQueue, ProjectableNote, Viewport, VisualizerConfig, VisualizerProjector,
     VisualizerScene, compute_smf_visual_time_us,
 };
-use rtrb::{Consumer, RingBuffer};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Relative directory where explicit recordings, retrospective takes, and crash recoveries are written.
 pub const RECORDINGS_DIR: &str = "recordings";
-/// Relative path for the crash-resilient MIDI Write-Ahead Log journal.
-pub const WAL_RECOVERY_PATH: &str = "recovery/live_session.wal";
 /// Number of horizontal density buckets rendered on the seek-bar minimap.
 pub const MINIMAP_BUCKET_COUNT: usize = 128;
 /// Default keyboard proportion of viewport height (`20%`).
@@ -127,17 +125,6 @@ impl InstrumentSelection {
     }
 }
 
-/// Information about a prior session WAL detected at startup for 1-click crash recovery.
-#[derive(Debug, Clone)]
-pub struct CrashRecoveryInfo {
-    /// Recovered chronological MIDI events from the prior WAL.
-    pub events: Vec<TimestampedMidiEvent>,
-    /// Number of valid CRC-verified WAL frames salvaged.
-    pub valid_frames: usize,
-    /// Truncated trailing bytes safely ignored.
-    pub truncated_tail_bytes: usize,
-}
-
 /// Maps a lowercase keyboard key label to a 2-octave piano MIDI pitch (`C3=48` .. `C5=72`)
 /// for instant hardware-free auditioning on a laptop keyboard.
 #[must_use]
@@ -178,6 +165,18 @@ pub fn pc_key_to_midi_pitch(key: &str) -> Option<u8> {
     }
 }
 
+fn submit_pc_event(
+    audio: Option<&mut AudioEngineHandle>,
+    held: &mut HeldMidi,
+    event: TimestampedMidiEvent,
+) -> Result<(), AudioError> {
+    if let Some(handle) = audio {
+        handle.push_live_midi(event)?;
+    }
+    held.apply(event);
+    Ok(())
+}
+
 /// Central `gpui` application entity coordinating audio, MIDI, recording, visualization, and windows.
 pub struct AppController {
     clock: MonotonicClock,
@@ -188,19 +187,16 @@ pub struct AppController {
     // Hardware MIDI & PC keyboard test input
     midi_ports: Vec<MidiPortInfo>,
     selected_midi_port: Option<usize>,
-    _midi_input: Option<HardwareMidiInput>,
-    midi_rx: Option<Consumer<TimestampedMidiEvent>>,
-    midi_wake_tx: Sender<()>,
-    pc_held_pitches: HashSet<u8>,
-    pc_sustain_held: bool,
+    midi_input: Option<HardwareMidiInput>,
+    midi_rx: Option<VisualMidiReceiver>,
+    midi_wake_task: Option<Task<()>>,
+    visual_held: HeldMidi,
+    pc_held: HeldMidi,
 
     // Retrospective buffer, explicit recording, & crash-safe WAL
-    retrospective: RetrospectiveMidiBuffer,
-    wal_writer: Option<MidiWalWriter>,
-    wal_pending: Vec<TimestampedMidiEvent>,
+    recorder: RecordingWorker,
     crash_recovery: Option<CrashRecoveryInfo>,
     is_recording: bool,
-    recorded_events: Vec<TimestampedMidiEvent>,
 
     // SMF playback, minimap, speed & A-B loop
     loaded_smf: Option<Arc<LoadedSmf>>,
@@ -251,16 +247,7 @@ impl AppController {
     /// Automatically starts the audio engine (with Built-in Piano + Built-in Reverb),
     /// checks for a previous crash-recovery WAL, scans macOS AUv2 instruments,
     /// enumerates hardware MIDI ports, and loads `initial_midi_path` (or the built-in demo song).
-    pub fn new(
-        initial_midi_path: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> Result<Self, UiError> {
-        let (mut controller, midi_rx) = Self::build(initial_midi_path)?;
-        controller.start_tasks(midi_rx, cx);
-        Ok(controller)
-    }
-
-    fn build(initial_midi_path: Option<PathBuf>) -> Result<(Self, Receiver<()>), UiError> {
+    pub fn new(initial_midi_path: Option<PathBuf>, cx: &mut App) -> Result<Entity<Self>, UiError> {
         let clock = MonotonicClock::new();
         let (audio, audio_device_name, cached_telemetry) =
             match CpalAudioStream::start(AudioEngineConfig::default(), None, clock) {
@@ -277,14 +264,9 @@ impl AppController {
             };
         let online = audio.is_some();
 
-        // Check for a prior session WAL before creating a fresh WAL file.
-        let wal_path = PathBuf::from(WAL_RECOVERY_PATH);
-        let crash_recovery = detect_crash_recovery_wal(&wal_path);
-        let wal_writer = MidiWalWriter::create(&wal_path).ok();
-
         // Enumerate MIDI input ports without failing startup if none exist.
         let midi_ports = list_input_ports().unwrap_or_default();
-        let (midi_wake_tx, midi_wake_rx) = async_channel::bounded::<()>(1);
+        let (recorder, updates) = RecordingWorker::start(None, RECORDINGS_DIR.into())?;
 
         // Scan macOS AUv2 instruments (fast component metadata query, no DSP instantiation).
         let available_au_instruments = scan_au_instruments_metadata();
@@ -303,17 +285,14 @@ impl AppController {
             sample_rate: cached_telemetry.sample_rate,
             midi_ports,
             selected_midi_port: None,
-            _midi_input: None,
+            midi_input: None,
             midi_rx: None,
-            midi_wake_tx,
-            pc_held_pitches: HashSet::new(),
-            pc_sustain_held: false,
-            retrospective: RetrospectiveMidiBuffer::new(),
-            wal_writer,
-            wal_pending: Vec::with_capacity(256),
-            crash_recovery,
+            midi_wake_task: None,
+            visual_held: HeldMidi::default(),
+            pc_held: HeldMidi::default(),
+            recorder,
+            crash_recovery: None,
             is_recording: false,
-            recorded_events: Vec::new(),
             loaded_smf: None,
             loaded_smf_name: String::from("No MIDI Loaded"),
             chase_index: None,
@@ -350,35 +329,50 @@ impl AppController {
             _background_tasks: Vec::new(),
         };
 
-        // Load CLI-specified .mid file if provided, otherwise pre-load the built-in expressive demo.
-        if let Some(path) = initial_midi_path {
-            if let Err(err) = controller.load_smf_from_path(&path) {
-                controller.status_message = format!("Failed to load {}: {err}", path.display());
-                let _ = controller.load_demo_song_internal();
-            }
+        if initial_midi_path.is_none() {
+            controller.load_demo_song_internal()?;
+        }
+        controller.status_message = if online {
+            String::from("Ready — Built-in Piano + Reverb active")
         } else {
-            let _ = controller.load_demo_song_internal();
-        }
-
-        // Auto-connect first hardware MIDI port if present.
-        if !controller.midi_ports.is_empty() {
-            let _ = controller.connect_midi_port_internal(0);
-        }
-
-        if !online {
+            controller.audio_device_name.clone()
+        };
+        let entity = cx.new(move |cx| {
             controller
-                .status_message
-                .clone_from(&controller.audio_device_name);
-        } else if controller.status_message.is_empty() {
-            controller.status_message = String::from("Ready — Built-in Piano + Reverb active");
-        }
-        Ok((controller, midi_wake_rx))
-    }
+                ._background_tasks
+                .push(spawn_recording_task(updates, cx));
+            controller
+                ._background_tasks
+                .push(spawn_maintenance_task(cx));
+            if let Some(path) = initial_midi_path {
+                controller.load_smf_from_path(path, cx);
+            }
+            if !controller.midi_ports.is_empty()
+                && let Err(err) = controller.connect_midi_port_internal(0, cx)
+            {
+                controller.status_message = err.to_string();
+            }
+            controller
+        });
 
-    fn start_tasks(&mut self, midi_rx: Receiver<()>, cx: &mut Context<Self>) {
-        self._background_tasks
-            .push(spawn_midi_wake_task(midi_rx, cx));
-        self._background_tasks.push(spawn_maintenance_task(cx));
+        // Keep the controller alive until the last window closes. GPUI awaits
+        // completion asynchronously; the main thread never joins the disk worker.
+        let owner = entity.clone();
+        cx.on_app_quit(move |cx| {
+            let done = owner.update(cx, |controller, cx| {
+                controller.midi_input = None;
+                controller.release_pc_keys(cx);
+                if let Err(err) = controller.recorder.shutdown(controller.clock.now_us()) {
+                    controller.status_message = err.to_string();
+                }
+                controller.recorder.completion()
+            });
+            async move {
+                let _ = done.recv().await;
+            }
+        })
+        .detach();
+        Ok(entity)
     }
 
     // Only commit UI state after the audio command has been accepted.
@@ -536,54 +530,51 @@ impl AppController {
         );
     }
 
-    /// Periodic 1-second maintenance: flushes the crash-recovery WAL.
+    /// Refreshes transport telemetry. Persistence runs independently of GPUI.
     pub fn run_maintenance(&mut self) {
-        if !self.wal_pending.is_empty()
-            && let Some(ref mut writer) = self.wal_writer
-        {
-            if writer.append_batch(&self.wal_pending).is_ok() {
-                let _ = writer.flush();
-            }
-            self.wal_pending.clear();
-        }
         // Keep telemetry snapshot fresh when playback ends naturally.
         self.cached_telemetry = self.telemetry();
         self.refresh_app_nap_guard();
     }
 
-    /// Drains any pending events pushed from the hardware `midir` callback ring.
+    /// Consumes only the drawing branch. Audio and recording have their own receivers.
     pub fn drain_hardware_midi_ring(&mut self) -> bool {
-        let mut drained_any = false;
-        let mut batch = Vec::new();
-        if let Some(ref mut rx) = self.midi_rx {
-            while let Ok(ev) = rx.pop() {
-                batch.push(ev);
-                drained_any = true;
-            }
+        let Some(rx) = &mut self.midi_rx else {
+            return false;
+        };
+        let mut batch = std::mem::take(&mut self.ready_visual_scratch);
+        batch.clear();
+        let overflow = rx.drain(&mut batch);
+        let changed = overflow || !batch.is_empty();
+        if overflow {
+            self.delay_queue.clear();
+            self.live_tracker.clear();
+            self.visual_held = HeldMidi::default();
+            self.status_message = "MIDI drawing queue overflow".into();
+            batch.clear();
         }
-        for ev in batch {
-            self.ingest_live_midi_event(ev);
+        for ev in batch.drain(..) {
+            self.visual_held.apply(ev);
+            self.draw_live_event(ev);
         }
-        drained_any
+        self.ready_visual_scratch = batch;
+        changed
     }
 
-    /// Feeds a live MIDI event (from hardware `midir` or PC keyboard) into:
-    /// 1. Real-time audio engine (zero artificial delay)
-    /// 2. Always-on 30-min `RetrospectiveMidiBuffer` + WAL pending batch
-    /// 3. Explicit recording buffer (when recording is ON)
-    /// 4. Asymmetric `LiveVisualDelayQueue`
-    pub fn ingest_live_midi_event(&mut self, event: TimestampedMidiEvent) {
-        if let Some((handle, _)) = &mut self.audio
-            && let Err(err) = handle.push_live_midi(event)
-        {
+    /// Sends PC keyboard input through its separate audio and recording endpoints.
+    fn ingest_live_midi_event(&mut self, event: TimestampedMidiEvent) {
+        let audio = self.audio.as_mut().map(|(handle, _)| handle);
+        if let Err(err) = submit_pc_event(audio, &mut self.pc_held, event) {
+            self.status_message = err.to_string();
+            return;
+        }
+        if let Err(err) = self.recorder.push_pc(event) {
             self.status_message = err.to_string();
         }
-        self.retrospective.push(event);
-        self.wal_pending.push(event);
-        if self.is_recording {
-            self.recorded_events.push(event);
-        }
+        self.draw_live_event(event);
+    }
 
+    fn draw_live_event(&mut self, event: TimestampedMidiEvent) {
         let snap = self.telemetry();
         // With no audio stream all latency terms are zero. Keep visual input and recording live.
         let sr = snap.sample_rate.max(1);
@@ -605,7 +596,7 @@ impl AppController {
 
     /// Handles a PC keyboard piano note-on (deduplicated against OS key repeat).
     pub fn pc_key_note_on(&mut self, pitch: u8, cx: &mut Context<Self>) {
-        if !self.pc_held_pitches.insert(pitch) {
+        if self.pc_held.key_down(0, pitch) {
             return;
         }
         let now_us = self.clock.now_us();
@@ -616,7 +607,7 @@ impl AppController {
 
     /// Handles a PC keyboard piano note-off.
     pub fn pc_key_note_off(&mut self, pitch: u8, cx: &mut Context<Self>) {
-        if !self.pc_held_pitches.remove(&pitch) {
+        if !self.pc_held.key_down(0, pitch) {
             return;
         }
         let now_us = self.clock.now_us();
@@ -627,15 +618,30 @@ impl AppController {
 
     /// Sets PC keyboard sustain test pedal (`CC64 = 127` when `down`, `0` when released).
     pub fn pc_set_sustain(&mut self, down: bool, cx: &mut Context<Self>) {
-        if self.pc_sustain_held == down {
+        if self.pc_held.sustain_down(0) == down {
             return;
         }
-        self.pc_sustain_held = down;
         let now_us = self.clock.now_us();
         let val = if down { 127 } else { 0 };
-        let ev =
-            TimestampedMidiEvent::control_change(now_us, 0, CC_SUSTAIN, val, 0, EVENT_FLAG_LIVE_INPUT);
+        let ev = TimestampedMidiEvent::control_change(
+            now_us,
+            0,
+            CC_SUSTAIN,
+            val,
+            0,
+            EVENT_FLAG_LIVE_INPUT,
+        );
         self.ingest_live_midi_event(ev);
+        cx.notify();
+    }
+
+    /// Releases PC input when the control window loses keyboard focus.
+    pub fn release_pc_keys(&mut self, cx: &mut Context<Self>) {
+        // Apply each release to the real state only when audio accepts it.
+        let now = self.clock.now_us();
+        self.pc_held
+            .clone()
+            .release(now, 0, |ev| self.ingest_live_midi_event(ev));
         cx.notify();
     }
 
@@ -661,17 +667,31 @@ impl AppController {
         self.install_loaded_smf(smf, "Demo: Nocturne in F".to_owned())
     }
 
-    /// Loads a Standard MIDI File (`.mid`) from disk.
-    pub fn load_smf_from_path(&mut self, path: &Path) -> Result<(), UiError> {
-        let smf = load_smf_file(path)?;
+    /// Reads and parses a Standard MIDI File off the GPUI main thread.
+    pub fn load_smf_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let label = path
             .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("External SMF")
-            .to_owned();
-        self.install_loaded_smf(smf, label)?;
-        self.status_message = format!("Loaded SMF: {}", path.display());
-        Ok(())
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let load = cx.background_spawn(async move { load_smf_file(path) });
+        cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |controller, cx| {
+                controller.status_message = match result {
+                    Ok(smf) => match controller.install_loaded_smf(smf, label) {
+                        Ok(()) => format!("Loaded SMF: {}", controller.loaded_smf_name),
+                        Err(err) => err.to_string(),
+                    },
+                    Err(err) => match controller.load_demo_song_internal() {
+                        Ok(()) => format!("SMF load failed: {err}. Loaded demo"),
+                        Err(fallback) => format!("SMF load failed: {err}. Demo failed: {fallback}"),
+                    },
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn install_loaded_smf(&mut self, smf: LoadedSmf, name: String) -> Result<(), UiError> {
@@ -701,22 +721,30 @@ impl AppController {
     pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
         let currently_playing = self.telemetry().is_playing;
         let next = !currently_playing;
-        if next
-            && let Some(ref smf) = self.loaded_smf
-            && self.last_song_us >= smf.duration_us.saturating_sub(50_000)
-        {
-            if !self.send_audio(cx, |handle| handle.seek_us(0)) {
-                return;
+        let rewind = next
+            && self
+                .loaded_smf
+                .as_ref()
+                .is_some_and(|smf| self.last_song_us >= smf.duration_us.saturating_sub(50_000));
+        if !self.send_audio(cx, |handle| {
+            if rewind {
+                handle.rewind_and_set_playing(next)
+            } else {
+                handle.set_playing(next)
             }
-            self.last_song_us = 0;
-        }
-        if !self.send_audio(cx, |handle| handle.set_playing(next)) {
+        }) {
             return;
+        }
+        if rewind {
+            self.last_song_us = 0;
         }
         self.cached_telemetry.is_playing = next;
         self.refresh_app_nap_guard();
         self.status_message = if next {
-            format!("Playing {} ({:.2}x)", self.loaded_smf_name, self.playback_speed)
+            format!(
+                "Playing {} ({:.2}x)",
+                self.loaded_smf_name, self.playback_speed
+            )
         } else {
             String::from("Paused (0% GPU idle when settled)")
         };
@@ -725,10 +753,7 @@ impl AppController {
 
     /// Stops playback and returns playhead to `0:00` with MIDI State Chase.
     pub fn stop_playback(&mut self, cx: &mut Context<Self>) {
-        if !self.send_audio(cx, |handle| {
-            handle.set_playing(false)?;
-            handle.seek_us(0)
-        }) {
+        if !self.send_audio(cx, |handle| handle.rewind_and_set_playing(false)) {
             return;
         }
         self.cached_telemetry.is_playing = false;
@@ -742,17 +767,17 @@ impl AppController {
     /// Emergency all-sound-off Panic (resets every plugin slot and active note).
     pub fn panic(&mut self, cx: &mut Context<Self>) {
         self.drain_hardware_midi_ring();
-        let sent = self.send_audio(cx, AudioEngineHandle::panic);
+        if !self.send_audio(cx, AudioEngineHandle::panic) {
+            return;
+        }
+        self.visual_held = HeldMidi::default();
         self.live_tracker.clear();
         self.delay_queue.clear();
-        self.pc_held_pitches.clear();
-        self.pc_sustain_held = false;
+        self.pc_held = HeldMidi::default();
         self.pedal_smoother.reset();
         self.cached_telemetry.is_playing = false;
         self.refresh_app_nap_guard();
-        if sent {
-            self.status_message = String::from("PANIC — All voices silenced");
-        }
+        self.status_message = String::from("PANIC — All voices silenced");
         cx.notify();
     }
 
@@ -878,151 +903,164 @@ impl AppController {
     // Recording, Retrospective Capture & Crash Recovery
     // -------------------------------------------------------------------------
 
-    /// Starts or stops explicit high-resolution MIDI recording, saving to `./recordings/`.
+    /// Starts or stops explicit recording. The worker exports completed takes.
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        if !self.is_recording {
-            self.recorded_events.clear();
-            self.is_recording = true;
-            self.refresh_app_nap_guard();
-            self.status_message = String::from("Recording live MIDI (960 PPQN)...");
-        } else {
-            self.is_recording = false;
-            self.refresh_app_nap_guard();
-            if self.recorded_events.is_empty() {
-                self.status_message = String::from("Recording stopped (no MIDI events captured)");
-            } else {
-                match save_events_to_recordings_dir("rec", &self.recorded_events) {
-                    Ok(path) => {
-                        self.status_message = format!(
-                            "Saved {} events → {}",
-                            self.recorded_events.len(),
-                            path.display()
-                        );
-                    }
-                    Err(err) => {
-                        self.status_message = format!("Recording save failed: {err}");
-                    }
+        let next = !self.is_recording;
+        match self.recorder.set_recording(next) {
+            Ok(()) => {
+                self.is_recording = next;
+                self.refresh_app_nap_guard();
+                self.status_message = if next {
+                    "Recording live MIDI (960 PPQN)..."
+                } else {
+                    "Saving recording..."
                 }
+                .into();
             }
+            Err(err) => self.status_message = err.to_string(),
         }
         cx.notify();
     }
 
-    /// 1-click Retrospective MIDI Capture: extracts the latest take separated by 5s silence
-    /// from the 4.0 MiB ring buffer and writes a 960 PPQN `.mid` file to `./recordings/`.
+    /// Exports the most recent take without blocking the main thread.
     pub fn save_retrospective_take(&mut self, cx: &mut Context<Self>) {
-        match self
-            .retrospective
-            .export_latest_take_smf_960(DEFAULT_TAKE_SILENCE_GAP_US)
-        {
-            Ok(Some(smf_bytes)) => match write_smf_bytes_to_recordings_dir("retro_take", &smf_bytes)
-            {
-                Ok(path) => {
-                    self.status_message = format!("Retrospective take saved → {}", path.display());
-                }
-                Err(err) => {
-                    self.status_message = format!("Retrospective save failed: {err}");
-                }
-            },
-            Ok(None) => {
-                self.status_message =
-                    String::from("Retrospective buffer empty — play some notes first!");
-            }
-            Err(err) => {
-                self.status_message = format!("Retrospective export error: {err}");
-            }
+        if let Err(err) = self.recorder.save_retrospective() {
+            self.status_message = err.to_string();
+            cx.notify();
         }
-        cx.notify();
     }
 
-    /// Exports salvaged WAL events from a prior crashed session to `./recordings/` and clears the banner.
+    /// Keeps the banner until the worker confirms publication and WAL deletion.
     pub fn recover_crash_wal(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.crash_recovery.take() else {
-            return;
-        };
-        match save_events_to_recordings_dir("recovered", &info.events) {
-            Ok(path) => {
-                self.status_message = format!(
-                    "Recovered {} WAL events → {}",
-                    info.events.len(),
-                    path.display()
-                );
-            }
-            Err(err) => {
-                self.status_message = format!("Crash recovery export failed: {err}");
-            }
+        if let Some(info) = &self.crash_recovery
+            && let Err(err) = self.recorder.recover(info)
+        {
+            self.status_message = err.to_string();
+            cx.notify();
         }
-        cx.notify();
     }
 
-    /// Dismisses the startup crash-recovery banner without exporting.
-    pub fn dismiss_crash_recovery(&mut self, cx: &mut Context<Self>) {
-        self.crash_recovery = None;
-        self.status_message = String::from("Crash recovery banner dismissed");
-        cx.notify();
+    /// Explicitly discards the indicated recovery file.
+    pub fn discard_crash_recovery(&mut self, cx: &mut Context<Self>) {
+        if let Some(info) = &self.crash_recovery
+            && let Err(err) = self.recorder.discard(info)
+        {
+            self.status_message = err.to_string();
+            cx.notify();
+        }
     }
 
     // -------------------------------------------------------------------------
     // Hardware MIDI Selection
     // -------------------------------------------------------------------------
 
-    /// Refreshes available `midir` hardware MIDI input ports.
+    fn update_ports(&mut self, ports: Vec<MidiPortInfo>) -> Result<bool, UiError> {
+        self.midi_ports = ports;
+        if let Some(input) = &self.midi_input {
+            self.selected_midi_port = self
+                .midi_ports
+                .iter()
+                .position(|p| p.id == input.endpoint_id());
+            if self.selected_midi_port.is_none() {
+                self.disconnect_midi()?;
+                self.status_message = "Hardware MIDI disconnected".into();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Refreshes available hardware ports, releasing a removed endpoint.
     pub fn refresh_midi_ports(&mut self, cx: &mut Context<Self>) {
-        self.midi_ports = list_input_ports().unwrap_or_default();
-        self.status_message = format!("Found {} MIDI input port(s)", self.midi_ports.len());
+        match list_input_ports()
+            .map_err(UiError::from)
+            .and_then(|ports| self.update_ports(ports))
+        {
+            Ok(false) => {
+                self.status_message = format!("Found {} MIDI input port(s)", self.midi_ports.len())
+            }
+            Ok(true) => {}
+            Err(err) => self.status_message = err.to_string(),
+        }
         cx.notify();
     }
 
-    /// Cycles to the next available hardware MIDI input port (or disconnects after the last port).
+    /// Cycles to the next hardware input, disconnecting after the last port.
     pub fn cycle_midi_port(&mut self, cx: &mut Context<Self>) {
-        self.midi_ports = list_input_ports().unwrap_or_default();
-        if self.midi_ports.is_empty() {
-            self._midi_input = None;
-            self.midi_rx = None;
-            self.selected_midi_port = None;
-            self.status_message = String::from("No hardware MIDI ports detected (use PC keys)");
-            cx.notify();
-            return;
-        }
-        let next = match self.selected_midi_port {
-            None => Some(0),
-            Some(i) if i + 1 < self.midi_ports.len() => Some(i + 1),
-            Some(_) => None,
-        };
-        match next {
-            Some(idx) => {
-                if let Err(err) = self.connect_midi_port_internal(idx) {
-                    self.status_message = format!("MIDI connect error: {err}");
-                }
+        let result = list_input_ports().map_err(UiError::from).and_then(|ports| {
+            self.update_ports(ports)?;
+            let next = self.selected_midi_port.map_or(0, |i| i + 1);
+            if next < self.midi_ports.len() {
+                self.connect_midi_port_internal(next, cx)
+            } else {
+                self.disconnect_midi()?;
+                self.status_message = "Hardware MIDI disconnected (use PC keys)".into();
+                Ok(())
             }
-            None => {
-                self._midi_input = None;
-                self.midi_rx = None;
-                self.selected_midi_port = None;
-                self.status_message = String::from("Hardware MIDI disconnected");
-            }
+        });
+        if let Err(err) = result {
+            self.status_message = format!("MIDI connect error: {err}");
         }
         cx.notify();
     }
 
-    fn connect_midi_port_internal(&mut self, port_index: usize) -> Result<(), UiError> {
-        let (mut tx, rx) = RingBuffer::<TimestampedMidiEvent>::new(2048);
-        let wake_tx = self.midi_wake_tx.clone();
-        let input = HardwareMidiInput::connect_by_index_with_callback(
-            port_index,
-            port_index as u16,
-            self.clock,
-            move |ev| {
-                if tx.push(ev).is_ok() {
-                    let _ = wake_tx.try_send(());
+    fn disconnect_midi(&mut self) -> Result<(), UiError> {
+        let Some(input) = self.midi_input.take() else {
+            return Ok(());
+        };
+        let port = input.port_id();
+        // Stop the producer first. Its abandoned audio ring triggers releases
+        // at the next block boundary, even if the command queue is saturated.
+        drop(input);
+        self.midi_wake_task = None;
+        self.drain_hardware_midi_ring();
+        self.midi_rx = None;
+        self.selected_midi_port = None;
+        let now = self.clock.now_us();
+        std::mem::take(&mut self.visual_held).release(now, port, |e| self.draw_live_event(e));
+        self.recorder.disconnect(now)?;
+        Ok(())
+    }
+
+    fn connect_midi_port_internal(
+        &mut self,
+        port_index: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), UiError> {
+        let port = port_index as u16;
+        let mut audio = self
+            .audio
+            .as_mut()
+            .map(|(handle, _)| handle.connect_hardware_midi())
+            .transpose()?;
+        self.disconnect_midi()?;
+        let recording = self.recorder.connect(port, self.clock.now_us())?;
+        let (mut fanout, rx) = HardwareMidiFanout::new(
+            move |event| {
+                if let Some(push) = &mut audio {
+                    push(event);
                 }
             },
-        )?;
-        let port_name = input.port_name().to_owned();
-        self._midi_input = Some(input);
+            recording,
+            2048,
+        );
+        let input = match HardwareMidiInput::connect_by_index_with_callback(
+            port_index,
+            port,
+            self.clock,
+            move |event| fanout.push(event),
+        ) {
+            Ok(input) => input,
+            Err(err) => {
+                self.recorder.disconnect(self.clock.now_us())?;
+                return Err(err.into());
+            }
+        };
+        self.status_message = format!("MIDI In connected: {}", input.port_name());
+        self.midi_wake_task = Some(spawn_midi_wake_task(rx.notification(), cx));
+        self.midi_input = Some(input);
         self.midi_rx = Some(rx);
         self.selected_midi_port = Some(port_index);
-        self.status_message = format!("MIDI In connected: {port_name}");
         Ok(())
     }
 
@@ -1173,10 +1211,7 @@ impl AppController {
     /// Switches the Audio Velocity Curve preset and publishes immediately via `TripleBuffer`.
     pub fn set_audio_curve_preset(&mut self, preset: VelocityCurvePreset, cx: &mut Context<Self>) {
         let curve = VelocityCurve::from_preset(preset);
-        if !self.send_audio(cx, |handle| {
-            handle.set_velocity_curve(&curve);
-            Ok(())
-        }) {
+        if !self.send_audio(cx, |handle| handle.set_velocity_curve(&curve)) {
             return;
         }
         self.audio_curve_preset = preset;
@@ -1415,7 +1450,7 @@ impl AppController {
     /// Returns the number of events currently held in the retrospective ring buffer.
     #[must_use]
     pub fn retrospective_event_count(&self) -> usize {
-        self.retrospective.len()
+        self.recorder.event_count()
     }
 
     /// Returns startup crash-recovery WAL info, if recoverable events were detected.
@@ -1451,7 +1486,7 @@ impl AppController {
     /// Returns the active MIDI port display name (or `"PC Keys Only"`).
     #[must_use]
     pub fn active_midi_port_label(&self) -> String {
-        if let Some(ref input) = self._midi_input {
+        if let Some(ref input) = self.midi_input {
             input.port_name().to_owned()
         } else if self.midi_ports.is_empty() {
             String::from("None (PC Keys)")
@@ -1517,7 +1552,7 @@ impl AppController {
     /// Returns whether the PC keyboard sustain pedal is currently held.
     #[must_use]
     pub const fn pc_sustain_held(&self) -> bool {
-        self.pc_sustain_held
+        self.pc_held.sustain_down(0)
     }
 }
 
@@ -1546,52 +1581,50 @@ fn scan_au_instruments_metadata() -> Vec<PluginDescriptor> {
     }
 }
 
-fn detect_crash_recovery_wal(wal_path: &Path) -> Option<CrashRecoveryInfo> {
-    if !wal_path.exists() {
-        return None;
-    }
-    let report = recover_wal_file(wal_path).ok()?;
-    if report.events.is_empty() {
-        return None;
-    }
-    Some(CrashRecoveryInfo {
-        events: report.events,
-        valid_frames: report.valid_frames,
-        truncated_tail_bytes: report.truncated_tail_bytes,
-    })
-}
-
-fn save_events_to_recordings_dir(
-    prefix: &str,
-    events: &[TimestampedMidiEvent],
-) -> Result<PathBuf, UiError> {
-    let smf_bytes = write_smf_960_from_events(events, DEFAULT_TEMPO_US_PER_QUARTER)?;
-    write_smf_bytes_to_recordings_dir(prefix, &smf_bytes)
-}
-
-fn write_smf_bytes_to_recordings_dir(prefix: &str, smf_bytes: &[u8]) -> Result<PathBuf, UiError> {
-    let dir = PathBuf::from(RECORDINGS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let path = dir.join(format!("{prefix}_{ts}.mid"));
-    write_smf_file(&path, smf_bytes)?;
-    Ok(path)
-}
-
-fn spawn_midi_wake_task(
-    wake_rx: Receiver<()>,
+fn spawn_recording_task(
+    updates: Receiver<RecordingUpdate>,
     cx: &mut Context<AppController>,
 ) -> Task<()> {
     cx.spawn(async move |this, cx| {
-        while wake_rx.recv().await.is_ok() {
-            let alive = this.update(cx, |controller, cx| {
-                if controller.drain_hardware_midi_ring() {
+        while let Ok(update) = updates.recv().await {
+            if this
+                .update(cx, |controller, cx| {
+                    match update {
+                        RecordingUpdate::Status(message) => controller.status_message = message,
+                        RecordingUpdate::Recovery(info) => controller.crash_recovery = info,
+                        RecordingUpdate::Saved(path) => {
+                            controller.status_message = format!("Saved MIDI → {}", path.display())
+                        }
+                    }
                     cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_midi_wake_task(ready: Arc<AtomicBool>, cx: &mut Context<AppController>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            let executor = cx.background_executor().clone();
+            let signal = ready.clone();
+            cx.background_spawn(async move {
+                while !signal.load(Ordering::Acquire) {
+                    executor.timer(Duration::from_millis(4)).await;
                 }
-            });
-            if alive.is_err() {
+            })
+            .await;
+            if this
+                .update(cx, |controller, cx| {
+                    if controller.drain_hardware_midi_ring() {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
                 break;
             }
         }
@@ -1601,10 +1634,35 @@ fn spawn_midi_wake_task(
 fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
     cx.spawn(async move |this, cx| {
         loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(1))
-                .await;
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let connected = this.update(cx, |controller, _| {
+                controller
+                    .midi_input
+                    .as_ref()
+                    .map(|p| p.endpoint_id().to_owned())
+            });
+            let ports = if let Ok(Some(id)) = connected {
+                cx.background_spawn(async move { list_input_ports().ok().map(|ports| (id, ports)) })
+                    .await
+            } else {
+                None
+            };
             let alive = this.update(cx, |controller, cx| {
+                if let Some((id, ports)) = ports
+                    && controller
+                        .midi_input
+                        .as_ref()
+                        .is_some_and(|p| p.endpoint_id() == id)
+                {
+                    match controller.update_ports(ports) {
+                        Ok(true) => cx.notify(),
+                        Ok(false) => {}
+                        Err(err) => {
+                            controller.status_message = err.to_string();
+                            cx.notify();
+                        }
+                    }
+                }
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();
                 if prev_playing != controller.cached_telemetry.is_playing {
@@ -1623,16 +1681,42 @@ pub fn init_controller(
     initial_midi_path: Option<PathBuf>,
     cx: &mut App,
 ) -> Result<Entity<AppController>, UiError> {
-    let (mut controller, midi_rx) = AppController::build(initial_midi_path)?;
-    Ok(cx.new(move |cx| {
-        controller.start_tasks(midi_rx, cx);
-        controller
-    }))
+    AppController::new(initial_midi_path, cx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pc_focus_loss_releases_keys_and_sustain_and_failed_sends_do_not_change_state()
+    -> Result<(), AudioError> {
+        let (mut handle, kernel) = msk_audio::create_audio_engine(AudioEngineConfig::default())?;
+        let mut held = HeldMidi::default();
+        let on = TimestampedMidiEvent::note_on(1, 0, 60, 96, 0, EVENT_FLAG_LIVE_INPUT);
+        let pedal =
+            TimestampedMidiEvent::control_change(2, 0, CC_SUSTAIN, 127, 0, EVENT_FLAG_LIVE_INPUT);
+        submit_pc_event(Some(&mut handle), &mut held, on)?;
+        submit_pc_event(Some(&mut handle), &mut held, pedal)?;
+        let mut releases = Vec::new();
+        held.clone().release(3, 0, |e| releases.push(e));
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].bytes, [0xb0, CC_SUSTAIN, 0]);
+        assert_eq!(releases[1].bytes, [0x80, 60, 0]);
+        for event in releases {
+            submit_pc_event(Some(&mut handle), &mut held, event)?;
+        }
+        drop(kernel);
+        for event in [on, pedal] {
+            assert!(matches!(
+                submit_pc_event(Some(&mut handle), &mut held, event),
+                Err(AudioError::Offline)
+            ));
+        }
+        assert!(!held.key_down(0, 60));
+        assert!(!held.sustain_down(0));
+        Ok(())
+    }
 
     #[test]
     fn pc_key_mapping_covers_two_octaves_cleanly() {

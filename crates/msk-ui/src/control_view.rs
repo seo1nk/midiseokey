@@ -53,12 +53,20 @@ impl ControlWindowView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let sub = cx.observe(&controller, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.controller.update(cx, AppController::release_pc_keys);
+            }
+        });
+        let blur = cx.on_blur(&focus_handle, window, |view, _, cx| {
+            view.controller.update(cx, AppController::release_pc_keys);
+        });
         Self {
             controller,
             focus_handle,
             seekbar_bounds: Rc::new(Cell::new(Bounds::default())),
             au_page_offset: 0,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, activation, blur],
         }
     }
 
@@ -371,7 +379,7 @@ impl ControlWindowView {
     }
 
     fn render_crash_recovery_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let info = self.controller.read(cx).crash_recovery()?.clone();
+        let info = self.controller.read(cx).crash_recovery()?.report.clone();
         let c_rec = self.controller.clone();
         let c_dis = self.controller.clone();
         Some(
@@ -409,9 +417,9 @@ impl ControlWindowView {
                                 }),
                         )
                         .child(
-                            pill_btn("btn-wal-dismiss", "Dismiss", false, TEXT_MUTED).on_click(
+                            pill_btn("btn-wal-dismiss", "Discard WAL", false, TEXT_MUTED).on_click(
                                 move |_, _, cx| {
-                                    c_dis.update(cx, |c, cx| c.dismiss_crash_recovery(cx));
+                                    c_dis.update(cx, |c, cx| c.discard_crash_recovery(cx));
                                 },
                             ),
                         ),

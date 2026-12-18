@@ -16,5 +16,8 @@ serde.workspace = true
 thiserror.workspace = true
 triple_buffer.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

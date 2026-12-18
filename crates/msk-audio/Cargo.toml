@@ -16,6 +16,10 @@ serde.workspace = true
 thiserror.workspace = true
 triple_buffer.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-sys = { version = "0.2", default-features = false, features = ["core_audio"] }
+core-foundation-sys = "0.8"
+
 [dev-dependencies]
 tempfile.workspace = true
 

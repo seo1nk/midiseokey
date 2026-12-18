@@ -162,6 +162,17 @@ impl TempoMap {
         self.segments[idx].us_per_quarter
     }
 
+    /// Quarter-note position and nominal BPM at a fractional song timestamp.
+    /// Selecting the segment before rounding avoids anticipating tempo changes.
+    #[must_use]
+    pub fn beats_and_bpm_at_us(&self, us: f64) -> (f64, f64) {
+        let seg = self.segments[self.segment_index_for_us(us)];
+        let quarter = f64::from(seg.us_per_quarter);
+        let beats = seg.tick as f64 / f64::from(self.ppqn)
+            + (us - seg.start_us).max(0.0) / quarter;
+        (beats, 60_000_000.0 / quarter)
+    }
+
     /// Returns the active BPM at `tick`.
     #[must_use]
     pub fn bpm_at_tick(&self, tick: u64) -> f64 {
@@ -378,6 +389,36 @@ mod tests {
         assert_eq!(TempoMap::constant(480, 0), Err(CoreError::ZeroTempo));
         assert!(TempoMap::validate_speed(0.1).is_err());
         assert!(TempoMap::validate_speed(2.5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn beats_and_bpm_at_fractional_us_does_not_anticipate_tempo_change() -> Result<(), CoreError> {
+        let map = TempoMap::new(
+            960,
+            [
+                TempoChange {
+                    tick: 0,
+                    us_per_quarter: 500_000,
+                },
+                TempoChange {
+                    tick: 30,
+                    us_per_quarter: 1_000_000,
+                },
+            ],
+        )?;
+        // Tick 30 at 500_000 us/quarter & 960 PPQN is 30 * 500_000 / 960 = 15_625.0 us (0.03125 beats).
+        let (beats_before, bpm_before) = map.beats_and_bpm_at_us(15_624.9);
+        assert_eq!(bpm_before, 120.0);
+        assert!((beats_before - (15_624.9 / 500_000.0)).abs() < 1e-12);
+
+        let (beats_at, bpm_at) = map.beats_and_bpm_at_us(15_625.0);
+        assert_eq!(bpm_at, 60.0);
+        assert!((beats_at - 0.03125).abs() < 1e-12);
+
+        let (beats_after, bpm_after) = map.beats_and_bpm_at_us(515_625.0);
+        assert_eq!(bpm_after, 60.0);
+        assert!((beats_after - 0.53125).abs() < 1e-12);
         Ok(())
     }
 }

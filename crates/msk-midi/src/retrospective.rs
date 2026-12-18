@@ -9,7 +9,7 @@ use crate::chase::{ActiveVoiceBitset, PITCH_BEND_CENTER};
 use crate::error::MidiError;
 use crate::smf::write_smf_960_from_events;
 use msk_core::{
-    CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SYNTHETIC,
+    CC_HIGH_RES_VELOCITY, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SYNTHETIC,
     ParsedMidiMessage, TimestampedMidiEvent,
 };
 
@@ -141,6 +141,45 @@ impl RetrospectiveMidiBuffer {
         })
     }
 
+    // Keep leading CA-031 CC88 velocity prefixes with the take's opening note(s) for both
+    // detected and manual cuts, even across intervening pedal CCs or multi-channel chord prefixes,
+    // without crossing an earlier note boundary, previous take, or silence gap.
+    fn include_velocity_prefix(&self, index: usize, min_index: usize, max_age_us: u64) -> usize {
+        let Some(anchor) = self.get(index) else {
+            return index;
+        };
+        if matches!(
+            anchor.parse(),
+            ParsedMidiMessage::NoteOff { .. } | ParsedMidiMessage::NoteOn { velocity: 0, .. }
+        ) {
+            return index;
+        }
+        let floor = min_index.min(index);
+        let mut start = index;
+        let mut cursor = index;
+        while cursor > floor {
+            let prev_idx = cursor - 1;
+            let Some(prev) = self.get(prev_idx) else {
+                break;
+            };
+            if anchor.monotonic_us.saturating_sub(prev.monotonic_us) >= max_age_us {
+                break;
+            }
+            match prev.parse() {
+                ParsedMidiMessage::NoteOn { .. } | ParsedMidiMessage::NoteOff { .. } => break,
+                ParsedMidiMessage::ControlChange {
+                    controller: CC_HIGH_RES_VELOCITY,
+                    ..
+                } if prev.port_id == anchor.port_id => {
+                    start = prev_idx;
+                }
+                _ => {}
+            }
+            cursor = prev_idx;
+        }
+        start
+    }
+
     /// Detects musical takes separated by silence gaps where all keys are released AND
     /// sustain pedal `CC64 < 10` for at least `silence_gap_us` microseconds.
     #[must_use]
@@ -210,7 +249,11 @@ impl RetrospectiveMidiBuffer {
             if current_start.is_none() {
                 // Begin a take on the first actual note or meaningful pedal press (or any event if active).
                 if is_activity_trigger || !voices.is_empty() {
-                    current_start = Some(idx);
+                    let min_idx = takes
+                        .last()
+                        .map_or(0, |t: &RetrospectiveTakeRange| t.end_index);
+                    current_start =
+                        Some(self.include_velocity_prefix(idx, min_idx, silence_gap_us));
                     current_last_active_idx = idx;
                 }
             } else {
@@ -250,7 +293,11 @@ impl RetrospectiveMidiBuffer {
     /// events and appending trailing `NoteOff` (and pedal release) for any notes left open.
     #[must_use]
     pub fn extract_take(&self, range: RetrospectiveTakeRange) -> ExtractedTake {
-        let start_idx = range.start_index.min(self.len);
+        let start_idx = self.include_velocity_prefix(
+            range.start_index.min(self.len),
+            0,
+            DEFAULT_TAKE_SILENCE_GAP_US,
+        );
         let end_idx = range.end_index.min(self.len);
         if start_idx >= end_idx {
             return ExtractedTake {
@@ -450,6 +497,36 @@ mod tests {
     use crate::smf::load_smf_bytes;
 
     #[test]
+    fn same_tick_chord_preserves_both_velocity_prefixes_through_take_and_smf() -> Result<(), MidiError> {
+        let events = [
+            TimestampedMidiEvent::control_change(100, 0, CC_HIGH_RES_VELOCITY, 30, 0, 0),
+            TimestampedMidiEvent::note_on(101, 0, 65, 65, 0, 0),
+            TimestampedMidiEvent::control_change(102, 0, CC_HIGH_RES_VELOCITY, 55, 0, 0),
+            TimestampedMidiEvent::note_on(103, 0, 77, 77, 0, 0),
+            TimestampedMidiEvent::note_off(100_000, 0, 65, 0, 0, 0),
+            TimestampedMidiEvent::note_off(100_000, 0, 77, 0, 0, 0),
+        ];
+        let mut buf = RetrospectiveMidiBuffer::new();
+        for event in events {
+            buf.push(event);
+        }
+        let range = buf.detect_takes(DEFAULT_TAKE_SILENCE_GAP_US)[0];
+        assert_eq!(range.start_index, 0);
+        let take = buf.extract_take(RetrospectiveTakeRange { start_index: 1, ..range });
+        assert_eq!(take.events, events);
+        let loaded = load_smf_bytes(&write_smf_960_from_events(&take.events, DEFAULT_TEMPO_US_PER_QUARTER)?)?;
+        for (actual, expected) in loaded.events.iter().zip(events).take(4) {
+            assert_eq!(actual.tick, 0);
+            assert_eq!(actual.event.parse(), expected.parse());
+        }
+        assert_eq!(loaded.notes.len(), 2);
+        for (note, (msb, lsb)) in loaded.notes.iter().zip([(65, 30), (77, 55)]) {
+            assert_eq!((note.velocity_norm * 16383.0).round() as u16, (msb << 7) | lsb);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retrospective_splits_on_5s_silence_and_completes_leading_cc_and_trailing_note_off()
     -> Result<(), MidiError> {
         let mut buf = RetrospectiveMidiBuffer::new();
@@ -532,5 +609,82 @@ mod tests {
             buf.get(RETROSPECTIVE_CAPACITY - 1).map(|e| e.monotonic_us),
             Some((RETROSPECTIVE_CAPACITY + 9) as u64)
         );
+    }
+
+    #[test]
+    fn leading_cc88_survives_intervening_pedal_and_multichannel_chord_without_crossing_silence()
+    -> Result<(), MidiError> {
+        let mut buf = RetrospectiveMidiBuffer::new();
+        // Take 1 followed by an orphan stale CC88 before a >5s silence gap.
+        buf.push(TimestampedMidiEvent::note_on(0, 0, 60, 80, 0, 0));
+        buf.push(TimestampedMidiEvent::note_off(200_000, 0, 60, 0, 0, 0));
+        buf.push(TimestampedMidiEvent::control_change(
+            300_000,
+            0,
+            CC_HIGH_RES_VELOCITY,
+            120,
+            0,
+            0,
+        ));
+
+        // Take 2 at 7.0s: two channels latch CC88 prefixes before CC64 pedal down and same-tick NoteOns.
+        buf.push(TimestampedMidiEvent::control_change(
+            7_000_000,
+            1,
+            CC_HIGH_RES_VELOCITY,
+            55,
+            0,
+            0,
+        ));
+        buf.push(TimestampedMidiEvent::control_change(
+            7_000_001,
+            0,
+            CC_HIGH_RES_VELOCITY,
+            30,
+            0,
+            0,
+        ));
+        buf.push(TimestampedMidiEvent::control_change(
+            7_000_002,
+            0,
+            CC_SUSTAIN,
+            127,
+            0,
+            0,
+        ));
+        buf.push(TimestampedMidiEvent::note_on(7_000_003, 0, 65, 65, 0, 0));
+        buf.push(TimestampedMidiEvent::note_on(7_000_004, 1, 77, 77, 0, 0));
+        buf.push(TimestampedMidiEvent::note_off(7_200_000, 0, 65, 0, 0, 0));
+        buf.push(TimestampedMidiEvent::note_off(7_200_000, 1, 77, 0, 0, 0));
+        buf.push(TimestampedMidiEvent::control_change(
+            7_250_000,
+            0,
+            CC_SUSTAIN,
+            0,
+            0,
+            0,
+        ));
+
+        let takes = buf.detect_takes(DEFAULT_TAKE_SILENCE_GAP_US);
+        assert_eq!(takes.len(), 2);
+        // Take 2 must start at index 3 (CC88 ch1=55), excluding index 2 (stale pre-silence CC88=120).
+        assert_eq!(takes[1].start_index, 3);
+
+        let exported = buf
+            .export_latest_take_smf_960(DEFAULT_TAKE_SILENCE_GAP_US)?
+            .ok_or_else(|| MidiError::SmfWrite("missing exported take".to_owned()))?;
+        let loaded = load_smf_bytes(&exported)?;
+        assert_eq!(loaded.notes.len(), 2);
+        assert_eq!(loaded.notes[0].pitch, 65);
+        assert_eq!(
+            (loaded.notes[0].velocity_norm * 16_383.0).round() as u16,
+            (65_u16 << 7) | 30
+        );
+        assert_eq!(loaded.notes[1].pitch, 77);
+        assert_eq!(
+            (loaded.notes[1].velocity_norm * 16_383.0).round() as u16,
+            (77_u16 << 7) | 55
+        );
+        Ok(())
     }
 }

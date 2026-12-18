@@ -244,17 +244,11 @@ impl HeldMidi {
                     ));
                 }
             }
-            if !self.notes.is_empty() {
-                for pitch in 0..128 {
-                    if self.notes.is_active(ch, pitch) {
-                        emit(TimestampedMidiEvent::note_off(
-                            now, ch, pitch, 0, port, flags,
-                        ));
-                    }
-                }
+            while let Some(pitch) = self.notes.first_pitch(ch) {
+                self.notes.note_off(ch, pitch);
+                emit(TimestampedMidiEvent::note_off(now, ch, pitch, 0, port, flags));
             }
         }
-        self.notes.clear();
     }
 }
 

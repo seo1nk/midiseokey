@@ -55,6 +55,77 @@ pub const MINIMAP_BUCKET_COUNT: usize = 128;
 pub const DEFAULT_KEYBOARD_HEIGHT_RATIO: f32 = 0.20;
 /// Supported SMF playback speed presets.
 pub const PLAYBACK_SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// Minimum manual SMF playback A/V sync offset in milliseconds (`-200 ms`, PRD §4.3.2).
+pub const MANUAL_AV_OFFSET_MIN_MS: f32 = -200.0;
+/// Maximum manual SMF playback A/V sync offset in milliseconds (`+300 ms`, PRD §4.3.2).
+pub const MANUAL_AV_OFFSET_MAX_MS: f32 = 300.0;
+/// Minimum live OBS visual pipeline sync offset in milliseconds (`-100 ms`, `docs/architecture.md` §5.2).
+pub const OBS_VISUAL_OFFSET_MIN_MS: f32 = -100.0;
+/// Maximum live OBS visual pipeline sync offset in milliseconds (`+300 ms`, `docs/architecture.md` §5.2).
+pub const OBS_VISUAL_OFFSET_MAX_MS: f32 = 300.0;
+
+/// Clamps a manual SMF playback A/V offset to `[-200.0, +300.0]` ms, mapping `NaN` to `0.0`.
+#[inline]
+#[must_use]
+pub fn clamp_manual_av_offset_ms(offset_ms: f32) -> f32 {
+    if offset_ms.is_nan() {
+        return 0.0;
+    }
+    let clamped = offset_ms.clamp(MANUAL_AV_OFFSET_MIN_MS, MANUAL_AV_OFFSET_MAX_MS);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
+/// Steps a manual SMF playback A/V offset by `delta_ms` within `[-200.0, +300.0]` ms,
+/// ignoring non-finite deltas.
+#[inline]
+#[must_use]
+pub fn step_manual_av_offset_ms(current_ms: f32, delta_ms: f32) -> f32 {
+    let base = clamp_manual_av_offset_ms(current_ms);
+    if !delta_ms.is_finite() {
+        base
+    } else {
+        clamp_manual_av_offset_ms(base + delta_ms)
+    }
+}
+
+/// Clamps a live OBS visual offset to `[-100.0, +300.0]` ms, mapping `NaN` to `0.0`.
+#[inline]
+#[must_use]
+pub fn clamp_obs_visual_offset_ms(offset_ms: f32) -> f32 {
+    if offset_ms.is_nan() {
+        return 0.0;
+    }
+    let clamped = offset_ms.clamp(OBS_VISUAL_OFFSET_MIN_MS, OBS_VISUAL_OFFSET_MAX_MS);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
+/// Steps a live OBS visual offset by `delta_ms` within `[-100.0, +300.0]` ms,
+/// ignoring non-finite deltas.
+#[inline]
+#[must_use]
+pub fn step_obs_visual_offset_ms(current_ms: f32, delta_ms: f32) -> f32 {
+    let base = clamp_obs_visual_offset_ms(current_ms);
+    if !delta_ms.is_finite() {
+        base
+    } else {
+        clamp_obs_visual_offset_ms(base + delta_ms)
+    }
+}
+
+/// Formats an A/V or OBS sync offset in milliseconds as a compact signed label (e.g. `"0ms"`, `"+12ms"`, `"-15ms"`).
+#[must_use]
+pub fn format_offset_ms(offset_ms: f32) -> String {
+    let rounded = if offset_ms.is_finite() {
+        offset_ms.round() as i32
+    } else {
+        0
+    };
+    if rounded == 0 {
+        String::from("0ms")
+    } else {
+        format!("{rounded:+}ms")
+    }
+}
 
 /// Resolution presets for the separated zero-UI OBS [`ViewOnlyWindowView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -220,7 +291,8 @@ pub struct AppController {
     live_tracker: LiveNoteStateTracker,
     pedal_smoother: PedalSmoother,
     last_pedal_target: f32,
-    ready_visual_scratch: Vec<TimestampedMidiEvent>,
+    hardware_scratch: Vec<TimestampedMidiEvent>,
+    ready_visual_scratch: Vec<msk_scene::ScheduledVisualEvent>,
     projectable_scratch: Vec<ProjectableNote>,
     last_frame_us: u64,
     cached_telemetry: AudioTelemetrySnapshot,
@@ -312,6 +384,7 @@ impl AppController {
             live_tracker: LiveNoteStateTracker::new(),
             pedal_smoother: PedalSmoother::default(),
             last_pedal_target: 0.0,
+            hardware_scratch: Vec::with_capacity(256),
             ready_visual_scratch: Vec::with_capacity(256),
             projectable_scratch: Vec::with_capacity(512),
             last_frame_us: now_us,
@@ -445,10 +518,10 @@ impl AppController {
         let smf_visual_us = if telemetry.is_playing {
             let manual_offset_us = (f64::from(self.manual_av_offset_ms) * 1_000.0).round() as i64;
             let computed = compute_smf_visual_time_us(
-                telemetry.song_position_us,
+                telemetry.anchor_song_us,
                 telemetry.callback_anchor_us,
                 now_us,
-                self.playback_speed,
+                telemetry.playback_speed,
                 telemetry.total_output_latency_us(),
                 manual_offset_us,
             );
@@ -465,7 +538,7 @@ impl AppController {
             && (telemetry.is_playing || self.last_song_us > 0)
         {
             let chased = chase.state_at(smf_visual_us);
-            let smf_cc64 = chased.sustain_cc64.iter().copied().max().unwrap_or(0);
+            let smf_cc64 = chased.sustain_cc64.iter().flatten().copied().max().unwrap_or(0);
             raw_cc64 = raw_cc64.max(smf_cc64);
         }
         self.last_pedal_target = f32::from(raw_cc64.min(127)) / 127.0;
@@ -542,7 +615,7 @@ impl AppController {
         let Some(rx) = &mut self.midi_rx else {
             return false;
         };
-        let mut batch = std::mem::take(&mut self.ready_visual_scratch);
+        let mut batch = std::mem::take(&mut self.hardware_scratch);
         batch.clear();
         let overflow = rx.drain(&mut batch);
         let changed = overflow || !batch.is_empty();
@@ -557,7 +630,7 @@ impl AppController {
             self.visual_held.apply(ev);
             self.draw_live_event(ev);
         }
-        self.ready_visual_scratch = batch;
+        self.hardware_scratch = batch;
         changed
     }
 
@@ -816,6 +889,48 @@ impl AppController {
         self.playback_speed = clamped;
         self.status_message = format!("Playback speed: {clamped:.2}x");
         cx.notify();
+    }
+
+    /// Sets the manual SMF playback A/V sync offset (`-200.0..=+300.0` ms, PRD §4.3.2).
+    pub fn set_manual_av_offset_ms(&mut self, offset_ms: f32, cx: &mut Context<Self>) {
+        self.manual_av_offset_ms = clamp_manual_av_offset_ms(offset_ms);
+        self.status_message = format!(
+            "Playback A/V Offset: {}",
+            format_offset_ms(self.manual_av_offset_ms)
+        );
+        cx.notify();
+    }
+
+    /// Steps the manual SMF playback A/V sync offset by `delta_ms` (`-200.0..=+300.0` ms).
+    pub fn adjust_manual_av_offset_ms(&mut self, delta_ms: f32, cx: &mut Context<Self>) {
+        let next = step_manual_av_offset_ms(self.manual_av_offset_ms, delta_ms);
+        self.set_manual_av_offset_ms(next, cx);
+    }
+
+    /// Resets the manual SMF playback A/V sync offset to `0.0` ms.
+    pub fn reset_manual_av_offset_ms(&mut self, cx: &mut Context<Self>) {
+        self.set_manual_av_offset_ms(0.0, cx);
+    }
+
+    /// Sets the live OBS visual pipeline sync offset (`-100.0..=+300.0` ms, `docs/architecture.md` §5.2).
+    pub fn set_obs_visual_offset_ms(&mut self, offset_ms: f32, cx: &mut Context<Self>) {
+        self.obs_visual_offset_ms = clamp_obs_visual_offset_ms(offset_ms);
+        self.status_message = format!(
+            "OBS Visual Offset: {}",
+            format_offset_ms(self.obs_visual_offset_ms)
+        );
+        cx.notify();
+    }
+
+    /// Steps the live OBS visual pipeline sync offset by `delta_ms` (`-100.0..=+300.0` ms).
+    pub fn adjust_obs_visual_offset_ms(&mut self, delta_ms: f32, cx: &mut Context<Self>) {
+        let next = step_obs_visual_offset_ms(self.obs_visual_offset_ms, delta_ms);
+        self.set_obs_visual_offset_ms(next, cx);
+    }
+
+    /// Resets the live OBS visual pipeline sync offset to `0.0` ms.
+    pub fn reset_obs_visual_offset_ms(&mut self, cx: &mut Context<Self>) {
+        self.set_obs_visual_offset_ms(0.0, cx);
     }
 
     /// Marks A-B loop start point A at the current playhead.
@@ -1189,7 +1304,7 @@ impl AppController {
         cx.notify();
     }
 
-    /// 1-click Live Low-Latency Bypass: bypasses all high-PDC FX slots so effective PDC drops to 0 ms.
+    /// 1-click Live Low-Latency Bypass: bypasses latency-inducing FX while retaining instrument PDC.
     pub fn toggle_live_bypass_high_pdc(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.live_bypass_high_pdc;
         if !self.send_audio(cx, |handle| handle.set_live_bypass_high_pdc(enabled)) {
@@ -1197,7 +1312,7 @@ impl AppController {
         }
         self.live_bypass_high_pdc = enabled;
         self.status_message = if self.live_bypass_high_pdc {
-            String::from("Live Low-Latency Bypass ON (high-PDC FX bypassed → 0 ms PDC)")
+            String::from("Live Bypass ON (instrument latency remains in Eff PDC)")
         } else {
             String::from("Live Low-Latency Bypass OFF (full FX chain active)")
         };
@@ -1439,6 +1554,18 @@ impl AppController {
     #[must_use]
     pub const fn ab_loop_state(&self) -> (Option<u64>, Option<u64>, bool) {
         (self.ab_loop_a_us, self.ab_loop_b_us, self.ab_loop_enabled)
+    }
+
+    /// Returns the manual SMF playback A/V sync offset in milliseconds (`-200.0..=+300.0`).
+    #[must_use]
+    pub const fn manual_av_offset_ms(&self) -> f32 {
+        self.manual_av_offset_ms
+    }
+
+    /// Returns the live OBS visual pipeline sync offset in milliseconds (`-100.0..=+300.0`).
+    #[must_use]
+    pub const fn obs_visual_offset_ms(&self) -> f32 {
+        self.obs_visual_offset_ms
     }
 
     /// Returns `true` if explicit MIDI recording is active.
@@ -1740,5 +1867,131 @@ mod tests {
     fn format_time_us_formats_minutes_seconds_and_tenths() {
         assert_eq!(format_time_us(0), "00:00.0");
         assert_eq!(format_time_us(65_400_000), "01:05.4");
+    }
+
+    #[test]
+    fn manual_av_offset_clamps_to_minus_200_plus_300_ms_and_shifts_smf_visual_time() {
+        assert_eq!(MANUAL_AV_OFFSET_MIN_MS, -200.0);
+        assert_eq!(MANUAL_AV_OFFSET_MAX_MS, 300.0);
+
+        assert_eq!(clamp_manual_av_offset_ms(0.0), 0.0);
+        assert_eq!(clamp_manual_av_offset_ms(-0.0), 0.0);
+        assert_eq!(clamp_manual_av_offset_ms(f32::NAN), 0.0);
+        assert_eq!(clamp_manual_av_offset_ms(-200.0), -200.0);
+        assert_eq!(clamp_manual_av_offset_ms(-200.1), -200.0);
+        assert_eq!(clamp_manual_av_offset_ms(f32::NEG_INFINITY), -200.0);
+        assert_eq!(clamp_manual_av_offset_ms(300.0), 300.0);
+        assert_eq!(clamp_manual_av_offset_ms(300.1), 300.0);
+        assert_eq!(clamp_manual_av_offset_ms(f32::INFINITY), 300.0);
+
+        // Verify 1ms and 10ms stepping and boundary clamping.
+        let mut cur = 0.0_f32;
+        for _ in 0..25 {
+            cur = step_manual_av_offset_ms(cur, -10.0);
+        }
+        assert_eq!(cur, -200.0);
+        assert_eq!(step_manual_av_offset_ms(cur, -1.0), -200.0);
+        cur = step_manual_av_offset_ms(cur, 1.0);
+        assert_eq!(cur, -199.0);
+        assert_eq!(step_manual_av_offset_ms(cur, f32::NAN), -199.0);
+
+        for _ in 0..60 {
+            cur = step_manual_av_offset_ms(cur, 10.0);
+        }
+        assert_eq!(cur, 300.0);
+        assert_eq!(step_manual_av_offset_ms(cur, 1.0), 300.0);
+
+        assert_eq!(format_offset_ms(0.0), "0ms");
+        assert_eq!(format_offset_ms(-200.0), "-200ms");
+        assert_eq!(format_offset_ms(300.0), "+300ms");
+
+        // Verify single-generation telemetry SMF visual time compensation at -200ms, 0ms, +300ms.
+        // anchor_song_us = 1_000_000, callback_anchor_us = 500_000, now_us = 550_000 (+50_000),
+        // audio_latency_us = 20_000, speed = 2.0.
+        let at_zero =
+            compute_smf_visual_time_us(1_000_000, 500_000, 550_000, 2.0, 20_000, 0);
+        assert_eq!(at_zero, 1_060_000);
+
+        let min_us = (f64::from(clamp_manual_av_offset_ms(-999.0)) * 1_000.0).round() as i64;
+        assert_eq!(min_us, -200_000);
+        let at_min =
+            compute_smf_visual_time_us(1_000_000, 500_000, 550_000, 2.0, 20_000, min_us);
+        // delta_wall = 50_000 - (20_000 - 200_000) = +230_000 => 1_000_000 + 2.0 * 230_000 = 1_460_000.
+        assert_eq!(at_min, 1_460_000);
+
+        let max_us = (f64::from(clamp_manual_av_offset_ms(999.0)) * 1_000.0).round() as i64;
+        assert_eq!(max_us, 300_000);
+        let at_max =
+            compute_smf_visual_time_us(1_000_000, 500_000, 550_000, 2.0, 20_000, max_us);
+        // delta_wall = 50_000 - (20_000 + 300_000) = -270_000 => 1_000_000 - 540_000 = 460_000.
+        assert_eq!(at_max, 460_000);
+    }
+
+    #[test]
+    fn obs_visual_offset_clamps_to_minus_100_plus_300_ms_and_shifts_live_delay_queue()
+    -> Result<(), msk_scene::SceneError> {
+        assert_eq!(OBS_VISUAL_OFFSET_MIN_MS, -100.0);
+        assert_eq!(OBS_VISUAL_OFFSET_MAX_MS, 300.0);
+
+        assert_eq!(clamp_obs_visual_offset_ms(0.0), 0.0);
+        assert_eq!(clamp_obs_visual_offset_ms(-0.0), 0.0);
+        assert_eq!(clamp_obs_visual_offset_ms(f32::NAN), 0.0);
+        assert_eq!(clamp_obs_visual_offset_ms(-100.0), -100.0);
+        assert_eq!(clamp_obs_visual_offset_ms(-100.5), -100.0);
+        assert_eq!(clamp_obs_visual_offset_ms(f32::NEG_INFINITY), -100.0);
+        assert_eq!(clamp_obs_visual_offset_ms(300.0), 300.0);
+        assert_eq!(clamp_obs_visual_offset_ms(300.5), 300.0);
+        assert_eq!(clamp_obs_visual_offset_ms(f32::INFINITY), 300.0);
+
+        let mut cur = 0.0_f32;
+        for _ in 0..15 {
+            cur = step_obs_visual_offset_ms(cur, -10.0);
+        }
+        assert_eq!(cur, -100.0);
+        assert_eq!(step_obs_visual_offset_ms(cur, -1.0), -100.0);
+        cur = step_obs_visual_offset_ms(cur, 1.0);
+        assert_eq!(cur, -99.0);
+        assert_eq!(step_obs_visual_offset_ms(cur, f32::INFINITY), -99.0);
+
+        for _ in 0..50 {
+            cur = step_obs_visual_offset_ms(cur, 10.0);
+        }
+        assert_eq!(cur, 300.0);
+        assert_eq!(step_obs_visual_offset_ms(cur, 1.0), 300.0);
+
+        // Verify LiveSyncTiming + LiveVisualDelayQueue integration at -100ms, 0ms, +300ms.
+        // 48kHz, total frames = 2400 (50_000 us), gpu = 10_000 us => base delay = 40_000 us.
+        let t_zero = LiveSyncTiming::new(48_000, 128, 224, 2048, 10_000, 0.0)?;
+        assert_eq!(t_zero.effective_visual_delay_us(), 40_000);
+
+        let t_min = LiveSyncTiming::new(
+            48_000,
+            128,
+            224,
+            2048,
+            10_000,
+            clamp_obs_visual_offset_ms(-250.0),
+        )?;
+        // 40_000 - 100_000 = -60_000 -> clamped to 0 us artificial visual delay.
+        assert_eq!(t_min.effective_visual_delay_us(), 0);
+
+        let t_max = LiveSyncTiming::new(
+            48_000,
+            128,
+            224,
+            2048,
+            10_000,
+            clamp_obs_visual_offset_ms(999.0),
+        )?;
+        // 40_000 + 300_000 = 340_000 us.
+        assert_eq!(t_max.effective_visual_delay_us(), 340_000);
+
+        let mut queue = LiveVisualDelayQueue::default();
+        let emit_us = queue.push(
+            TimestampedMidiEvent::note_on(50_000, 0, 60, 100, 0, EVENT_FLAG_LIVE_INPUT),
+            &t_max,
+        )?;
+        assert_eq!(emit_us, 390_000);
+        Ok(())
     }
 }

@@ -7,7 +7,8 @@
 //! - [`VelocityCurvePublisher`] / [`VelocityCurveConsumer`]: wait-free `TripleBuffer` continuous [`msk_core::VelocityCurve`] bridge
 //! - [`SampleAccurateScheduler`]: zero-delay live input (`sample_offset = 0`) + sample-accurate SMF playback with `MidiStateChaseIndex` and `ActiveVoiceBitset`
 //! - [`AudioTelemetry`]: atomic master sample clock, song time, DLL-filtered anchor, PDC, and stereo peak levels
-//! - [`CpalAudioStream`] & [`query_default_output_latency`]: low-latency `cpal` output + macOS CoreAudio hardware latency query + headless offline path
+//! - [`CpalAudioStream`] & [`query_output_device_latency`]: low-latency `cpal` output + macOS CoreAudio
+//!   latency query of the actually opened device (resolved by name to its `AudioDeviceID`) + headless offline path
 
 pub mod arena;
 pub mod command;
@@ -32,7 +33,10 @@ pub use engine::{
     list_output_devices,
 };
 pub use error::AudioError;
-pub use latency::{HardwareLatencyInfo, query_default_output_latency};
+pub use latency::{
+    HardwareLatencyInfo, OutputDeviceCandidate, OutputDeviceLatency, query_default_output_latency,
+    query_output_device_latency, select_output_device,
+};
 pub use scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };

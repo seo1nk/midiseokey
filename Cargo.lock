@@ -2945,6 +2945,8 @@ dependencies = [
 name = "msk-audio"
 version = "0.1.0"
 dependencies = [
+ "core-foundation-sys",
+ "coreaudio-sys",
  "cpal",
  "msk-core",
  "msk-midi",

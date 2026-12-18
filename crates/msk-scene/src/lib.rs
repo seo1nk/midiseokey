@@ -13,7 +13,7 @@ pub mod projector;
 
 pub use delay_queue::{
     DEFAULT_DELAY_QUEUE_CAPACITY, LiveNoteSpan, LiveNoteStateTracker, LiveSyncTiming,
-    LiveVisualDelayQueue,
+    LiveVisualDelayQueue, ScheduledVisualEvent,
 };
 pub use error::SceneError;
 pub use keyboard::{

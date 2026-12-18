@@ -265,6 +265,8 @@ pub struct ProcessTransportContext {
     pub is_playing: bool,
     /// Musical timeline position in samples (at current playback rate).
     pub project_time_samples: i64,
+    /// Musical position integrated over the tempo map, when supplied by the host.
+    pub song_beats: Option<f64>,
     /// Monotonically increasing continuous audio stream sample counter.
     pub continuous_time_samples: i64,
     /// Time signature numerator (e.g., `4` for 4/4).
@@ -280,6 +282,7 @@ impl Default for ProcessTransportContext {
             tempo_bpm: 120.0,
             is_playing: false,
             project_time_samples: 0,
+            song_beats: None,
             continuous_time_samples: 0,
             time_sig_numerator: 4,
             time_sig_denominator: 4,
@@ -297,6 +300,7 @@ impl ProcessTransportContext {
             tempo_bpm: 120.0,
             is_playing: false,
             project_time_samples: 0,
+            song_beats: None,
             continuous_time_samples: 0,
             time_sig_numerator: 4,
             time_sig_denominator: 4,
@@ -311,14 +315,20 @@ impl ProcessTransportContext {
         self.continuous_time_samples = self.continuous_time_samples.saturating_add(delta);
         if self.is_playing {
             self.project_time_samples = self.project_time_samples.saturating_add(delta);
+            if let Some(beats) = &mut self.song_beats {
+                *beats += frames as f64 * self.tempo_bpm / (60.0 * self.sample_rate);
+            }
         }
         self
     }
 
-    /// Returns the current musical beat position (quarter notes) derived from `project_time_samples`.
+    /// Returns the current musical beat position (quarter notes) from the map or a constant-tempo clock.
     #[inline]
     #[must_use]
     pub fn project_time_beats(&self) -> f64 {
+        if let Some(beats) = self.song_beats {
+            return beats;
+        }
         if self.sample_rate <= 0.0 || self.tempo_bpm <= 0.0 {
             return 0.0;
         }

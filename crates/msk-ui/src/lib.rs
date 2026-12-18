@@ -20,8 +20,11 @@ pub mod visualizer;
 pub use control_view::ControlWindowView;
 pub use controller::{
     AppController, CrashRecoveryInfo, DEFAULT_KEYBOARD_HEIGHT_RATIO, InstrumentSelection,
-    MINIMAP_BUCKET_COUNT, PLAYBACK_SPEED_PRESETS, RECORDINGS_DIR, ViewOnlyPreset, format_time_us,
-    init_controller, pc_key_to_midi_pitch,
+    MANUAL_AV_OFFSET_MAX_MS, MANUAL_AV_OFFSET_MIN_MS, MINIMAP_BUCKET_COUNT,
+    OBS_VISUAL_OFFSET_MAX_MS, OBS_VISUAL_OFFSET_MIN_MS, PLAYBACK_SPEED_PRESETS, RECORDINGS_DIR,
+    ViewOnlyPreset, clamp_manual_av_offset_ms, clamp_obs_visual_offset_ms, format_offset_ms,
+    format_time_us, init_controller, pc_key_to_midi_pitch, step_manual_av_offset_ms,
+    step_obs_visual_offset_ms,
 };
 pub use error::UiError;
 pub use macos_window::{AppNapGuard, configure_transparent_obs_window};

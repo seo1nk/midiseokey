@@ -14,11 +14,17 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
+// rustysynth pre-renders complete blocks, even for a one-sample render call.
+// Stagger one renderer per phase of its smallest supported block. At every
+// sample exactly one renderer has no pending PCM and can start a voice now.
+const PHASES: usize = 8;
+
 /// Pure Rust SoundFont 2 (`.sf2`) instrument processor backed by [`rustysynth::Synthesizer`].
 pub struct SoundFontProcessor {
     name: String,
     soundfont: Arc<SoundFont>,
-    synth: Synthesizer,
+    synths: Box<[Synthesizer]>,
+    phase: usize,
     sample_rate: i32,
 }
 
@@ -30,15 +36,21 @@ impl SoundFontProcessor {
         sample_rate: u32,
     ) -> Result<Self, PluginError> {
         let sr = i32::try_from(sample_rate).unwrap_or(48_000).max(8_000);
-        let settings = SynthesizerSettings::new(sr);
-        let synth = Synthesizer::new(&soundfont, &settings)
+        let mut settings = SynthesizerSettings::new(sr);
+        settings.block_size = PHASES;
+        let synths = (0..PHASES)
+            .map(|_| Synthesizer::new(&soundfont, &settings))
+            .collect::<Result<Box<[_]>, _>>()
             .map_err(|e| PluginError::SoundFontLoad(e.to_string()))?;
-        Ok(Self {
+        let mut processor = Self {
             name: name.into(),
             soundfont,
-            synth,
+            synths,
+            phase: 0,
             sample_rate: sr,
-        })
+        };
+        processor.reset();
+        Ok(processor)
     }
 
     /// Loads a SoundFont (`.sf2`) from an in-memory byte slice.
@@ -78,28 +90,44 @@ impl SoundFontProcessor {
         self.soundfont.get_presets().len()
     }
 
-    #[inline]
-    fn dispatch_event(&mut self, kind: PluginEventKind) {
-        match kind {
-            PluginEventKind::NoteOn {
-                channel,
-                pitch,
-                velocity_norm,
-                ..
-            } => {
-                let vel_u7 = ((velocity_norm.clamp(0.0, 1.0) * 127.0).round() as i32).clamp(0, 127);
-                if vel_u7 == 0 {
-                    self.synth.note_off(i32::from(channel & 0x0F), i32::from(pitch & 0x7F));
-                } else {
-                    self.synth.note_on(
-                        i32::from(channel & 0x0F),
-                        i32::from(pitch & 0x7F),
-                        vel_u7,
-                    );
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        use crate::processor::MAX_PLUGIN_BLOCK_FRAMES;
+        let mut l = [0.0; MAX_PLUGIN_BLOCK_FRAMES];
+        let mut r = [0.0; MAX_PLUGIN_BLOCK_FRAMES];
+        for (left, right) in left.chunks_mut(l.len()).zip(right.chunks_mut(r.len())) {
+            let n = left.len();
+            left.fill(0.0);
+            right.fill(0.0);
+            for synth in &mut self.synths {
+                synth.render(&mut l[..n], &mut r[..n]);
+                for i in 0..n {
+                    left[i] += l[i];
+                    right[i] += r[i];
                 }
             }
+            self.phase = (self.phase + n) % PHASES;
+        }
+    }
+
+    fn dispatch_event(&mut self, kind: PluginEventKind) {
+        if let PluginEventKind::NoteOn { channel, pitch, velocity_norm, .. } = kind {
+            let velocity = (velocity_norm.clamp(0.0, 1.0) * 127.0).round() as i32;
+            if velocity > 0 {
+                self.synths[self.phase].note_on(i32::from(channel & 15), i32::from(pitch & 127), velocity);
+                return;
+            }
+        }
+        // Keep channel state identical and release voices regardless of onset phase.
+        for synth in &mut self.synths {
+            Self::broadcast(synth, kind);
+        }
+    }
+
+    fn broadcast(synth: &mut Synthesizer, kind: PluginEventKind) {
+        match kind {
+            PluginEventKind::NoteOn { channel, pitch, .. } |
             PluginEventKind::NoteOff { channel, pitch, .. } => {
-                self.synth
+                synth
                     .note_off(i32::from(channel & 0x0F), i32::from(pitch & 0x7F));
             }
             PluginEventKind::ControlChange {
@@ -107,7 +135,7 @@ impl SoundFontProcessor {
                 controller,
                 value,
             } => {
-                self.synth.process_midi_message(
+                synth.process_midi_message(
                     i32::from(channel & 0x0F),
                     0xB0,
                     i32::from(controller & 0x7F),
@@ -118,11 +146,11 @@ impl SoundFontProcessor {
                 let clamped = value.min(16_383);
                 let lsb = i32::from(clamped & 0x7F);
                 let msb = i32::from((clamped >> 7) & 0x7F);
-                self.synth
+                synth
                     .process_midi_message(i32::from(channel & 0x0F), 0xE0, lsb, msb);
             }
             PluginEventKind::ProgramChange { channel, program } => {
-                self.synth.process_midi_message(
+                synth.process_midi_message(
                     i32::from(channel & 0x0F),
                     0xC0,
                     i32::from(program & 0x7F),
@@ -130,7 +158,7 @@ impl SoundFontProcessor {
                 );
             }
             PluginEventKind::ChannelPressure { channel, pressure } => {
-                self.synth.process_midi_message(
+                synth.process_midi_message(
                     i32::from(channel & 0x0F),
                     0xD0,
                     i32::from(pressure & 0x7F),
@@ -142,7 +170,7 @@ impl SoundFontProcessor {
                 pitch,
                 pressure,
             } => {
-                self.synth.process_midi_message(
+                synth.process_midi_message(
                     i32::from(channel & 0x0F),
                     0xA0,
                     i32::from(pitch & 0x7F),
@@ -153,7 +181,7 @@ impl SoundFontProcessor {
                 param_id: 0,
                 normalized_value,
             } => {
-                self.synth
+                synth
                     .set_master_volume((normalized_value as f32).clamp(0.0, 1.0));
             }
             PluginEventKind::ParameterChange { .. } => {}
@@ -178,12 +206,9 @@ impl RealtimeAudioProcessor for SoundFontProcessor {
         validate_prepare_params(sample_rate, max_block_frames)?;
         let sr = (sample_rate.round() as i32).max(8_000);
         if sr != self.sample_rate {
-            let settings = SynthesizerSettings::new(sr);
-            self.synth = Synthesizer::new(&self.soundfont, &settings)
-                .map_err(|e| PluginError::SoundFontLoad(e.to_string()))?;
-            self.sample_rate = sr;
+            *self = Self::from_soundfont(self.name.clone(), Arc::clone(&self.soundfont), sr as u32)?;
         } else {
-            self.synth.reset();
+            self.reset();
         }
         Ok(())
     }
@@ -204,20 +229,23 @@ impl RealtimeAudioProcessor for SoundFontProcessor {
         for ev in events {
             let offset = (ev.sample_offset as usize).min(frames);
             if offset > cursor {
-                self.synth
-                    .render(&mut left[cursor..offset], &mut right[cursor..offset]);
+                self.render(&mut left[cursor..offset], &mut right[cursor..offset]);
                 cursor = offset;
             }
             self.dispatch_event(ev.kind);
         }
         if cursor < frames {
-            self.synth
-                .render(&mut left[cursor..frames], &mut right[cursor..frames]);
+            self.render(&mut left[cursor..frames], &mut right[cursor..frames]);
         }
     }
 
     fn reset(&mut self) {
-        self.synth.reset();
+        self.phase = 0;
+        for (index, synth) in self.synths.iter_mut().enumerate() {
+            synth.reset();
+            let lead = (PHASES - index) % PHASES;
+            synth.render(&mut [0.0; PHASES][..lead], &mut [0.0; PHASES][..lead]);
+        }
     }
 
     fn parameter_count(&self) -> usize {
@@ -226,8 +254,7 @@ impl RealtimeAudioProcessor for SoundFontProcessor {
 
     fn set_parameter(&mut self, param_id: u32, normalized_value: f64) {
         if param_id == 0 {
-            self.synth
-                .set_master_volume((normalized_value as f32).clamp(0.0, 1.0));
+            self.dispatch_event(PluginEventKind::ParameterChange { param_id, normalized_value });
         }
     }
 }
@@ -335,15 +362,20 @@ mod tests {
         let mut ibag = Vec::new();
         ibag.extend_from_slice(&0_u16.to_le_bytes()); // gen idx 0
         ibag.extend_from_slice(&0_u16.to_le_bytes());
-        ibag.extend_from_slice(&2_u16.to_le_bytes()); // gen idx 2
+        ibag.extend_from_slice(&4_u16.to_le_bytes()); // gen idx 4
         ibag.extend_from_slice(&0_u16.to_le_bytes());
         push_chunk(&mut pdta_children, b"ibag", &ibag);
 
         // imod: 1 terminal record (10 bytes)
         push_chunk(&mut pdta_children, b"imod", &[0_u8; 10]);
 
-        // igen: 3 records (4 bytes each): sampleModes=1 (loop, oper=54), sampleID=0 (oper=53), terminal
+        // Use instantaneous volume delay and attack so the sine's first nonzero
+        // sample measures the renderer, independently of the font envelope.
         let mut igen = Vec::new();
+        for generator in [33_u16, 34] {
+            igen.extend_from_slice(&generator.to_le_bytes());
+            igen.extend_from_slice(&i16::MIN.to_le_bytes());
+        }
         igen.extend_from_slice(&54_u16.to_le_bytes()); // sampleModes = loop continuously
         igen.extend_from_slice(&1_u16.to_le_bytes());
         igen.extend_from_slice(&53_u16.to_le_bytes()); // sampleID = 0
@@ -377,6 +409,28 @@ mod tests {
         let mut out = Vec::new();
         push_chunk(&mut out, b"RIFF", &riff_body);
         out
+    }
+
+    #[test]
+    fn note_on_is_sample_accurate_across_internal_and_host_boundaries() -> Result<(), PluginError> {
+        let mut proc = SoundFontProcessor::from_sf2_bytes("Onset", &build_minimal_test_sf2(), 44_100)?;
+        proc.prepare(48_000.0, 512)?;
+        let ctx = ProcessTransportContext::new(48_000.0);
+        for pre_roll in [0, 13] {
+            for offset in [0, 1, 17, 63, 64, 65] {
+                proc.reset();
+                proc.process(&mut [0.0; 13][..pre_roll], &mut [0.0; 13][..pre_roll], &[], &ctx);
+                let mut left = [0.0; 192];
+                let mut right = [0.0; 192];
+                proc.process(&mut left, &mut right, &[SampleAccurateEvent::note_on(offset, 0, 69, 0.9)], &ctx);
+                for pcm in [left, right] {
+                    let first = pcm.iter().position(|s| s.abs() > 1e-7);
+                    assert!(first.is_some_and(|n| (offset as usize..=offset as usize + 1).contains(&n)),
+                        "pre-roll {pre_roll}, offset {offset}, first audible sample {first:?}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

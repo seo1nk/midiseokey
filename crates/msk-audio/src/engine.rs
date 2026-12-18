@@ -12,12 +12,12 @@ use crate::arena::{
 use crate::command::{AudioCommand, AudioGarbage};
 use crate::denormal::ScopedDenormalGuard;
 use crate::error::AudioError;
-use crate::latency::{HardwareLatencyInfo, query_default_output_latency};
+use crate::latency::{HardwareLatencyInfo, OutputDeviceLatency, query_output_device_latency};
 use crate::scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };
 use crate::slicer::{SubBlockSlicer, is_release_cc};
-use crate::telemetry::{AudioClockDll, AudioTelemetry, AudioTelemetrySnapshot};
+use crate::telemetry::{AudioClockDll, AudioTelemetry, AudioTelemetrySnapshot, BlockTelemetry};
 use crate::velocity_bridge::{
     VelocityCurveConsumer, VelocityCurvePublisher, create_velocity_curve_bridge,
 };
@@ -27,7 +27,7 @@ use msk_core::{ParsedMidiMessage, TimestampedMidiEvent, VelocityCurve, VelocityC
 use msk_midi::{AbLoopRange, HeldMidi, LoadedSmf, MonotonicClock};
 use msk_plugin::{
     BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES,
-    ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent,
+    RealtimeAudioProcessor, SampleAccurateEvent,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -409,6 +409,11 @@ impl AudioEngineKernel {
         right: &mut [f32],
         callback_monotonic_us: u64,
     ) {
+        let frames = left.len().min(right.len());
+        self.process_stereo_block(left, right, callback_monotonic_us, frames);
+    }
+
+    fn process_stereo_block(&mut self, left: &mut [f32], right: &mut [f32], callback_monotonic_us: u64, buffer_frames: usize) {
         let _denormal_guard = ScopedDenormalGuard::new();
 
         let total_frames = left.len().min(right.len());
@@ -468,27 +473,15 @@ impl AudioEngineKernel {
         }
 
         // 4. Advance sample-accurate SMF timeline across the entire host block.
+        let (song_start, transport_base) = self.scheduler.transport_start(
+            self.sample_rate, self.total_frames_processed,
+        );
         self.scheduler.advance_smf_block(
             total_frames,
             self.sample_rate,
             &velocity_curve,
             &mut self.event_scratch,
         );
-
-        let base_continuous = self.total_frames_processed as i64;
-        let base_project_samples = (((self.scheduler.song_position_us() as f64)
-            * f64::from(self.sample_rate))
-            / 1_000_000.0)
-            .round() as i64;
-        let transport_base = ProcessTransportContext {
-            sample_rate: f64::from(self.sample_rate),
-            tempo_bpm: self.scheduler.current_tempo_bpm(),
-            is_playing: self.scheduler.is_playing(),
-            project_time_samples: base_project_samples,
-            continuous_time_samples: base_continuous,
-            time_sig_numerator: 4,
-            time_sig_denominator: 4,
-        };
 
         // 5. Slice arbitrary host buffer length into <= MAX_PLUGIN_BLOCK_FRAMES sub-blocks.
         let arena = &mut self.arena;
@@ -497,7 +490,7 @@ impl AudioEngineKernel {
             &mut right[..total_frames],
             &self.event_scratch,
             |sub_start, sub_l, sub_r, sub_events| {
-                let sub_transport = transport_base.advanced(sub_start);
+                let sub_transport = self.scheduler.transport_at(song_start, transport_base, sub_start);
                 arena.process_subblock(sub_l, sub_r, sub_events, &sub_transport);
             },
         );
@@ -528,14 +521,18 @@ impl AudioEngineKernel {
         let anchor_us =
             self.clock_dll
                 .update(callback_monotonic_us, total_frames, self.sample_rate);
-        self.telemetry.publish_block(
-            self.total_frames_processed,
-            self.scheduler.song_position_us(),
-            anchor_us,
-            self.scheduler.is_playing(),
-            peak_l,
-            peak_r,
-        );
+        self.telemetry.publish_block(BlockTelemetry {
+            total_frames: self.total_frames_processed,
+            anchor_frame: transport_base.continuous_time_samples as u64,
+            anchor_song_us: song_start.round() as u64,
+            playback_speed: self.scheduler.playback_speed(),
+            song_position_us: self.scheduler.song_position_us(),
+            callback_anchor_us: anchor_us,
+            buffer_frames: buffer_frames as u32,
+            is_playing: self.scheduler.is_playing(),
+            peaks: [peak_l, peak_r],
+            pdc: self.arena.pdc_status(),
+        });
     }
 
     /// Processes an interleaved host audio output buffer (`channels >= 1`, e.g. stereo `2`)
@@ -568,29 +565,35 @@ impl AudioEngineKernel {
             self.process_interleaved_chunk(
                 &mut output[(frame_offset * channels)..((frame_offset + chunk_frames) * channels)],
                 channels,
-                chunk_frames,
-                callback_monotonic_us,
+                total_frames,
+                callback_monotonic_us.saturating_add(self.frame_offset_us(frame_offset)),
             );
             frame_offset += chunk_frames;
         }
+    }
+
+    fn frame_offset_us(&self, frames: usize) -> u64 {
+        (frames as f64 * 1_000_000.0 / f64::from(self.sample_rate)).round() as u64
     }
 
     fn process_interleaved_chunk(
         &mut self,
         chunk_out: &mut [f32],
         channels: usize,
-        chunk_frames: usize,
+        buffer_frames: usize,
         callback_monotonic_us: u64,
     ) {
+        let chunk_frames = chunk_out.len() / channels;
         // Temporarily take scratch Vecs (zero allocation: moves 24-byte Vec header only)
         // so `process_stereo` can borrow `&mut self` cleanly.
         let mut left = core::mem::take(&mut self.interleaved_left);
         let mut right = core::mem::take(&mut self.interleaved_right);
 
-        self.process_stereo(
+        self.process_stereo_block(
             &mut left[..chunk_frames],
             &mut right[..chunk_frames],
             callback_monotonic_us,
+            buffer_frames,
         );
 
         for f in 0..chunk_frames {
@@ -612,19 +615,8 @@ impl AudioEngineKernel {
         self.interleaved_right = right;
     }
 
-    fn publish_arena_pdc(&self) {
-        let pdc = self.arena.pdc_status();
-        self.telemetry.publish_pdc(
-            pdc.raw_total_pdc_samples,
-            pdc.effective_pdc_samples,
-            pdc.warning_active,
-            pdc.live_bypass_active,
-        );
-    }
-
     fn drain_commands(&mut self, pending: usize) -> bool {
         let mut switched = false;
-        let mut pdc_dirty = false;
         for _ in 0..pending {
             let Ok((_, next)) = self.command_rx.peek() else {
                 break;
@@ -666,7 +658,6 @@ impl AudioEngineKernel {
                         .arena
                         .insert_slot_rt(slot_id, slot, new_routing)
                         .map(AudioGarbage::Slot);
-                    pdc_dirty = true;
                 }
                 AudioCommand::RemoveSlot {
                     slot_id,
@@ -678,27 +669,21 @@ impl AudioEngineKernel {
                         .ok()
                         .flatten()
                         .map(AudioGarbage::Slot);
-                    pdc_dirty = true;
                 }
                 AudioCommand::UpdateRouting(plan) => {
                     self.arena.update_routing(plan);
-                    pdc_dirty = true;
                 }
                 AudioCommand::SetSlotBypass { slot_id, bypassed } => {
                     self.arena.set_slot_bypass(slot_id, bypassed);
-                    pdc_dirty = true;
                 }
                 AudioCommand::SetLiveBypassHighPdc(enabled) => {
                     self.arena.set_live_bypass_high_pdc(enabled);
-                    pdc_dirty = true;
                 }
                 AudioCommand::SetPdcWarningThresholdMs(threshold_ms) => {
                     self.arena.set_pdc_warning_threshold_ms(threshold_ms);
-                    pdc_dirty = true;
                 }
                 AudioCommand::RefreshSlotLatency { slot_id } => {
                     self.arena.refresh_slot_latency(slot_id);
-                    pdc_dirty = true;
                 }
                 AudioCommand::SetSlotParameter {
                     slot_id,
@@ -709,8 +694,7 @@ impl AudioEngineKernel {
                         .set_slot_parameter(slot_id, param_id, normalized_value);
                 }
                 AudioCommand::LoadSmf(smf) => {
-                    self.scheduler.set_playing(false, &mut self.event_scratch);
-                    let (old_smf, old_ab) = self.scheduler.load_smf(smf);
+                    let (old_smf, old_ab) = self.scheduler.load_smf(smf, &mut self.event_scratch);
                     retired = [
                         old_smf.map(AudioGarbage::Smf),
                         old_ab.map(AudioGarbage::AbLoop),
@@ -736,9 +720,6 @@ impl AudioEngineKernel {
                 AudioCommand::Panic => {}
             }
             reservation.fill_from_iter(retired.into_iter().flatten());
-        }
-        if pdc_dirty {
-            self.publish_arena_pdc();
         }
         switched
     }
@@ -825,7 +806,6 @@ pub fn create_default_audio_engine(
         .arena
         .insert_slot(1, Box::new(PluginSlot::new(reverb)), None)?;
 
-    kernel.publish_arena_pdc();
     Ok((handle, kernel))
 }
 
@@ -868,8 +848,12 @@ pub struct CpalAudioStream {
     pub channels: u16,
     /// Configured buffer size in frames (`0` if OS default).
     pub buffer_frames: u32,
-    /// Queried OS hardware / driver output latency (macOS CoreAudio).
+    /// Queried OS hardware / driver output latency (macOS CoreAudio) of the opened device.
     pub hardware_latency: HardwareLatencyInfo,
+    /// Platform device ID the latency was queried from (`AudioDeviceID` on macOS, `0` if unknown).
+    pub hardware_latency_device_id: u32,
+    /// Why the latency query failed, if it did (latency then defaults to `0` frames).
+    pub hardware_latency_error: Option<String>,
 }
 
 impl CpalAudioStream {
@@ -912,7 +896,12 @@ impl CpalAudioStream {
         let channels = stream_cfg.channels;
         let sample_rate = config.sample_rate;
         let (mut handle, kernel) = create_default_audio_engine(config)?;
-        let hardware_latency = query_default_output_latency().unwrap_or_default();
+        let (latency_device, hardware_latency_error) =
+            match resolve_device_latency(&device_name, device_name_filter.is_none()) {
+                Ok(found) => (Some(found), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
+        let hardware_latency = latency_device.as_ref().map(|d| d.info).unwrap_or_default();
         kernel
             .telemetry
             .set_driver_out_latency_frames(hardware_latency.total_driver_out_frames);
@@ -943,8 +932,22 @@ impl CpalAudioStream {
                 channels,
                 buffer_frames: config.buffer_frames,
                 hardware_latency,
+                hardware_latency_device_id: latency_device.map_or(0, |d| d.device_id),
+                hardware_latency_error,
             },
         ))
+    }
+}
+
+// Query the device cpal really opened. Only when the system default was requested may an
+// unresolvable name fall back to the default device, which is then the same physical device.
+fn resolve_device_latency(
+    opened_name: &str,
+    opened_default: bool,
+) -> Result<OutputDeviceLatency, AudioError> {
+    match query_output_device_latency(Some(opened_name)) {
+        Err(_) if opened_default => query_output_device_latency(None),
+        other => other,
     }
 }
 
@@ -997,10 +1000,7 @@ where
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 let now_us = clock.now_us();
                 let n = data.len();
-                if n >= channels {
-                    kernel.telemetry.set_buffer_frames((n / channels) as u32);
-                }
-                let chunk_cap = f32_scratch.len().max(channels);
+                let chunk_cap = INTERLEAVED_SCRATCH_CAPACITY * channels;
                 let mut offset = 0_usize;
                 while offset < n {
                     let take = (n - offset).min(chunk_cap);
@@ -1008,7 +1008,8 @@ where
                     if aligned == 0 {
                         break;
                     }
-                    kernel.process_interleaved(&mut f32_scratch[..aligned], channels, now_us);
+                    let chunk_us = now_us.saturating_add(kernel.frame_offset_us(offset / channels));
+                    kernel.process_interleaved_chunk(&mut f32_scratch[..aligned], channels, n / channels, chunk_us);
                     for i in 0..aligned {
                         data[offset + i] = T::from_sample(f32_scratch[i]);
                     }
@@ -1026,7 +1027,65 @@ mod tests {
     use super::*;
     use msk_core::VelocityCurvePreset;
     use msk_midi::generate_expressive_piano_demo;
-    use msk_plugin::SimulatedHighPdcFxProcessor;
+    use msk_plugin::{PluginCategory, PluginError, ProcessTransportContext, SimulatedHighPdcFxProcessor};
+
+    struct TransportProbe(Producer<ProcessTransportContext>);
+
+    impl RealtimeAudioProcessor for TransportProbe {
+        fn name(&self) -> &str { "Transport probe" }
+        fn category(&self) -> PluginCategory { PluginCategory::Instrument }
+        fn prepare(&mut self, _: f64, _: usize) -> Result<(), PluginError> { Ok(()) }
+        fn reset(&mut self) {}
+        fn latency_samples(&self) -> u32 { 96 }
+        fn process(&mut self, _: &mut [f32], _: &mut [f32], _: &[SampleAccurateEvent], ctx: &ProcessTransportContext) {
+            let _ = self.0.push(*ctx);
+        }
+    }
+
+    #[test]
+    fn transport_follows_subblock_start_speed_and_tempo_map() -> Result<(), AudioError> {
+        for speed in [0.25, 1.0, 2.0] {
+            let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+            let (tx, mut rx) = RingBuffer::new(4);
+            handle.insert_processor(0, Box::new(TransportProbe(tx)), None)?;
+            let mut song = generate_expressive_piano_demo()?;
+            song.tempo_map = msk_core::TempoMap::new(960, [
+                msk_core::TempoChange { tick: 0, us_per_quarter: 500_000 },
+                msk_core::TempoChange { tick: 30, us_per_quarter: 1_000_000 },
+            ])?;
+            handle.load_smf(Arc::new(song))?;
+            handle.set_playback_speed(speed)?;
+            handle.set_playing(true)?;
+            kernel.process_stereo(&mut [0.0; 1056], &mut [0.0; 1056], 0);
+            for frame in [0, 512, 1024] {
+                let ctx = rx.pop().map_err(|_| AudioError::Offline)?;
+                let project = frame as f64 * speed;
+                assert!(ctx.is_playing);
+                assert_eq!(ctx.continuous_time_samples, frame);
+                assert_eq!(ctx.project_time_samples, project as i64);
+                assert_eq!(ctx.tempo_bpm, if project < 750.0 { 120.0 } else { 60.0 } * speed);
+                let beats = project.min(750.0) / 24_000.0 + (project - 750.0).max(0.0) / 48_000.0;
+                assert!((ctx.project_time_beats() - beats).abs() < 1e-10);
+            }
+            assert!(rx.pop().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_bypass_preserves_instrument_pdc_in_telemetry() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let (tx, _rx) = RingBuffer::new(1);
+        handle.insert_processor(0, Box::new(TransportProbe(tx)), None)?;
+        handle.insert_processor(1, Box::new(SimulatedHighPdcFxProcessor::new(2048)), None)?;
+        handle.set_live_bypass_high_pdc(true)?;
+        kernel.process_stereo(&mut [0.0; 17], &mut [0.0; 17], 0);
+        let snap = handle.telemetry_snapshot();
+        assert_eq!(snap.raw_pdc_samples, 2144);
+        assert_eq!(snap.effective_pdc_samples, 96);
+        assert_eq!(snap.effective_pdc_ms(), 2.0);
+        Ok(())
+    }
 
     #[test]
     fn port_switch_releases_hardware_and_keeps_ui_and_new_generation() -> Result<(), AudioError> {

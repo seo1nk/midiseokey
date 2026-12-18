@@ -7,7 +7,7 @@
 //! - Retired `Box<PluginSlot>` instances are moved into `garbage_tx` (`rtrb`) for off-RT `Drop`.
 //! - When total chain PDC exceeds `pdc_warning_threshold_ms` (default `10.0 ms`), `PdcStatus`
 //!   raises a warning; enabling Live Low-Latency FX Bypass temporarily bypasses FX slots with
-//!   `latency_samples > 0` so effective PDC drops to `0` while zero-latency FX (like reverb) keep running.
+//!   `latency_samples > 0` while retaining instrument PDC and zero-latency FX (like reverb) keep running.
 
 use crate::error::AudioError;
 use msk_plugin::{
@@ -146,6 +146,7 @@ pub struct SlotArena {
     pdc_warning_threshold_ms: f32,
     live_bypass_high_pdc: bool,
     pdc_status: PdcStatus,
+    active_effects: u16,
     /// Pre-allocated stereo work buffers (`MAX_PLUGIN_BLOCK_FRAMES`) for zero-alloc processing.
     work_left: [f32; MAX_PLUGIN_BLOCK_FRAMES],
     work_right: [f32; MAX_PLUGIN_BLOCK_FRAMES],
@@ -161,6 +162,7 @@ impl SlotArena {
             sample_rate: sample_rate.max(1),
             pdc_warning_threshold_ms: pdc_warning_threshold_ms.max(0.0),
             live_bypass_high_pdc: false,
+            active_effects: 0,
             pdc_status: PdcStatus {
                 raw_total_pdc_samples: 0,
                 effective_pdc_samples: 0,
@@ -266,7 +268,7 @@ impl SlotArena {
     /// Enables or disables Live Low-Latency FX Bypass (`docs/architecture.md` §5.2).
     ///
     /// When enabled, every `PluginCategory::Effect` slot reporting `latency_samples > 0` is
-    /// bypassed in real time so `effective_pdc_samples` drops to `0` while zero-latency effects
+    /// bypassed in real time while zero-latency effects
     /// (such as `BuiltInReverbProcessor`) and Slot 0 instruments continue playing seamlessly.
     #[inline]
     pub fn set_live_bypass_high_pdc(&mut self, enabled: bool) {
@@ -386,6 +388,7 @@ impl SlotArena {
     }
 
     fn recompute_pdc(&mut self) {
+        let mut active_effects = 0_u16;
         let mut raw_pdc = 0_u32;
         let mut effective_pdc = 0_u32;
         let order_len = usize::from(self.routing.len).min(MAX_SLOTS);
@@ -404,9 +407,23 @@ impl SlotArena {
                 && slot.latency_samples > 0;
             if !bypassed_by_live {
                 effective_pdc = effective_pdc.saturating_add(slot.latency_samples);
+                if slot.processor.category() == PluginCategory::Effect {
+                    active_effects |= 1 << slot_id;
+                }
             }
         }
 
+        // Clear delay lines once when an effect leaves the signal path. This
+        // covers manual bypass, live bypass, latency changes and re-routing.
+        let suspended = self.active_effects & !active_effects;
+        for (id, slot) in self.slots.iter_mut().enumerate() {
+            if suspended & (1 << id) != 0 && let Some(slot) = slot
+                && slot.processor.category() == PluginCategory::Effect
+            {
+                slot.processor.reset();
+            }
+        }
+        self.active_effects = active_effects;
         let sr_f = self.sample_rate as f32;
         let raw_ms = (raw_pdc as f32) * 1000.0 / sr_f;
         let eff_ms = (effective_pdc as f32) * 1000.0 / sr_f;
@@ -429,6 +446,30 @@ mod tests {
     use msk_plugin::{
         BuiltInPianoProcessor, BuiltInReverbProcessor, SimulatedHighPdcFxProcessor,
     };
+
+    #[test]
+    fn bypass_discards_previously_buffered_fx_audio() -> Result<(), AudioError> {
+        for live in [false, true] {
+            let mut arena = SlotArena::new(48_000, 10.0);
+            let mut piano = Box::new(BuiltInPianoProcessor::new());
+            piano.prepare(48_000.0, 512)?;
+            arena.insert_slot(0, Box::new(PluginSlot::new(piano)), None)?;
+            let delay = Box::new(SimulatedHighPdcFxProcessor::new(256));
+            arena.insert_slot(1, Box::new(PluginSlot::new(delay)), None)?;
+            let ctx = ProcessTransportContext::new(48_000.0);
+            let mut left = [0.0; 256];
+            let mut right = [0.0; 256];
+            arena.process_subblock(&mut left, &mut right, &[SampleAccurateEvent::note_on(0, 0, 65, 1.0)], &ctx);
+            arena.set_slot_bypass(0, true);
+            for enabled in [true, false] {
+                if live { arena.set_live_bypass_high_pdc(enabled); }
+                else { arena.set_slot_bypass(1, enabled); }
+            }
+            arena.process_subblock(&mut left, &mut right, &[], &ctx);
+            assert!(left.iter().chain(&right).all(|&s| s == 0.0));
+        }
+        Ok(())
+    }
 
     #[test]
     fn adding_and_reordering_fx_preserves_slot0_instrument_state_and_handles_live_pdc_bypass()

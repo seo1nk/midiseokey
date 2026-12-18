@@ -4,8 +4,8 @@
 //! completely free of UI chrome for OBS streaming and recording.
 
 use crate::controller::{
-    AppController, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_time_us,
-    pc_key_to_midi_pitch,
+    AppController, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_offset_ms,
+    format_time_us, pc_key_to_midi_pitch,
 };
 use crate::visualizer::piano_visualizer_element;
 use gpui::{
@@ -484,6 +484,8 @@ impl ControlWindowView {
         let coloring_mode = ctrl_ref.visualizer_config().coloring_mode;
         let bg_mode = ctrl_ref.visualizer_config().background_mode;
         let vo_preset = ctrl_ref.view_only_preset();
+        let manual_av_ms = ctrl_ref.manual_av_offset_ms();
+        let obs_visual_ms = ctrl_ref.obs_visual_offset_ms();
         let status = ctrl_ref.status_message().to_owned();
         let ctrl = self.controller.clone();
 
@@ -676,8 +678,19 @@ impl ControlWindowView {
                 );
         }
 
+        let av_offset_row = render_offset_stepper(
+            "av-offset",
+            "A/V:",
+            manual_av_ms,
+            ACCENT_CYAN,
+            &ctrl,
+            AppController::adjust_manual_av_offset_ms,
+            AppController::reset_manual_av_offset_ms,
+        );
+
         let card_fx = dock_card("FX RACK & AUDIO TELEMETRY")
             .child(fx_row)
+            .child(av_offset_row)
             .child(
                 div()
                     .flex()
@@ -878,9 +891,20 @@ impl ControlWindowView {
             );
         }
 
+        let obs_offset_row = render_offset_stepper(
+            "obs-offset",
+            "OBS:",
+            obs_visual_ms,
+            ACCENT_GREEN,
+            &ctrl,
+            AppController::adjust_obs_visual_offset_ms,
+            AppController::reset_obs_visual_offset_ms,
+        );
+
         let card_obs = dock_card("OBS CAPTURE & VIEWONLY")
             .child(bg_row)
             .child(res_row)
+            .child(obs_offset_row)
             .child(
                 div()
                     .text_xs()
@@ -1024,6 +1048,85 @@ fn pill_btn(
             .hover(|s| s.bg(rgb(BG_BTN_HOVER)));
     }
     el.child(label.into())
+}
+
+fn render_offset_stepper(
+    id_prefix: &'static str,
+    label: &'static str,
+    offset_ms: f32,
+    accent_hex: u32,
+    controller: &Entity<AppController>,
+    on_step: fn(&mut AppController, f32, &mut Context<AppController>),
+    on_reset: fn(&mut AppController, &mut Context<AppController>),
+) -> Div {
+    let c_m10 = controller.clone();
+    let c_m1 = controller.clone();
+    let c_rst = controller.clone();
+    let c_p1 = controller.clone();
+    let c_p10 = controller.clone();
+    let non_zero = offset_ms.is_finite() && offset_ms.round() as i32 != 0;
+
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(label))
+        .child(
+            pill_btn(
+                SharedString::from(format!("{id_prefix}-m10")),
+                "-10",
+                false,
+                accent_hex,
+            )
+            .on_click(move |_, _, cx| {
+                c_m10.update(cx, |c, cx| on_step(c, -10.0, cx));
+            }),
+        )
+        .child(
+            pill_btn(
+                SharedString::from(format!("{id_prefix}-m1")),
+                "-1",
+                false,
+                accent_hex,
+            )
+            .on_click(move |_, _, cx| {
+                c_m1.update(cx, |c, cx| on_step(c, -1.0, cx));
+            }),
+        )
+        .child(
+            pill_btn(
+                SharedString::from(format!("{id_prefix}-reset")),
+                format_offset_ms(offset_ms),
+                non_zero,
+                accent_hex,
+            )
+            .on_click(move |_, _, cx| {
+                c_rst.update(cx, on_reset);
+            }),
+        )
+        .child(
+            pill_btn(
+                SharedString::from(format!("{id_prefix}-p1")),
+                "+1",
+                false,
+                accent_hex,
+            )
+            .on_click(move |_, _, cx| {
+                c_p1.update(cx, |c, cx| on_step(c, 1.0, cx));
+            }),
+        )
+        .child(
+            pill_btn(
+                SharedString::from(format!("{id_prefix}-p10")),
+                "+10",
+                false,
+                accent_hex,
+            )
+            .on_click(move |_, _, cx| {
+                c_p10.update(cx, |c, cx| on_step(c, 10.0, cx));
+            }),
+        )
 }
 
 fn render_stereo_meter(peak_l: f32, peak_r: f32) -> Div {

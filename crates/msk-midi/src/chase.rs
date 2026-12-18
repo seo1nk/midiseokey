@@ -17,37 +17,60 @@ use std::collections::BTreeMap;
 /// Default center pitch-bend value (`8192`).
 pub const PITCH_BEND_CENTER: u16 = 8192;
 
-/// 16-channel × 128-note bitset tracking currently held physical MIDI keys without allocation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Per-key reference counts with a bitset for sparse, allocation-free release scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveVoiceBitset {
     channels: [u128; 16],
+    counts: [[u16; 128]; 16],
+}
+
+impl Default for ActiveVoiceBitset {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ActiveVoiceBitset {
-    /// Creates an empty bitset with no active voices.
-    #[inline]
+    /// Creates an empty tracker.
     #[must_use]
     pub const fn new() -> Self {
-        Self { channels: [0; 16] }
+        Self { channels: [0; 16], counts: [[0; 128]; 16] }
     }
 
-    /// Marks `(channel, pitch)` as sounding.
-    #[inline]
+    /// Adds a voice, including repeated strikes of an already held key.
     pub fn note_on(&mut self, channel: u8, pitch: u8) {
-        let ch = (channel & 0x0F) as usize;
-        let bit = 1_u128 << (pitch & 0x7F);
-        self.channels[ch] |= bit;
+        let ch = usize::from(channel & 15);
+        let key = usize::from(pitch & 127);
+        let count = &mut self.counts[ch][key];
+        *count = count.saturating_add(1);
+        self.channels[ch] |= 1_u128 << key;
     }
 
-    /// Marks `(channel, pitch)` as released.
-    #[inline]
+    /// Releases one strike without silencing any overlapping strikes.
     pub fn note_off(&mut self, channel: u8, pitch: u8) {
-        let ch = (channel & 0x0F) as usize;
-        let bit = 1_u128 << (pitch & 0x7F);
-        self.channels[ch] &= !bit;
+        let ch = usize::from(channel & 15);
+        let key = usize::from(pitch & 127);
+        let count = &mut self.counts[ch][key];
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.channels[ch] &= !(1_u128 << key);
+        }
     }
 
-    /// Applies a [`TimestampedMidiEvent`] to the bitset (`NoteOn` vel > 0 sets bit, `NoteOff` / `NoteOn` vel == 0 clears it).
+    /// Clears all strikes on a channel after All Notes Off or All Sound Off.
+    pub fn clear_channel(&mut self, channel: u8) {
+        let ch = usize::from(channel & 15);
+        self.channels[ch] = 0;
+        self.counts[ch].fill(0);
+    }
+
+    /// Returns the lowest active pitch on a channel, if any.
+    pub fn first_pitch(&self, channel: u8) -> Option<u8> {
+        let bits = self.channels[usize::from(channel & 15)];
+        (bits != 0).then_some(bits.trailing_zeros() as u8)
+    }
+
+    /// Applies a [`TimestampedMidiEvent`] to the per-key counts.
     #[inline]
     pub fn apply_event(&mut self, event: TimestampedMidiEvent) {
         match event.parse() {
@@ -65,6 +88,9 @@ impl ActiveVoiceBitset {
             ParsedMidiMessage::NoteOff { channel, pitch, .. } => {
                 self.note_off(channel, pitch);
             }
+            ParsedMidiMessage::ControlChange {
+                channel, controller: msk_core::CC_ALL_SOUND_OFF | msk_core::CC_ALL_NOTES_OFF, ..
+            } => self.clear_channel(channel),
             _ => {}
         }
     }
@@ -81,7 +107,7 @@ impl ActiveVoiceBitset {
     #[inline]
     #[must_use]
     pub fn active_count(&self) -> u32 {
-        self.channels.iter().map(|bits| bits.count_ones()).sum()
+        self.counts.iter().flatten().copied().map(u32::from).sum()
     }
 
     /// Returns `true` if no keys are currently held on any channel.
@@ -94,27 +120,19 @@ impl ActiveVoiceBitset {
     /// Clears all active voice bits.
     #[inline]
     pub fn clear(&mut self) {
-        self.channels = [0; 16];
+        *self = Self::new();
     }
 
     /// Emits synthetic `NoteOff` events for every currently active voice and clears the bitset.
     pub fn drain_note_offs(&mut self, timestamp_us: u64) -> Vec<TimestampedMidiEvent> {
         let mut out = Vec::with_capacity(self.active_count() as usize);
-        for (ch, bits) in self.channels.iter_mut().enumerate() {
-            let mut remaining = *bits;
-            while remaining != 0 {
-                let pitch = remaining.trailing_zeros() as u8;
+        for ch in 0..16 {
+            while let Some(pitch) = self.first_pitch(ch) {
+                self.note_off(ch, pitch);
                 out.push(TimestampedMidiEvent::note_off(
-                    timestamp_us,
-                    ch as u8,
-                    pitch,
-                    0,
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
+                    timestamp_us, ch, pitch, 0, 0, EVENT_FLAG_SYNTHETIC,
                 ));
-                remaining &= remaining - 1;
             }
-            *bits = 0;
         }
         out
     }
@@ -156,11 +174,11 @@ impl AbLoopRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChasedMidiState {
     /// Per-channel Sustain Pedal (`CC64`) values (`0..=127`).
-    pub sustain_cc64: [u8; 16],
+    pub sustain_cc64: [Option<u8>; 16],
     /// Per-channel Sostenuto Pedal (`CC66`) values (`0..=127`).
-    pub sostenuto_cc66: [u8; 16],
+    pub sostenuto_cc66: [Option<u8>; 16],
     /// Per-channel Soft Pedal (`CC67`) values (`0..=127`).
-    pub soft_cc67: [u8; 16],
+    pub soft_cc67: [Option<u8>; 16],
     /// Per-channel 14-bit Pitch Bend (`0..=16383`, default `8192`).
     pub pitch_bend: [u16; 16],
     /// Per-channel last Program Change (`0..=127`), if any occurred at or before the target time.
@@ -174,7 +192,7 @@ impl ChasedMidiState {
     /// suitable for snapping [`msk_core::PedalSmoother`] on seek.
     #[must_use]
     pub fn max_sustain_norm(&self) -> f32 {
-        let max_val = self.sustain_cc64.iter().copied().max().unwrap_or(0);
+        let max_val = self.sustain_cc64.iter().flatten().copied().max().unwrap_or(0);
         f32::from(max_val.min(127)) / 127.0
     }
 }
@@ -237,8 +255,8 @@ impl MidiStateChaseIndex {
                     value,
                 } => {
                     active_channels |= 1_u16 << (channel & 0x0F);
-                    // Never chase transient CA-031 CC88 prefixes across seek boundaries.
-                    if controller == CC_HIGH_RES_VELOCITY {
+                    // Exclude velocity prefixes, data increments/decrements and channel-mode commands.
+                    if matches!(controller, CC_HIGH_RES_VELOCITY | 96 | 97 | 120..=127) {
                         continue;
                     }
                     let series = cc_timelines.entry((channel, controller)).or_default();
@@ -300,20 +318,24 @@ impl MidiStateChaseIndex {
     /// Queries the exact MIDI controller state at `target_us` (inclusive of events at `target_us`).
     #[must_use]
     pub fn state_at(&self, target_us: u64) -> ChasedMidiState {
-        let mut sustain_cc64 = [0_u8; 16];
-        let mut sostenuto_cc66 = [0_u8; 16];
-        let mut soft_cc67 = [0_u8; 16];
+        self.state_through(Some(target_us))
+    }
+
+    fn state_through(&self, through_us: Option<u64>) -> ChasedMidiState {
+        let mut sustain_cc64 = [None; 16];
+        let mut sostenuto_cc66 = [None; 16];
+        let mut soft_cc67 = [None; 16];
         let mut pitch_bend = [PITCH_BEND_CENTER; 16];
         let mut program_change = [None; 16];
         let mut extra_ccs = BTreeMap::new();
 
         for (&(ch, cc), series) in &self.cc_timelines {
-            let val = lookup_latest_u8(series, target_us).unwrap_or(0);
+            let Some(val) = through_us.and_then(|t| lookup_latest(series, t)) else { continue };
             let idx = (ch & 0x0F) as usize;
             match cc {
-                CC_SUSTAIN => sustain_cc64[idx] = val,
-                CC_SOSTENUTO => sostenuto_cc66[idx] = val,
-                CC_SOFT => soft_cc67[idx] = val,
+                CC_SUSTAIN => sustain_cc64[idx] = Some(val),
+                CC_SOSTENUTO => sostenuto_cc66[idx] = Some(val),
+                CC_SOFT => soft_cc67[idx] = Some(val),
                 _ => {
                     extra_ccs.insert((ch, cc), val);
                 }
@@ -321,10 +343,10 @@ impl MidiStateChaseIndex {
         }
 
         for ch in 0..16 {
-            if let Some(pb) = lookup_latest_u16(&self.pitch_bend_timelines[ch], target_us) {
+            if let Some(pb) = through_us.and_then(|t| lookup_latest(&self.pitch_bend_timelines[ch], t)) {
                 pitch_bend[ch] = pb;
             }
-            program_change[ch] = lookup_latest_u8(&self.program_timelines[ch], target_us);
+            program_change[ch] = through_us.and_then(|t| lookup_latest(&self.program_timelines[ch], t));
         }
 
         ChasedMidiState {
@@ -348,7 +370,8 @@ impl MidiStateChaseIndex {
         emit_timestamp_us: u64,
     ) -> ChaseTransition {
         let note_offs = active_voices.drain_note_offs(emit_timestamp_us);
-        let state = self.state_at(target_us);
+        // The scheduler owns events exactly at the target, including at time zero.
+        let state = self.state_through(target_us.checked_sub(1));
         let mut chase_events = Vec::new();
 
         for ch in 0..16_u8 {
@@ -367,14 +390,12 @@ impl MidiStateChaseIndex {
                 ));
             }
 
-            // Always restore the three piano pedals on active channels so a seek back to a
-            // pedal-up section properly releases an earlier held sustain pedal.
             for (cc, val) in [
                 (CC_SUSTAIN, state.sustain_cc64[idx]),
                 (CC_SOSTENUTO, state.sostenuto_cc66[idx]),
                 (CC_SOFT, state.soft_cc67[idx]),
             ] {
-                if self.cc_timelines.contains_key(&(ch, cc)) || val != 0 {
+                if let Some(val) = val {
                     chase_events.push(TimestampedMidiEvent::control_change(
                         emit_timestamp_us,
                         ch,
@@ -386,8 +407,7 @@ impl MidiStateChaseIndex {
                 }
             }
 
-            if !self.pitch_bend_timelines[idx].is_empty()
-                || state.pitch_bend[idx] != PITCH_BEND_CENTER
+            if self.pitch_bend_timelines[idx].first().is_some_and(|&(t, _)| t < target_us)
             {
                 chase_events.push(TimestampedMidiEvent::pitch_bend(
                     emit_timestamp_us,
@@ -418,22 +438,9 @@ impl MidiStateChaseIndex {
     }
 }
 
-fn lookup_latest_u8(series: &[(u64, u8)], target_us: u64) -> Option<u8> {
-    let pos = series.partition_point(|&(t, _)| t <= target_us);
-    if pos == 0 {
-        None
-    } else {
-        Some(series[pos - 1].1)
-    }
-}
-
-fn lookup_latest_u16(series: &[(u64, u16)], target_us: u64) -> Option<u16> {
-    let pos = series.partition_point(|&(t, _)| t <= target_us);
-    if pos == 0 {
-        None
-    } else {
-        Some(series[pos - 1].1)
-    }
+fn lookup_latest<T: Copy>(series: &[(u64, T)], through_us: u64) -> Option<T> {
+    let pos = series.partition_point(|&(t, _)| t <= through_us);
+    Some(series[pos.checked_sub(1)?].1)
 }
 
 #[cfg(test)]
@@ -478,7 +485,7 @@ mod tests {
         let transition = index.build_seek_transition(&mut voices, 750_000, 999_000);
         assert!(voices.is_empty());
         assert_eq!(transition.note_offs.len(), 2);
-        assert_eq!(transition.state.sustain_cc64[0], 110);
+        assert_eq!(transition.state.sustain_cc64[0], Some(110));
         assert_eq!(transition.state.pitch_bend[0], 10_000);
         assert!((transition.state.max_sustain_norm() - 110.0 / 127.0).abs() < 1e-4);
 
@@ -488,5 +495,123 @@ mod tests {
         assert!(ab.should_wrap(1_000_000));
         assert!(AbLoopRange::new(500, 500, true).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn chase_excludes_all_channel_mode_ccs_120_to_127_and_never_synthesizes_unseen_zeros() {
+        let mut events = vec![SmfTimelineEvent {
+            tick: 0,
+            time_us: 0,
+            track_index: 0,
+            event: TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0),
+        }];
+        // Every excluded controller (CC88, 96, 97, and all channel-mode CCs 120..=127) at t = 1_000.
+        for cc in [CC_HIGH_RES_VELOCITY, 96, 97]
+            .into_iter()
+            .chain(120_u8..=127)
+        {
+            events.push(SmfTimelineEvent {
+                tick: 10,
+                time_us: 1_000,
+                track_index: 0,
+                event: TimestampedMidiEvent::control_change(1_000, 0, cc, 64, 0, 0),
+            });
+        }
+        // Legitimate controllers appear later at t = 10_000.
+        events.push(SmfTimelineEvent {
+            tick: 100,
+            time_us: 10_000,
+            track_index: 0,
+            event: TimestampedMidiEvent::control_change(10_000, 0, CC_SUSTAIN, 127, 0, 0),
+        });
+        events.push(SmfTimelineEvent {
+            tick: 100,
+            time_us: 10_000,
+            track_index: 0,
+            event: TimestampedMidiEvent::control_change(10_000, 0, CC_SOSTENUTO, 100, 0, 0),
+        });
+        events.push(SmfTimelineEvent {
+            tick: 100,
+            time_us: 10_000,
+            track_index: 0,
+            event: TimestampedMidiEvent::control_change(10_000, 0, CC_SOFT, 80, 0, 0),
+        });
+        events.push(SmfTimelineEvent {
+            tick: 100,
+            time_us: 10_000,
+            track_index: 0,
+            event: TimestampedMidiEvent::control_change(10_000, 0, 7, 95, 0, 0),
+        });
+        events.push(SmfTimelineEvent {
+            tick: 100,
+            time_us: 10_000,
+            track_index: 0,
+            event: TimestampedMidiEvent::pitch_bend(10_000, 0, 12_000, 0, 0),
+        });
+        events.push(SmfTimelineEvent {
+            tick: 100,
+            time_us: 10_000,
+            track_index: 0,
+            event: TimestampedMidiEvent::program_change(10_000, 0, 5, 0, 0),
+        });
+
+        let index = MidiStateChaseIndex::from_events(&events);
+
+        // At t = 5_000: excluded CCs at t = 1_000 must NOT be chased, and future CCs at t = 10_000
+        // must NOT synthesize zero/default events.
+        let mid_state = index.state_at(5_000);
+        assert_eq!(mid_state.sustain_cc64[0], None);
+        assert_eq!(mid_state.sostenuto_cc66[0], None);
+        assert_eq!(mid_state.soft_cc67[0], None);
+        assert_eq!(mid_state.program_change[0], None);
+        assert!(mid_state.extra_ccs.is_empty());
+
+        let mut voices = ActiveVoiceBitset::new();
+        let before_future = index.build_seek_transition(&mut voices, 5_000, 5_000);
+        assert!(before_future.chase_events.is_empty());
+
+        // At t = 15_000: only the 6 legitimate events from t = 10_000 are chased; 120..=127 remain absent.
+        let after_future = index.build_seek_transition(&mut voices, 15_000, 15_000);
+        assert_eq!(after_future.chase_events.len(), 6);
+        assert!(!after_future.chase_events.iter().any(|ev| matches!(
+            ev.parse(),
+            ParsedMidiMessage::ControlChange {
+                controller: CC_HIGH_RES_VELOCITY | 96 | 97 | 120..=127,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn active_voice_bitset_refcounts_overlapping_strikes_and_clears_on_all_notes_off() {
+        let mut voices = ActiveVoiceBitset::new();
+        voices.note_on(2, 64);
+        voices.note_on(2, 64);
+        voices.note_on(2, 64);
+        voices.note_on(5, 72);
+        assert_eq!(voices.active_count(), 4);
+        assert!(voices.is_active(2, 64));
+
+        // One release leaves two overlapping strikes active on (ch=2, pitch=64).
+        voices.note_off(2, 64);
+        assert!(voices.is_active(2, 64));
+        assert_eq!(voices.active_count(), 3);
+
+        // CC123 (All Notes Off) on channel 5 clears only channel 5.
+        voices.apply_event(TimestampedMidiEvent::control_change(
+            100,
+            5,
+            msk_core::CC_ALL_NOTES_OFF,
+            0,
+            0,
+            0,
+        ));
+        assert!(!voices.is_active(5, 72));
+        assert_eq!(voices.active_count(), 2);
+
+        // Draining emits one NoteOff per remaining strike and empties the tracker.
+        let offs = voices.drain_note_offs(500);
+        assert_eq!(offs.len(), 2);
+        assert!(voices.is_empty());
     }
 }

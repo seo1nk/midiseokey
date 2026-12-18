@@ -208,7 +208,7 @@ fn run_self_test_headless() -> Result<()> {
         demo_smf.duration_us as f64 / 1_000_000.0,
         minimap.buckets.len(),
         minimap.max_bucket_notes,
-        mid_state.sustain_cc64[0]
+        mid_state.sustain_cc64[0].unwrap_or(0)
     );
 
     println!("[self-test] 2/4 Driving AudioEngineKernel offline (Piano + Reverb + High-PDC + Live Bypass)...");

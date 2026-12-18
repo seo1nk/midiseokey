@@ -18,7 +18,7 @@ use msk_core::{
     TempoMap, TimestampedMidiEvent,
 };
 use msk_midi::{AbLoopRange, ActiveVoiceBitset, LoadedSmf, MidiStateChaseIndex};
-use msk_plugin::{PluginEventKind, SampleAccurateEvent};
+use msk_plugin::{PluginEventKind, ProcessTransportContext, SampleAccurateEvent};
 use std::sync::Arc;
 
 /// Pre-built SMF playback payload prepared off the audio thread so loading never allocates on RT.
@@ -161,7 +161,9 @@ impl SampleAccurateScheduler {
     pub fn load_smf(
         &mut self,
         playback: Box<PreparedSmfPlayback>,
+        out_events: &mut Vec<SampleAccurateEvent>,
     ) -> (Option<Box<PreparedSmfPlayback>>, Option<Box<PreparedAbLoop>>) {
+        self.accepted.release_smf(0, out_events);
         let old_smf = self.playback.replace(playback);
         let old_ab = self.ab_loop.take();
         self.is_playing = false;
@@ -235,7 +237,57 @@ impl SampleAccurateScheduler {
     #[inline]
     #[must_use]
     pub fn song_position_us(&self) -> u64 {
-        self.song_pos_us.round().max(0.0) as u64
+        let rounded = self.project_position(self.song_pos_us).round() as u64;
+        self.loop_range().map_or(rounded, |r| rounded.min(r.end_us - 1))
+    }
+
+    fn loop_range(&self) -> Option<AbLoopRange> {
+        self.ab_loop.as_ref().map(|ab| ab.range)
+            .filter(|r| r.enabled && r.start_us < r.end_us)
+    }
+
+    // The event cursor may still owe a wrap at offset zero of the next block.
+    // Project the clock into [A,B) independently of that dispatch decision.
+    fn project_position(&self, us: f64) -> f64 {
+        if let Some(range) = self.loop_range()
+            && us >= range.end_us as f64
+        {
+            let period = (range.end_us - range.start_us) as f64;
+            return range.start_us as f64 + (us - range.end_us as f64) % period;
+        }
+        us
+    }
+
+    pub(crate) fn transport_start(&self, rate: u32, frames: u64) -> (f64, ProcessTransportContext) {
+        let start = self.project_position(self.song_pos_us);
+        let base = ProcessTransportContext {
+            continuous_time_samples: frames as i64,
+            is_playing: self.is_playing,
+            ..ProcessTransportContext::new(f64::from(rate))
+        };
+        (start, self.transport_at(start, base, 0))
+    }
+
+    pub(crate) fn transport_at(&self, start: f64, mut ctx: ProcessTransportContext, offset: usize) -> ProcessTransportContext {
+        ctx.continuous_time_samples = ctx.continuous_time_samples.saturating_add(offset as i64);
+        let Some(pb) = &self.playback else { return ctx };
+        let mut pos = start;
+        if ctx.is_playing {
+            pos = self.project_position(start + offset as f64 * 1_000_000.0 * self.playback_speed / ctx.sample_rate);
+            if self.loop_range().is_none() && pos >= pb.smf.duration_us as f64 && offset != 0 {
+                pos = pb.smf.duration_us as f64;
+                ctx.is_playing = false;
+            }
+        }
+        let (beats, bpm) = pb.smf.tempo_map.beats_and_bpm_at_us(pos);
+        ctx.song_beats = Some(beats);
+        ctx.tempo_bpm = bpm * self.playback_speed;
+        ctx.project_time_samples = (pos * ctx.sample_rate / 1_000_000.0).round() as i64;
+        ctx
+    }
+
+    pub(crate) fn playback_speed(&self) -> f64 {
+        self.playback_speed
     }
 
     /// Returns whether SMF transport is actively playing.
@@ -251,22 +303,21 @@ impl SampleAccurateScheduler {
         let Some(pb) = self.playback.as_ref() else {
             return 120.0;
         };
-        let tick = pb.smf.tempo_map.us_to_tick(self.song_position_us());
-        pb.smf.tempo_map.bpm_at_tick(tick) * self.playback_speed
+        pb.smf.tempo_map.beats_and_bpm_at_us(self.project_position(self.song_pos_us)).1 * self.playback_speed
     }
 
     /// Returns the currently held SMF physical voice bitset.
     #[inline]
     #[must_use]
-    pub const fn smf_active_voices(&self) -> ActiveVoiceBitset {
-        self.accepted.smf
+    pub const fn smf_active_voices(&self) -> &ActiveVoiceBitset {
+        &self.accepted.smf
     }
 
     /// Returns the currently held live physical voice bitset.
     #[inline]
     #[must_use]
-    pub const fn live_active_voices(&self) -> ActiveVoiceBitset {
-        self.accepted.live
+    pub const fn live_active_voices(&self) -> &ActiveVoiceBitset {
+        &self.accepted.live
     }
 
     /// Converts a live hardware MIDI event into a [`SampleAccurateEvent`] pinned at
@@ -303,139 +354,69 @@ impl SampleAccurateScheduler {
             return;
         }
 
-        let us_per_sample = (1_000_000.0 / f64::from(sample_rate)) * self.playback_speed;
-        let mut frame_cursor = 0_usize;
+        let step = 1_000_000.0 * self.playback_speed / f64::from(sample_rate);
+        let duration = block_frames as f64 * step;
+        // offset_us is the time of song zero relative to the callback. Add exact
+        // loop periods, never rounded frame counts. Round only at MIDI delivery.
+        let mut offset_us = -self.song_pos_us;
+        let range = self.loop_range();
+        let end = range.map_or(u64::MAX, |r| r.end_us);
 
-        while frame_cursor < block_frames {
-            let remaining_frames = block_frames - frame_cursor;
-            let block_start_us = self.song_pos_us;
-            let block_end_us = block_start_us + (remaining_frames as f64) * us_per_sample;
-
-            // Check whether an enabled A-B loop wraps before `block_end_us`.
-            let wrap_info = self.ab_loop.as_ref().and_then(|ab| {
-                if ab.range.enabled && block_end_us >= ab.range.end_us as f64 {
-                    Some((ab.range.start_us, ab.range.end_us, ab.start_cursor))
-                } else {
-                    None
-                }
-            });
-
-            if let Some((loop_a_us, loop_b_us, start_cursor)) = wrap_info {
-                let delta_to_b_us = ((loop_b_us as f64) - block_start_us).max(0.0);
-                let frames_to_b = ((delta_to_b_us / us_per_sample).floor() as usize)
-                    .min(remaining_frames);
-                let wrap_sample_offset = (frame_cursor + frames_to_b).min(block_frames - 1) as u32;
-
-                // 1. Dispatch events strictly before loop end B.
-                self.dispatch_smf_window(
-                    block_start_us,
-                    loop_b_us as f64,
-                    frame_cursor,
-                    block_frames,
-                    us_per_sample,
-                    velocity_curve,
-                    out_events,
-                );
-
-                // 2. At exact wrap offset, silence ONLY active SMF voices & replay chased CCs at A.
-                self.accepted.release_smf(wrap_sample_offset, out_events);
-                self.smf_cc88.reset();
-                if let Some(ab) = self.ab_loop.as_ref() {
-                    for &ev in &ab.loop_start_chase_events {
-                        if let Some(pe) = convert_non_note_chase_event(ev, wrap_sample_offset) {
-                            self.accepted.emit(Source::Smf, pe, out_events);
-                        }
+        loop {
+            if let Some(pb) = &self.playback {
+                while let Some(ev) = pb.smf.events.get(self.event_cursor) {
+                    let frame = ((offset_us + ev.time_us as f64) / step).round() as usize;
+                    if ev.time_us >= end || frame >= block_frames {
+                        break;
                     }
+                    if let Some(event) = translate_midi_event(
+                        ev.event, frame as u32, &mut self.smf_cc88, velocity_curve,
+                    ) {
+                        self.accepted.emit(Source::Smf, event, out_events);
+                    }
+                    self.event_cursor += 1;
                 }
-
-                // 3. Jump timeline to A and continue consuming the remainder of this audio block!
-                self.song_pos_us = loop_a_us as f64;
-                self.event_cursor = start_cursor;
-                if frames_to_b == 0 {
-                    // Guard against degenerate zero-length advance; still advance at least 1 frame
-                    // after jumping to A so the loop always terminates cleanly.
-                    let rest_frames = remaining_frames;
-                    let rest_end_us = self.song_pos_us + (rest_frames as f64) * us_per_sample;
-                    self.dispatch_smf_window(
-                        self.song_pos_us,
-                        rest_end_us,
-                        frame_cursor,
-                        block_frames,
-                        us_per_sample,
-                        velocity_curve,
-                        out_events,
-                    );
-                    self.song_pos_us = rest_end_us;
-                    break;
-                }
-                frame_cursor += frames_to_b;
-            } else {
-                // Normal non-wrapping advance through this block.
-                self.dispatch_smf_window(
-                    block_start_us,
-                    block_end_us,
-                    frame_cursor,
-                    block_frames,
-                    us_per_sample,
-                    velocity_curve,
-                    out_events,
-                );
-                self.song_pos_us = block_end_us;
-                let duration_us = self
-                    .playback
-                    .as_ref()
-                    .map_or(0, |pb| pb.smf.duration_us);
-                let total_events = self
-                    .playback
-                    .as_ref()
-                    .map_or(0, |pb| pb.smf.events.len());
-                if self.event_cursor >= total_events && self.song_pos_us >= duration_us as f64 {
-                    // Song reached natural end: release any lingering notes and stop transport.
-                    let end_off = (block_frames - 1) as u32;
-                    self.accepted.release_smf(end_off, out_events);
-                    self.is_playing = false;
-                }
+            }
+            let Some(range) = range else { break };
+            let wrap_us = offset_us + range.end_us as f64;
+            let frame = (wrap_us / step).round() as usize;
+            if frame >= block_frames {
+                // Keep both the cursor and fractional overshoot. Releases, chase
+                // and the next A belong together at offset zero next callback.
                 break;
             }
+            self.wrap_loop(frame as u32, out_events);
+            let period = (range.end_us - range.start_us) as f64;
+            offset_us += period;
+            // Coalesce sub-sample cycles mapping to the same sample. Preserve
+            // phase while bounding the number of transitions by the frame count.
+            if period < step || wrap_us < 0.0 {
+                let next_boundary = (frame as f64 + 0.5) * step;
+                let cycles = ((next_boundary - wrap_us) / period).ceil().max(1.0);
+                offset_us += (cycles - 1.0) * period;
+            }
         }
-
-        // Preserve non-decreasing sample_offset ordering across merged live + SMF events.
-        // In-place insertion sort is O(N) for already-nearly-sorted buffers and 100% zero-alloc!
+        self.song_pos_us = duration - offset_us;
+        if range.is_none() && let Some(pb) = &self.playback {
+            let end_us = pb.smf.duration_us as f64;
+            if self.event_cursor >= pb.smf.events.len() && self.song_pos_us >= end_us {
+                self.accepted.release_smf((block_frames - 1) as u32, out_events);
+                self.song_pos_us = end_us;
+                self.is_playing = false;
+            }
+        }
         insertion_sort_by_offset(out_events);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_smf_window(
-        &mut self,
-        window_start_us: f64,
-        window_end_us: f64,
-        frame_base: usize,
-        total_block_frames: usize,
-        us_per_sample: f64,
-        velocity_curve: &RtVelocityCurve,
-        out_events: &mut Vec<SampleAccurateEvent>,
-    ) {
-        let Some(pb) = self.playback.as_ref() else {
-            return;
-        };
-        let events = &pb.smf.events;
-
-        while self.event_cursor < events.len() {
-            let ev = events[self.event_cursor];
-            let ev_us = ev.time_us as f64;
-            if ev_us >= window_end_us {
-                break;
+    fn wrap_loop(&mut self, frame: u32, out: &mut Vec<SampleAccurateEvent>) {
+        let Some(ab) = &self.ab_loop else { return };
+        self.accepted.release_smf(frame, out);
+        self.smf_cc88.reset();
+        self.event_cursor = ab.start_cursor;
+        for &event in &ab.loop_start_chase_events {
+            if let Some(ev) = convert_non_note_chase_event(event, frame) {
+                self.accepted.emit(Source::Smf, ev, out);
             }
-            let rel_us = (ev_us - window_start_us).max(0.0);
-            let rel_frame = (rel_us / us_per_sample).round() as usize;
-            let sample_offset = (frame_base + rel_frame).min(total_block_frames - 1) as u32;
-
-            if let Some(plugin_ev) =
-                translate_midi_event(ev.event, sample_offset, &mut self.smf_cc88, velocity_curve)
-            {
-                self.accepted.emit(Source::Smf, plugin_ev, out_events);
-            }
-            self.event_cursor += 1;
         }
     }
 }
@@ -457,11 +438,11 @@ impl AcceptedEvents {
         source: Source,
         event: SampleAccurateEvent,
         out: &mut Vec<SampleAccurateEvent>,
-    ) {
+    ) -> bool {
         let result = admit(out, event);
         self.drops += result.drops();
         match result {
-            Admission::Rejected => return,
+            Admission::Rejected => return false,
             Admission::Silenced(_) => {
                 self.live.clear();
                 self.smf.clear();
@@ -481,13 +462,12 @@ impl AcceptedEvents {
                 ..
             } => {
                 // Both sources address the same instrument channel.
-                for pitch in 0..128 {
-                    self.smf.note_off(channel, pitch);
-                    self.live.note_off(channel, pitch);
-                }
+                self.smf.clear_channel(channel);
+                self.live.clear_channel(channel);
             }
             _ => {}
         }
+        true
     }
 
     fn release_smf(&mut self, sample_offset: u32, out: &mut Vec<SampleAccurateEvent>) {
@@ -495,13 +475,10 @@ impl AcceptedEvents {
             return;
         }
         for ch in 0..16 {
-            for pitch in 0..128 {
-                if self.smf.is_active(ch, pitch) {
-                    self.emit(
-                        Source::Smf,
-                        SampleAccurateEvent::note_off(sample_offset, ch, pitch, 0.0),
-                        out,
-                    );
+            while let Some(pitch) = self.smf.first_pitch(ch) {
+                let off = SampleAccurateEvent::note_off(sample_offset, ch, pitch, 0.0);
+                if !self.emit(Source::Smf, off, out) {
+                    return;
                 }
             }
         }
@@ -637,6 +614,130 @@ mod tests {
     use msk_core::{CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER};
     use msk_midi::{load_smf_bytes, write_smf_960_from_events};
 
+    fn playback(events: &[TimestampedMidiEvent]) -> Result<PreparedSmfPlayback, AudioError> {
+        // 960 us per quarter at 960 PPQN makes one tick exactly one microsecond.
+        let bytes = write_smf_960_from_events(events, 960)?;
+        Ok(PreparedSmfPlayback::from_smf(Arc::new(load_smf_bytes(&bytes)?)))
+    }
+
+    fn looping(end: u64) -> Result<SampleAccurateScheduler, AudioError> {
+        let pb = playback(&[
+            TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0),
+            TimestampedMidiEvent::note_on(end, 0, 72, 100, 0, 0),
+        ])?;
+        let ab = PreparedAbLoop::compute(&pb, AbLoopRange::new(0, end, true)?);
+        let mut sched = SampleAccurateScheduler::new();
+        sched.load_smf(Box::new(pb), &mut Vec::new());
+        sched.set_ab_loop(Some(Box::new(ab)));
+        sched.set_playing(true, &mut Vec::new());
+        Ok(sched)
+    }
+
+    #[test]
+    fn exact_loop_end_releases_and_retriggers_only_at_next_block_zero() -> Result<(), AudioError> {
+        let mut sched = looping(1000)?;
+        let mut out = Vec::with_capacity(64);
+        let curve = RtVelocityCurve::default();
+        sched.advance_smf_block(48, 48_000, &curve, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(sched.song_position_us(), 0);
+        out.clear();
+        sched.advance_smf_block(48, 48_000, &curve, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|e| e.sample_offset == 0));
+        assert!(matches!(out[0].kind, PluginEventKind::NoteOff { pitch: 60, .. }));
+        assert!(matches!(out[1].kind, PluginEventKind::NoteOn { pitch: 60, .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_loop_carries_phase_across_blocks() -> Result<(), AudioError> {
+        for frames in [4800, 48] {
+            let mut sched = looping(1010)?;
+            let mut out = Vec::with_capacity(512);
+            let mut positions = Vec::new();
+            for start in (0..4800).step_by(frames) {
+                out.clear();
+                sched.advance_smf_block(frames, 48_000, &RtVelocityCurve::default(), &mut out);
+                for ev in &out {
+                    if let PluginEventKind::NoteOn { pitch, .. } = ev.kind {
+                        assert_eq!(pitch, 60);
+                        positions.push(start + ev.sample_offset as usize);
+                    }
+                }
+            }
+            assert_eq!(sched.song_position_us(), 100_000 % 1010);
+            assert_eq!(positions.len(), 99);
+            out.clear();
+            sched.advance_smf_block(1, 48_000, &RtVelocityCurve::default(), &mut out);
+            assert_eq!(out.len(), 2);
+            assert!(matches!(out[1].kind, PluginEventKind::NoteOn { pitch: 60, .. }));
+            positions.push(4800 + out[1].sample_offset as usize);
+            assert_eq!(positions, (0..100).map(|n| (n * 1010 * 48 + 500) / 1000).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sub_sample_loop_never_dispatches_b_or_runs_past_it() -> Result<(), AudioError> {
+        let mut sched = looping(1)?;
+        let mut out = Vec::with_capacity(512);
+        sched.advance_smf_block(128, 48_000, &RtVelocityCurve::default(), &mut out);
+        assert!(!out.is_empty() && out.len() <= 257);
+        assert!(out.iter().all(|e| e.sample_offset < 128
+            && !matches!(e.kind, PluginEventKind::NoteOn { pitch: 72, .. })));
+        assert_eq!(sched.song_position_us(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn seek_does_not_invent_future_ccs_or_duplicate_boundary_events() -> Result<(), AudioError> {
+        let pb = playback(&[
+            TimestampedMidiEvent::note_on(0, 0, 61, 100, 0, 0),
+            TimestampedMidiEvent::control_change(1000, 0, 7, 90, 0, 0),
+            TimestampedMidiEvent::control_change(2000, 0, 120, 0, 0, 0),
+            TimestampedMidiEvent::control_change(3000, 0, CC_SUSTAIN, 127, 0, 0),
+        ])?;
+        assert!(PreparedSeek::compute(&pb, 0).chase_events.is_empty());
+        let seek = PreparedSeek::compute(&pb, 1000);
+        assert!(seek.chase_events.is_empty());
+        let later = PreparedSeek::compute(&pb, 2500);
+        assert_eq!(later.chase_events.len(), 1);
+        assert!(matches!(later.chase_events[0].parse(),
+            ParsedMidiMessage::ControlChange { controller: 7, value: 90, .. }));
+        let mut sched = SampleAccurateScheduler::new();
+        let mut out = Vec::with_capacity(64);
+        sched.load_smf(Box::new(pb), &mut out);
+        sched.apply_prepared_seek(&seek, &mut out);
+        sched.set_playing(true, &mut out);
+        sched.advance_smf_block(1, 48_000, &RtVelocityCurve::default(), &mut out);
+        assert_eq!(out, [SampleAccurateEvent::control_change(0, 0, 7, 90)]);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_releases_all_remaining_strikes_of_the_same_pitch() -> Result<(), AudioError> {
+        let on = TimestampedMidiEvent::note_on(0, 1, 60, 90, 0, 0);
+        let pb = playback(&[on, on, on, TimestampedMidiEvent::note_off(995, 1, 60, 0, 0, 0),
+            TimestampedMidiEvent::note_off(10_000, 1, 60, 0, 0, 0)])?;
+        let mut sched = SampleAccurateScheduler::new();
+        let mut out = Vec::with_capacity(64);
+        sched.load_smf(Box::new(pb.clone()), &mut out);
+        sched.set_playing(true, &mut out);
+        let curve = RtVelocityCurve::default();
+        sched.advance_smf_block(48, 48_000, &curve, &mut out);
+        assert_eq!(sched.smf_active_voices().active_count(), 3);
+        out.clear();
+        sched.advance_smf_block(1, 48_000, &curve, &mut out);
+        assert_eq!(out, [SampleAccurateEvent::note_off(0, 1, 60, 0.0)]);
+        assert_eq!(sched.smf_active_voices().active_count(), 2);
+        out.clear();
+        sched.load_smf(Box::new(pb), &mut out);
+        assert_eq!(out, [SampleAccurateEvent::note_off(0, 1, 60, 0.0); 2]);
+        assert!(sched.smf_active_voices().is_empty());
+        Ok(())
+    }
+
     #[test]
     fn saturated_note_burst_silences_all_channels_and_resynchronizes_both_sources() {
         let mut scheduler = SampleAccurateScheduler::new();
@@ -686,11 +787,11 @@ mod tests {
         let prepared_ab = PreparedAbLoop::compute(&prepared, ab_range);
 
         let mut sched = SampleAccurateScheduler::new();
-        let _ = sched.load_smf(Box::new(prepared));
+        let mut out = Vec::with_capacity(128);
+        let _ = sched.load_smf(Box::new(prepared), &mut out);
         let _ = sched.set_ab_loop(Some(Box::new(prepared_ab)));
 
         let curve = RtVelocityCurve::default();
-        let mut out = Vec::with_capacity(128);
         sched.set_playing(true, &mut out);
 
         // Live event must ALWAYS land at sample_offset = 0.

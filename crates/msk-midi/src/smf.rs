@@ -4,7 +4,7 @@ use crate::error::MidiError;
 use midly::num::{u4, u7, u14, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind};
 use msk_core::{
-    CC_HIGH_RES_VELOCITY, Cc88StateMachine, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SMF_PLAYBACK,
+    Cc88StateMachine, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SMF_PLAYBACK,
     ParsedMidiMessage, ResolvedMidiEvent, SmfNoteSpan, TempoChange, TempoMap, TimestampedMidiEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -401,56 +401,29 @@ pub fn write_smf_960_multitrack(
 
     let track_iter_count = tracks.len().max(1);
     for idx in 0..track_iter_count {
-        let mut staged: Vec<(u64, u8, usize, TrackEventKind<'static>)> = Vec::new();
-        let mut order = 0_usize;
-
+        let mut staged = Vec::new();
         if let Some(Some(name)) = track_names.get(idx) {
-            staged.push((
-                0,
-                0,
-                order,
-                TrackEventKind::Meta(MetaMessage::TrackName(name.as_bytes())),
-            ));
-            order += 1;
+            staged.push((0, TrackEventKind::Meta(MetaMessage::TrackName(name.as_bytes()))));
         }
-
-        // Write tempo meta events into Track 0.
         if idx == 0 {
             for tc in &canonical_tempos {
-                let tempo_u24 = tc.us_per_quarter.min(0x00FF_FFFF);
-                staged.push((
-                    tc.tick,
-                    1,
-                    order,
-                    TrackEventKind::Meta(MetaMessage::Tempo(u24::new(tempo_u24))),
-                ));
-                order += 1;
+                let tempo = u24::new(tc.us_per_quarter.min(0x00FF_FFFF));
+                staged.push((tc.tick, TrackEventKind::Meta(MetaMessage::Tempo(tempo))));
             }
         }
-
         if let Some(track_events) = tracks.get(idx) {
             for ev in track_events {
                 if let Some(kind) = decode_to_midly_kind(ev.event) {
-                    // Place CC88 prefixes slightly earlier in tie-break priority than NoteOn at the same tick.
-                    let priority = match ev.event.parse() {
-                        ParsedMidiMessage::ControlChange {
-                            controller: CC_HIGH_RES_VELOCITY,
-                            ..
-                        } => 2,
-                        ParsedMidiMessage::NoteOff { .. } => 2,
-                        _ => 3,
-                    };
-                    staged.push((ev.tick, priority, order, kind));
-                    order += 1;
+                    staged.push((ev.tick, kind));
                 }
             }
         }
 
-        staged.sort_by_key(|&(tick, prio, seq, _)| (tick, prio, seq));
-
+        // Stable ordering keeps each CC88 prefix with its note, even after tick quantization.
+        staged.sort_by_key(|&(tick, _)| tick);
         let mut midly_track: Track<'static> = Vec::with_capacity(staged.len() + 1);
         let mut prev_tick = 0_u64;
-        for (tick, _, _, kind) in staged {
+        for (tick, kind) in staged {
             let delta = tick.saturating_sub(prev_tick);
             let delta_u28 = u32::try_from(delta).unwrap_or(0x0FFF_FFFF).min(0x0FFF_FFFF);
             midly_track.push(TrackEvent {
@@ -486,7 +459,7 @@ pub fn write_smf_file(path: impl AsRef<Path>, smf_bytes: &[u8]) -> Result<(), Mi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use msk_core::{CC_SUSTAIN, combine_velocity_14bit, normalize_velocity_14bit};
+    use msk_core::{CC_HIGH_RES_VELOCITY, CC_SUSTAIN, combine_velocity_14bit, normalize_velocity_14bit};
 
     #[test]
     fn smf_format0_write_960_and_reload_preserves_cc88_and_physical_duration()
@@ -561,6 +534,40 @@ mod tests {
         let lh_note = loaded.notes.iter().find(|n| n.pitch == 48);
         assert_eq!(rh_note.map(|n| n.track_index), Some(0));
         assert_eq!(lh_note.map(|n| n.track_index), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn same_tick_cc88_chord_round_trips_through_960_ppqn_smf() -> Result<(), MidiError> {
+        let chord = [
+            TimestampedMidiEvent::control_change(0, 0, CC_HIGH_RES_VELOCITY, 30, 0, 0),
+            TimestampedMidiEvent::note_on(0, 0, 65, 80, 0, 0),
+            TimestampedMidiEvent::control_change(0, 0, CC_HIGH_RES_VELOCITY, 55, 0, 0),
+            TimestampedMidiEvent::note_on(0, 0, 77, 92, 0, 0),
+            TimestampedMidiEvent::note_off(500_000, 0, 65, 0, 0, 0),
+            TimestampedMidiEvent::note_off(500_000, 0, 77, 0, 0, 0),
+        ];
+
+        let bytes = write_smf_960_from_events(&chord, DEFAULT_TEMPO_US_PER_QUARTER)?;
+        let loaded = load_smf_bytes(&bytes)?;
+        assert_eq!(loaded.ppqn, EXPORT_PPQN);
+        assert_eq!(loaded.notes.len(), 2);
+
+        for (actual, expected) in loaded.events.iter().zip(chord).take(4) {
+            assert_eq!(actual.tick, 0);
+            assert_eq!(actual.event.parse(), expected.parse());
+        }
+
+        assert_eq!(loaded.notes[0].pitch, 65);
+        assert_eq!(
+            (loaded.notes[0].velocity_norm * 16_383.0).round() as u16,
+            combine_velocity_14bit(80, Some(30))
+        );
+        assert_eq!(loaded.notes[1].pitch, 77);
+        assert_eq!(
+            (loaded.notes[1].velocity_norm * 16_383.0).round() as u16,
+            combine_velocity_14bit(92, Some(55))
+        );
         Ok(())
     }
 }

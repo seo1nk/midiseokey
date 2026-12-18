@@ -85,10 +85,19 @@ impl LiveSyncTiming {
     }
 }
 
+/// A physical MIDI event with a separate presentation deadline.
 #[derive(Debug, Clone, Copy, Default)]
-struct ScheduledVisualEvent {
-    emit_us: u64,
-    event: TimestampedMidiEvent,
+pub struct ScheduledVisualEvent {
+    /// Monotonic visual presentation time.
+    pub emit_us: u64,
+    /// Unmodified input timestamp and bytes.
+    pub event: TimestampedMidiEvent,
+}
+
+impl From<TimestampedMidiEvent> for ScheduledVisualEvent {
+    fn from(event: TimestampedMidiEvent) -> Self {
+        Self { emit_us: event.monotonic_us, event }
+    }
 }
 
 /// Fixed-capacity ring queue delaying live MIDI visual events to match speaker/OBS audio output.
@@ -102,6 +111,7 @@ pub struct LiveVisualDelayQueue {
     head: usize,
     len: usize,
     last_emit_us: u64,
+    onset_delays: Box<[[Option<u64>; 128]]>,
 }
 
 impl Default for LiveVisualDelayQueue {
@@ -122,6 +132,7 @@ impl LiveVisualDelayQueue {
             head: 0,
             len: 0,
             last_emit_us: 0,
+            onset_delays: vec![[None; 128]; 16].into_boxed_slice(),
         }
     }
 
@@ -152,6 +163,7 @@ impl LiveVisualDelayQueue {
         self.head = 0;
         self.len = 0;
         self.last_emit_us = 0;
+        self.onset_delays.fill([None; 128]);
     }
 
     /// Returns the next scheduled emission timestamp, if the queue is non-empty.
@@ -170,7 +182,7 @@ impl LiveVisualDelayQueue {
     /// Returns the effective `emit_us` assigned to the event.
     pub fn push(
         &mut self,
-        mut event: TimestampedMidiEvent,
+        event: TimestampedMidiEvent,
         timing: &LiveSyncTiming,
     ) -> Result<u64, SceneError> {
         if self.len >= self.capacity {
@@ -178,14 +190,23 @@ impl LiveVisualDelayQueue {
                 capacity: self.capacity,
             });
         }
-        let raw_emit_us = timing.emit_timestamp_us(event.monotonic_us);
-        // Preserve strict chronological order even if latency decreases dynamically.
-        let emit_us = raw_emit_us.max(self.last_emit_us);
+        let mut emit_us = timing.emit_timestamp_us(event.monotonic_us).max(self.last_emit_us);
+        // Keep the key's presentation delay for its release. A sudden PDC drop
+        // must not move that release onto the same frame as the attack.
+        match event.parse() {
+            ParsedMidiMessage::NoteOn { channel, pitch, velocity: 1.. } => {
+                self.onset_delays[channel as usize][pitch as usize] =
+                    Some(emit_us.saturating_sub(event.monotonic_us));
+            }
+            ParsedMidiMessage::NoteOff { channel, pitch, .. }
+            | ParsedMidiMessage::NoteOn { channel, pitch, velocity: 0 } => {
+                if let Some(delay) = self.onset_delays[channel as usize][pitch as usize].take() {
+                    emit_us = event.monotonic_us.saturating_add(delay).max(self.last_emit_us);
+                }
+            }
+            _ => {}
+        }
         self.last_emit_us = emit_us;
-
-        // Stamp the event's monotonic_us to its visual emission time so downstream spans align
-        // directly with the visual clock.
-        event.monotonic_us = emit_us;
         let tail = (self.head + self.len) % self.capacity;
         self.ring[tail] = ScheduledVisualEvent { emit_us, event };
         self.len += 1;
@@ -193,14 +214,14 @@ impl LiveVisualDelayQueue {
     }
 
     /// Drains all events with `emit_us <= now_us` into `out`, returning the number of events drained.
-    pub fn drain_ready(&mut self, now_us: u64, out: &mut Vec<TimestampedMidiEvent>) -> usize {
+    pub fn drain_ready(&mut self, now_us: u64, out: &mut Vec<ScheduledVisualEvent>) -> usize {
         let mut drained = 0_usize;
         while self.len > 0 {
             let entry = self.ring[self.head];
             if entry.emit_us > now_us {
                 break;
             }
-            out.push(entry.event);
+            out.push(entry);
             self.head = (self.head + 1) % self.capacity;
             self.len -= 1;
             drained += 1;
@@ -216,8 +237,12 @@ impl LiveVisualDelayQueue {
 pub struct LiveNoteSpan {
     /// Visual onset timestamp in microseconds.
     pub start_us: u64,
-    /// Physical Note Off timestamp (`None` while key is currently depressed).
+    /// Visual release timestamp derived from the physical duration.
     pub end_us: Option<u64>,
+    /// Original physical onset before any latency compensation.
+    pub physical_start_us: u64,
+    /// Original physical release before any latency compensation.
+    pub physical_end_us: Option<u64>,
     /// MIDI channel (`0..=15`).
     pub channel: u8,
     /// MIDI pitch (`0..=127`).
@@ -242,7 +267,8 @@ impl LiveNoteStateTracker {
     }
 
     /// Feeds a ready visual [`TimestampedMidiEvent`] into the tracker.
-    pub fn apply_event(&mut self, event: TimestampedMidiEvent) {
+    pub fn apply_event(&mut self, ready: impl Into<ScheduledVisualEvent>) {
+        let ScheduledVisualEvent { emit_us, event } = ready.into();
         match self.cc88.process_event(event) {
             ResolvedMidiEvent::NoteOn {
                 monotonic_us,
@@ -254,7 +280,9 @@ impl LiveNoteStateTracker {
                 // Close any lingering open span on the same (channel, pitch) before opening a new one.
                 self.close_oldest_open(channel, pitch, monotonic_us);
                 self.spans.push(LiveNoteSpan {
-                    start_us: monotonic_us,
+                    start_us: emit_us,
+                    physical_start_us: monotonic_us,
+                    physical_end_us: None,
                     end_us: None,
                     channel,
                     pitch,
@@ -319,7 +347,9 @@ impl LiveNoteStateTracker {
             .iter_mut()
             .find(|s| s.end_us.is_none() && s.channel == channel && s.pitch == pitch)
         {
-            span.end_us = Some(end_us.max(span.start_us));
+            span.physical_end_us = Some(end_us);
+            let held = end_us.saturating_sub(span.physical_start_us);
+            span.end_us = Some(span.start_us.saturating_add(held));
         }
     }
 }
@@ -327,6 +357,25 @@ impl LiveNoteStateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdc_drop_preserves_twenty_ms_physical_and_visual_duration() -> Result<(), SceneError> {
+        let mut timing = LiveSyncTiming::new(48_000, 0, 0, 2048, 0, 0.0)?;
+        let mut queue = LiveVisualDelayQueue::default();
+        let on = queue.push(TimestampedMidiEvent::note_on(0, 0, 65, 100, 0, 0), &timing)?;
+        timing.pdc_frames = 0;
+        let off = queue.push(TimestampedMidiEvent::note_off(20_000, 0, 65, 0, 0, 0), &timing)?;
+        assert_eq!(off - on, 20_000);
+        let mut ready = Vec::new();
+        assert_eq!(queue.drain_ready(off - 1, &mut ready), 1);
+        assert_eq!(queue.drain_ready(off, &mut ready), 1);
+        let mut tracker = LiveNoteStateTracker::new();
+        for ev in ready { tracker.apply_event(ev); }
+        let span = tracker.spans()[0];
+        assert_eq!((span.physical_start_us, span.physical_end_us), (0, Some(20_000)));
+        assert_eq!((span.start_us, span.end_us), (42_667, Some(62_667)));
+        Ok(())
+    }
 
     #[test]
     fn delay_queue_aligns_with_audio_pdc_minus_gpu_plus_obs_offset() -> Result<(), SceneError> {
@@ -347,7 +396,8 @@ mod tests {
 
         assert_eq!(queue.drain_ready(195_000, &mut ready), 1);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].monotonic_us, 195_000);
+        assert_eq!(ready[0].emit_us, 195_000);
+        assert_eq!(ready[0].event.monotonic_us, 100_000);
         Ok(())
     }
 

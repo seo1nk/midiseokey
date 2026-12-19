@@ -87,6 +87,8 @@ pub struct ControlWindowView {
     focus_handle: FocusHandle,
     seekbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     au_page_offset: usize,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    vst3_page: usize,
     capture_edit: Option<(CaptureField, String)>,
     picking_midi: bool,
     _subscriptions: Vec<Subscription>,
@@ -121,6 +123,8 @@ impl ControlWindowView {
             focus_handle,
             seekbar_bounds: Rc::new(Cell::new(Bounds::default())),
             au_page_offset: 0,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            vst3_page: 0,
             capture_edit: None,
             picking_midi: false,
             _subscriptions: vec![sub, display, activation, blur],
@@ -600,6 +604,93 @@ impl ControlWindowView {
             )
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn render_vst3_picker(&self, cx: &Context<Self>) -> Div {
+        const PAGE_SIZE: usize = 3;
+        let controller = self.controller.read(cx);
+        let catalog = controller.vst3_catalog();
+        let mut row = div().flex().flex_wrap().items_center().gap_1();
+        if !catalog.scanning {
+            row = row.child(
+                pill_btn("scan-vst3", "Scan VST3", false, ACCENT_CYAN).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.vst3_page = 0;
+                        view.controller.update(cx, |controller, cx| {
+                            controller.scan_vst3_instruments(false, cx)
+                        });
+                    },
+                )),
+            );
+            if catalog.can_retry {
+                row = row.child(
+                    pill_btn("retry-vst3", "Retry failed VST3", false, TEXT_MUTED).on_click(
+                        cx.listener(|view, _, _, cx| {
+                            view.vst3_page = 0;
+                            view.controller.update(cx, |controller, cx| {
+                                controller.scan_vst3_instruments(true, cx);
+                            });
+                        }),
+                    ),
+                );
+            }
+            let pages = catalog.instruments.len().div_ceil(PAGE_SIZE);
+            let page = self.vst3_page.min(pages.saturating_sub(1));
+            let start = page * PAGE_SIZE;
+            for (index, desc) in catalog
+                .instruments
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(PAGE_SIZE)
+            {
+                let active = matches!(
+                    controller.selected_instrument(),
+                    InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid
+                );
+                let name: String = desc.name.chars().take(24).collect();
+                let controller = self.controller.clone();
+                let instruments = catalog.instruments.clone();
+                row = row.child(
+                    pill_btn(
+                        SharedString::from(format!("vst3-inst-{index}")),
+                        format!("VST3 {name}"),
+                        active,
+                        ACCENT_CYAN,
+                    )
+                    .on_click(move |_, _, cx| {
+                        controller.update(cx, |controller, cx| {
+                            controller.select_vst3_instrument(&instruments[index], cx);
+                        });
+                    }),
+                );
+            }
+            if pages > 1 {
+                row = row.child(
+                    pill_btn(
+                        "vst3-next-page",
+                        format!("Next VST3 {}/{}", page + 1, pages),
+                        false,
+                        TEXT_MUTED,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.vst3_page = (page + 1) % pages;
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        let mut picker = div().flex().flex_col().gap_1().child(row);
+        if let Some(status) = &catalog.status {
+            picker = picker.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(status.clone()),
+            );
+        }
+        picker
+    }
+
     fn render_studio_dock(&self, cx: &mut Context<Self>) -> Div {
         let ctrl_ref = self.controller.read(cx);
         let telemetry = ctrl_ref.telemetry();
@@ -728,13 +819,15 @@ impl ControlWindowView {
                         ),
                     ),
             )
-            .child(inst_row)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("PC Keys: Z-M (C3–B3), Q-P (C4–E5) • Shift = Sustain"),
-            );
+            .child(inst_row);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let card_midi_inst = card_midi_inst.child(self.render_vst3_picker(cx));
+        let card_midi_inst = card_midi_inst.child(
+            div()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child("PC Keys: Z-M (C3–B3), Q-P (C4–E5) • Shift = Sustain"),
+        );
 
         // Card 2: FX Rack, High-PDC Warning & Live Bypass
         let c_rev = ctrl.clone();

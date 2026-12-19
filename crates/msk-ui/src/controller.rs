@@ -17,6 +17,8 @@ use crate::macos_window::{
     set_obs_window_position, start_occlusion_fallback,
 };
 use crate::view_only::ViewOnlyWindowView;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::vst3_catalog::{self, Vst3Catalog};
 use async_channel::Receiver;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Task, WindowBackgroundAppearance, WindowBounds,
@@ -186,6 +188,15 @@ pub enum InstrumentSelection {
         /// Vendor name.
         vendor: String,
     },
+    /// VST3 instrument verified by the quarantine scanner.
+    Vst3 {
+        /// Stable VST3 audio class identifier.
+        uid: String,
+        /// Display name.
+        name: String,
+        /// Vendor name.
+        vendor: String,
+    },
 }
 
 impl InstrumentSelection {
@@ -194,7 +205,7 @@ impl InstrumentSelection {
     pub fn display_name(&self) -> String {
         match self {
             Self::BuiltInPiano => "Built-in Piano".to_owned(),
-            Self::AudioUnit { name, vendor, .. } => {
+            Self::AudioUnit { name, vendor, .. } | Self::Vst3 { name, vendor, .. } => {
                 if vendor.is_empty() {
                     name.clone()
                 } else {
@@ -351,6 +362,8 @@ pub struct AppController {
 
     // Instrument & FX rack state
     available_au_instruments: Arc<[PluginDescriptor]>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    vst3_catalog: Vst3Catalog,
     selected_instrument: InstrumentSelection,
     reverb_enabled: bool,
     high_pdc_fx_added: bool,
@@ -446,6 +459,8 @@ impl AppController {
             last_frame_us: now_us,
             cached_telemetry,
             available_au_instruments: available_au_instruments.into(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            vst3_catalog: Vst3Catalog::default(),
             selected_instrument: InstrumentSelection::BuiltInPiano,
             reverb_enabled: online,
             high_pdc_fx_added: false,
@@ -494,15 +509,27 @@ impl AppController {
         // completion asynchronously; the main thread never joins the disk worker.
         let owner = entity.clone();
         cx.on_app_quit(move |cx| {
-            let done = owner.update(cx, |controller, cx| {
+            let (done, collector) = owner.update(cx, |controller, cx| {
                 controller.midi_input = None;
                 controller.release_pc_keys(cx);
+                let collector = controller.audio.take().map(|(handle, stream)| {
+                    drop(handle);
+                    let worker = stream.stop();
+                    cx.background_spawn(async move {
+                        let _ = worker.join();
+                    })
+                });
                 if let Err(err) = controller.recorder.shutdown(controller.clock.now_us()) {
                     controller.status_message = err.to_string();
                 }
-                controller.recorder.completion()
+                (controller.recorder.completion(), collector)
             });
             async move {
+                if let Some(worker) = collector {
+                    worker.await;
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                msk_plugin::service_vst3_instances();
                 let _ = done.recv().await;
             }
         })
@@ -659,6 +686,14 @@ impl AppController {
 
     /// Refreshes transport telemetry while the visual clock is asleep.
     pub fn run_maintenance(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if msk_plugin::service_vst3_instances()
+            && let Some((handle, _)) = &mut self.audio
+            && let Err(err) =
+                handle.send_command(msk_audio::AudioCommand::RefreshSlotLatency { slot_id: 0 })
+        {
+            self.status_message = format!("Could not refresh VST3 latency. {err}");
+        }
         if !self.timeline_running {
             self.cached_telemetry = self.telemetry();
             self.refresh_app_nap_guard();
@@ -1280,6 +1315,71 @@ impl AppController {
         cx.notify();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn scan_vst3_instruments(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
+        if self.vst3_catalog.scanning {
+            return;
+        }
+        self.vst3_catalog.scanning = true;
+        self.vst3_catalog.status = Some(String::from("Scanning installed VST3 plug-ins…"));
+        cx.notify();
+
+        let scan = cx.background_spawn(async move { vst3_catalog::scan_installed(retry_failed) });
+        cx.spawn(async move |this, cx| {
+            let catalog = scan.await;
+            let _ = this.update(cx, |controller, cx| {
+                controller.vst3_catalog = catalog;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn select_vst3_instrument(
+        &mut self,
+        desc: &PluginDescriptor,
+        cx: &mut Context<Self>,
+    ) {
+        // A double click must not create two copies of a large sample library.
+        if matches!(&self.selected_instrument, InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid)
+        {
+            return;
+        }
+        if self.vst3_catalog.scanning
+            || !self.vst3_catalog.instruments.contains(desc)
+            || !vst3_catalog::remains_verified(desc)
+        {
+            self.status_message = String::from("VST3 verification changed. Scan VST3 again.");
+            cx.notify();
+            return;
+        }
+        let Some((handle, _)) = &mut self.audio else {
+            self.status_message = AudioError::Offline.to_string();
+            cx.notify();
+            return;
+        };
+        match msk_plugin::Vst3Instrument::open(desc, self.sample_rate, MAX_PLUGIN_BLOCK_FRAMES) {
+            Ok(instrument) => {
+                if let Err(err) = handle.insert_processor(0, Box::new(instrument), None) {
+                    self.status_message = format!("VST3 insert failed ({}). {err}", desc.name);
+                } else {
+                    self.selected_instrument = InstrumentSelection::Vst3 {
+                        uid: desc.uid.clone(),
+                        name: desc.name.clone(),
+                        vendor: desc.vendor.clone(),
+                    };
+                    self.status_message =
+                        format!("Slot 0 · VST3 {}", self.selected_instrument.display_name());
+                }
+            }
+            Err(err) => {
+                self.status_message = format!("VST3 open failed ({}). {err}", desc.name);
+            }
+        }
+        cx.notify();
+    }
+
     /// Switches Slot 0 to the built-in zero-allocation grand piano.
     pub fn select_builtin_piano(&mut self, cx: &mut Context<Self>) {
         let Some((handle, _)) = &mut self.audio else {
@@ -1801,6 +1901,11 @@ impl AppController {
     #[must_use]
     pub fn available_au_instruments(&self) -> &Arc<[PluginDescriptor]> {
         &self.available_au_instruments
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) const fn vst3_catalog(&self) -> &Vst3Catalog {
+        &self.vst3_catalog
     }
 
     /// Returns the active Slot 0 instrument selection.

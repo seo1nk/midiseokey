@@ -17,6 +17,8 @@ pub mod error;
 pub mod macos_window;
 pub mod view_only;
 pub mod visualizer;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod vst3_catalog;
 
 pub use control_view::ControlWindowView;
 pub use controller::{

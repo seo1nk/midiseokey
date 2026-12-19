@@ -48,6 +48,10 @@ pub enum PluginError {
         source: std::io::Error,
     },
 
+    /// Failed to initialize a scanned VST3 instrument.
+    #[error("VST3 host: {0}")]
+    Vst3Host(String),
+
     /// VST3 bundle or class could not be verified.
     #[error("VST3 validation failed: {0}")]
     Vst3Scan(String),

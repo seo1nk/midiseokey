@@ -331,10 +331,11 @@ impl AudioEngineHandle {
         self.garbage_rx.as_mut().map_or(0, drain_garbage)
     }
 
-    fn start_collector(&mut self) -> Result<(), AudioError> {
-        let Some(mut rx) = self.garbage_rx.take() else {
-            return Ok(());
-        };
+    fn start_collector(&mut self) -> Result<thread::JoinHandle<()>, AudioError> {
+        let mut rx = self
+            .garbage_rx
+            .take()
+            .ok_or_else(|| AudioError::Stream("audio collector already started".into()))?;
         // Poll off-RT so the audio callback never needs to wake a sleeping thread.
         // The producer lives in the stream callback. Its destruction ends this worker.
         thread::Builder::new()
@@ -346,8 +347,7 @@ impl AudioEngineHandle {
                 }
                 drain_garbage(&mut rx);
             })
-            .map_err(|err| AudioError::Stream(err.to_string()))?;
-        Ok(())
+            .map_err(|err| AudioError::Stream(err.to_string()))
     }
 }
 
@@ -861,6 +861,7 @@ pub fn list_output_devices() -> Result<Vec<AudioOutputDeviceInfo>, AudioError> {
 /// Active low-latency `cpal` hardware audio output stream owning the real-time [`AudioEngineKernel`].
 pub struct CpalAudioStream {
     _stream: Stream,
+    collector: thread::JoinHandle<()>,
     /// Actual device name opened.
     pub device_name: String,
     /// Actual sample rate negotiated with the hardware device.
@@ -878,6 +879,13 @@ pub struct CpalAudioStream {
 }
 
 impl CpalAudioStream {
+    /// Stops device callbacks. Wait for the returned worker off the UI thread
+    /// before releasing native plug-ins that require main-thread teardown.
+    pub fn stop(self) -> thread::JoinHandle<()> {
+        drop(self._stream);
+        self.collector
+    }
+
     /// Negotiates the device format before preparing the piano, reverb and slot arena.
     /// Returns a usable handle only after the collector and stream have both started.
     pub fn start(
@@ -926,7 +934,7 @@ impl CpalAudioStream {
         kernel
             .telemetry
             .set_driver_out_latency_frames(hardware_latency.total_driver_out_frames);
-        handle.start_collector()?;
+        let collector = handle.start_collector()?;
 
         let build_result = match sample_format {
             SampleFormat::F32 => build_stream_for_format::<f32>(&device, &stream_cfg, kernel, clock),
@@ -948,6 +956,7 @@ impl CpalAudioStream {
             handle,
             Self {
                 _stream: stream,
+                collector,
                 device_name,
                 sample_rate,
                 channels,
@@ -1206,13 +1215,15 @@ mod tests {
         }
         kernel.process_stereo(&mut [0.0; 32], &mut [0.0; 32], 0);
         assert_eq!(kernel.garbage_tx.slots(), 0);
-        handle.start_collector()?;
+        let collector = handle.start_collector()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while kernel.garbage_tx.slots() == 0 && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         kernel.process_stereo(&mut [0.0; 32], &mut [0.0; 32], 1_000);
         assert_eq!(handle.telemetry_snapshot().song_position_us, 17_000);
+        drop(kernel);
+        assert!(collector.join().is_ok());
         Ok(())
     }
 

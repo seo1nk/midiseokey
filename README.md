@@ -2,7 +2,7 @@
 
 **Ultra-lightweight, studio-grade MIDI player, recorder, plugin host, and OBS piano visualizer built in Rust + `gpui` 0.3.**
 
-This work-in-progress app plays and records MIDI with a built-in piano and macOS AudioUnit instruments. It includes a SoundFont processor and native VST3 scanner. VST3 playback and native editor hosting are still in development.
+This work-in-progress app plays and records MIDI with a built-in piano, VST3 instruments on macOS and Windows, and AudioUnit instruments on macOS. It also includes a SoundFont processor. Native plug-in editors and session recall are still in development.
 
 ---
 
@@ -88,6 +88,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ---
+
+### Play a VST3 instrument
+
+1. In **MIDI IN & INSTRUMENT**, choose **Scan VST3**. The app checks standard installation folders in the background and runs new or changed plug-ins in a separate scanner process. **Retry failed VST3** repeats failed scans after you resolve authorization or installation issues.
+2. Click a **VST3** instrument name to load its default sound into slot 0. Use **Next VST3** to browse additional instruments. Use only trusted plug-ins, since the selected instrument runs inside the app.
+3. Play a MIDI keyboard, use the computer keys, or press **Space** to play the current song. Choose **Built-in Piano** to switch back. The FX chain stays in place.
+
+The host uses 32-bit floating-point audio, routes the first main output to stereo, and sends sample-offset notes and mapped MIDI controllers. Plug-ins that start with an empty instrument rack may remain silent until a native editor or saved state can load a sound. The picker currently supports one audio class per bundle. It does not yet host VST3 effects.
+
+To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano.
+
+```bash
+cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3"
+```
 
 ### VST3 inspection
 

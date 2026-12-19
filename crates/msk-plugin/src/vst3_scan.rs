@@ -1,4 +1,4 @@
-//! Native VST3 inspection for the isolated scanner process.
+//! VST3 module loading and inspection in the quarantine scanner.
 
 use crate::{PluginDescriptor, PluginError};
 use std::path::Path;
@@ -12,6 +12,20 @@ fn inspect_vst3_in_scanner(
     path: &Path,
     class_id: Option<&str>,
 ) -> Result<PluginDescriptor, PluginError> {
+    validate_vst3_extension(path)?;
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        native::inspect(path, class_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = class_id;
+        Err(PluginError::UnsupportedPlatform { format: "VST3" })
+    }
+}
+
+fn validate_vst3_extension(path: &Path) -> Result<(), PluginError> {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -19,16 +33,7 @@ fn inspect_vst3_in_scanner(
     {
         return Err(PluginError::Vst3Scan(String::from("expected a .vst3 path")));
     }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        native::inspect(&path.canonicalize()?, class_id)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = class_id;
-        Err(PluginError::UnsupportedPlatform { format: "VST3" })
-    }
+    Ok(())
 }
 
 /// Emits the scanned descriptor as JSON from the quarantine subprocess.
@@ -84,13 +89,16 @@ fn reserve_stdout_for_descriptor() -> std::io::Result<std::fs::File> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[expect(unsafe_code, reason = "VST3 is a native COM-style ABI")]
-mod native {
+pub(crate) mod native {
     use crate::{
         PluginCategory, PluginDescriptor, PluginError, PluginFormat, path_mtime_unix_secs,
     };
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::ffi::{c_char, c_void};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::rc::{Rc, Weak};
     use vst3::{Class, ComPtr, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
 
     const MAX_FACTORY_CLASSES: i32 = 4096;
@@ -98,125 +106,236 @@ mod native {
     type GetFactory = unsafe extern "system" fn() -> *mut IPluginFactory;
     type ScanResult<T> = Result<T, PluginError>;
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn inspect(path: &Path, selected: Option<&str>) -> ScanResult<PluginDescriptor> {
-        use core_foundation::base::TCFType;
-        use core_foundation::bundle::{
-            CFBundle, CFBundleLoadExecutable, CFBundleRef, CFBundleUnloadExecutable,
-        };
-        use core_foundation::string::CFString;
-        use core_foundation::url::CFURL;
+    type ModuleHook = unsafe extern "system" fn() -> bool;
 
-        if !path.is_dir() || !path.join("Contents/Info.plist").is_file() {
-            return Err(scan_error(
-                "expected a macOS VST3 bundle with Contents/Info.plist",
-            ));
-        }
-        let url = CFURL::from_path(path, true).ok_or_else(|| scan_error("invalid bundle URL"))?;
-        let bundle =
-            CFBundle::new(url).ok_or_else(|| scan_error("invalid Core Foundation bundle"))?;
-        let bundle_ref = bundle.as_concrete_TypeRef();
+    thread_local! {
+        // VST3 modules are loaded and released on the host UI thread. The cache keeps no
+        // ownership, so the module stays loaded only while a scanner or processor uses it.
+        static MODULES: RefCell<BTreeMap<PathBuf, Weak<LoadedModule>>> =
+            const { RefCell::new(BTreeMap::new()) };
+    }
 
-        // SAFETY: The owned CFBundle stays alive through module unload. Native code is invoked only
-        // in the scanner process. Symbols are checked before invoking their documented VST3 ABI.
-        unsafe {
-            if CFBundleLoadExecutable(bundle_ref) == 0 {
-                return Err(scan_error(
-                    "could not load the macOS VST3 bundle executable",
-                ));
+    /// Keeps the native module loaded while its VST3 interfaces are in use.
+    pub(crate) struct Module(Rc<LoadedModule>);
+
+    impl Module {
+        /// Loads a module on the UI thread, reusing an open handle for the same path.
+        pub(crate) fn load(path: &Path) -> ScanResult<Self> {
+            let path = path.canonicalize()?;
+            if let Some(module) =
+                MODULES.with(|modules| modules.borrow().get(&path).and_then(Weak::upgrade))
+            {
+                return Ok(Self(module));
             }
 
-            let scan = (|| {
+            // Native code runs outside the RefCell borrow.
+            let module = Rc::new(LoadedModule::load(path)?);
+            MODULES.with(|modules| {
+                modules
+                    .borrow_mut()
+                    .insert(module.path.clone(), Rc::downgrade(&module));
+            });
+            Ok(Self(module))
+        }
+
+        /// Returns the module's factory, with one owned reference.
+        ///
+        /// # Safety
+        ///
+        /// Keep a module handle alive until the factory and all interfaces created from it are
+        /// released. Call the factory and release the interfaces on the VST3 UI thread.
+        pub(crate) unsafe fn factory(&self) -> ScanResult<ComPtr<IPluginFactory>> {
+            // SAFETY: The export was resolved during loading and this handle keeps it live.
+            unsafe { ComPtr::from_raw((self.0.get_factory)()) }
+                .ok_or_else(|| scan_error("GetPluginFactory returned null"))
+        }
+
+        fn close(self) -> ScanResult<()> {
+            if let Some(mut module) = Rc::into_inner(self.0) {
+                module.exit()?;
+            }
+            Ok(())
+        }
+    }
+
+    struct LoadedModule {
+        path: PathBuf,
+        get_factory: GetFactory,
+        exit: Option<ModuleHook>,
+        #[cfg(target_os = "macos")]
+        bundle: core_foundation::bundle::CFBundle,
+        #[cfg(windows)]
+        _library: libloading::os::windows::Library,
+    }
+
+    impl LoadedModule {
+        #[cfg(target_os = "macos")]
+        fn load(path: PathBuf) -> ScanResult<Self> {
+            use core_foundation::base::TCFType;
+            use core_foundation::bundle::{
+                CFBundle, CFBundleLoadExecutable, CFBundleRef, CFBundleUnloadExecutable,
+            };
+            use core_foundation::string::CFString;
+            use core_foundation::url::CFURL;
+
+            if !path.is_dir() || !path.join("Contents/Info.plist").is_file() {
+                return Err(scan_error(
+                    "expected a macOS VST3 bundle with Contents/Info.plist",
+                ));
+            }
+            let url =
+                CFURL::from_path(&path, true).ok_or_else(|| scan_error("invalid bundle URL"))?;
+            let bundle =
+                CFBundle::new(url).ok_or_else(|| scan_error("invalid Core Foundation bundle"))?;
+            let bundle_ref = bundle.as_concrete_TypeRef();
+
+            // SAFETY: The owned bundle stays alive through unloading, and each symbol is checked
+            // before it is called with the documented module ABI.
+            let (get_factory, exit) = unsafe {
+                if CFBundleLoadExecutable(bundle_ref) == 0 {
+                    return Err(scan_error(
+                        "could not load the macOS VST3 bundle executable",
+                    ));
+                }
                 let entry = bundle.function_pointer_for_name(CFString::new("bundleEntry"));
                 let exit = bundle.function_pointer_for_name(CFString::new("bundleExit"));
                 let factory = bundle.function_pointer_for_name(CFString::new("GetPluginFactory"));
                 if entry.is_null() || exit.is_null() || factory.is_null() {
+                    CFBundleUnloadExecutable(bundle_ref);
                     return Err(scan_error("missing required VST3 module exports"));
                 }
-
                 let entry: unsafe extern "C" fn(CFBundleRef) -> bool = std::mem::transmute(entry);
-                let exit: unsafe extern "C" fn() -> bool = std::mem::transmute(exit);
-                let factory: GetFactory = std::mem::transmute(factory);
                 if !entry(bundle_ref) {
+                    CFBundleUnloadExecutable(bundle_ref);
                     return Err(scan_error("bundleEntry failed"));
                 }
+                let get_factory: GetFactory = std::mem::transmute(factory);
+                let exit: ModuleHook = std::mem::transmute(exit);
+                (get_factory, exit)
+            };
+            Ok(Self {
+                path,
+                get_factory,
+                exit: Some(exit),
+                bundle,
+            })
+        }
 
-                let descriptor = objc2::rc::autoreleasepool(|_| {
-                    let mtm = objc2::MainThreadMarker::new().ok_or_else(|| {
-                        scan_error("VST3 editor probing requires the main thread")
-                    })?;
-                    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-                    app.setActivationPolicy(
-                        objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
-                    );
-                    inspect_factory(path, factory, selected)
-                });
-                if !exit() && descriptor.is_ok() {
-                    return Err(scan_error("bundleExit failed"));
+        #[cfg(windows)]
+        fn load(path: PathBuf) -> ScanResult<Self> {
+            use libloading::os::windows::{
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
+            };
+
+            #[cfg(target_arch = "x86_64")]
+            const ARCH: &str = "x86_64-win";
+            #[cfg(target_arch = "x86")]
+            const ARCH: &str = "x86-win";
+            #[cfg(target_arch = "aarch64")]
+            const ARCH: &str = "arm64-win";
+
+            let module_path = if path.is_dir() {
+                let filename = path
+                    .file_name()
+                    .ok_or_else(|| scan_error("invalid bundle name"))?;
+                path.join("Contents").join(ARCH).join(filename)
+            } else {
+                path.clone()
+            };
+
+            // SAFETY: The loaded library owns the code backing the documented VST3 exports.
+            let (library, get_factory, exit) = unsafe {
+                let library = Library::load_with_flags(
+                    &module_path,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+                .map_err(|error| scan_error(format!("could not load VST3 module: {error}")))?;
+                let get_factory = *library
+                    .get::<GetFactory>(b"GetPluginFactory\0")
+                    .map_err(|_| scan_error("missing GetPluginFactory export"))?;
+                if let Ok(init) = library.get::<ModuleHook>(b"InitDll\0")
+                    && !init()
+                {
+                    return Err(scan_error("InitDll failed"));
                 }
-                descriptor
-            })();
-            CFBundleUnloadExecutable(bundle_ref);
-            scan
+                let exit = library
+                    .get::<ModuleHook>(b"ExitDll\0")
+                    .ok()
+                    .map(|symbol| *symbol);
+                (library, get_factory, exit)
+            };
+            Ok(Self {
+                path,
+                get_factory,
+                exit,
+                _library: library,
+            })
+        }
+
+        fn exit(&mut self) -> ScanResult<()> {
+            if let Some(exit) = self.exit.take() {
+                // SAFETY: The library is loaded and this is the final module owner, after all
+                // its VST3 objects have been released.
+                if !unsafe { exit() } {
+                    #[cfg(target_os = "macos")]
+                    let hook = "bundleExit";
+                    #[cfg(windows)]
+                    let hook = "ExitDll";
+                    return Err(scan_error(format!("{hook} failed")));
+                }
+            }
+            Ok(())
         }
     }
 
-    #[cfg(windows)]
-    pub(super) fn inspect(path: &Path, selected: Option<&str>) -> ScanResult<PluginDescriptor> {
-        use libloading::os::windows::{
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
-        };
-
-        #[cfg(target_arch = "x86_64")]
-        const ARCH: &str = "x86_64-win";
-        #[cfg(target_arch = "x86")]
-        const ARCH: &str = "x86-win";
-        #[cfg(target_arch = "aarch64")]
-        const ARCH: &str = "arm64-win";
-
-        let module_path = if path.is_dir() {
-            let filename = path
-                .file_name()
-                .ok_or_else(|| scan_error("invalid bundle name"))?;
-            path.join("Contents").join(ARCH).join(filename)
-        } else {
-            path.to_path_buf()
-        };
-
-        // SAFETY: The module remains loaded until all VST3 objects are released. Resolving the
-        // documented exports and running the library entry/exit code happens inside the scanner.
-        unsafe {
-            let module = Library::load_with_flags(
-                &module_path,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-            )
-            .map_err(|error| scan_error(format!("could not load VST3 module: {error}")))?;
-
-            type ModuleHook = unsafe extern "system" fn() -> bool;
-            let factory = module
-                .get::<GetFactory>(b"GetPluginFactory\0")
-                .map_err(|_| scan_error("missing GetPluginFactory export"))?;
-            if let Ok(init) = module.get::<ModuleHook>(b"InitDll\0")
-                && !init()
+    impl Drop for LoadedModule {
+        fn drop(&mut self) {
+            let _ = self.exit();
+            #[cfg(target_os = "macos")]
             {
-                return Err(scan_error("InitDll failed"));
+                use core_foundation::base::TCFType;
+                use core_foundation::bundle::CFBundleUnloadExecutable;
+
+                // SAFETY: The last module handle is gone and the module exit hook has run.
+                unsafe { CFBundleUnloadExecutable(self.bundle.as_concrete_TypeRef()) };
             }
-            let descriptor = inspect_factory(path, *factory, selected);
-            if let Ok(exit) = module.get::<ModuleHook>(b"ExitDll\0")
-                && !exit()
-                && descriptor.is_ok()
-            {
-                return Err(scan_error("ExitDll failed"));
-            }
-            descriptor
+            let _ = MODULES.try_with(|modules| {
+                let mut modules = modules.borrow_mut();
+                if modules
+                    .get(&self.path)
+                    .is_some_and(|entry| entry.strong_count() == 0)
+                {
+                    modules.remove(&self.path);
+                }
+            });
         }
+    }
+
+    pub(super) fn inspect(path: &Path, selected: Option<&str>) -> ScanResult<PluginDescriptor> {
+        let module = Module::load(path)?;
+        #[cfg(target_os = "macos")]
+        let descriptor = objc2::rc::autoreleasepool(|_| {
+            let mtm = objc2::MainThreadMarker::new()
+                .ok_or_else(|| scan_error("VST3 editor probing requires the main thread"))?;
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+
+            // SAFETY: All factory and component references are released by inspect_factory.
+            unsafe { inspect_factory(&module, selected) }
+        });
+        #[cfg(windows)]
+        // SAFETY: All factory and component references are released by inspect_factory.
+        let descriptor = unsafe { inspect_factory(&module, selected) };
+
+        let exit = module.close();
+        descriptor.and_then(|descriptor| exit.map(|()| descriptor))
     }
 
     unsafe fn inspect_factory(
-        path: &Path,
-        get_factory: GetFactory,
+        module: &Module,
         selected: Option<&str>,
     ) -> ScanResult<PluginDescriptor> {
+        let path = &module.0.path;
         let host = ComWrapper::new(ScannerHost);
         let host_ref = host
             .as_com_ref::<IHostApplication>()
@@ -226,8 +345,7 @@ mod native {
         // SAFETY: Both the module and host context outlive every interface created below.
         // The bindings manage reference counts. All output structs and IDs have the SDK ABI.
         unsafe {
-            let factory = ComPtr::from_raw(get_factory())
-                .ok_or_else(|| scan_error("GetPluginFactory returned null"))?;
+            let factory = module.factory()?;
             let count = factory.countClasses();
             if !(1..=MAX_FACTORY_CLASSES).contains(&count) {
                 return Err(scan_error(format!("invalid VST3 class count {count}")));
@@ -354,7 +472,12 @@ mod native {
         }
     }
 
-    unsafe fn create_instance<I: Interface>(
+    /// Creates a class instance with an owned reference.
+    ///
+    /// # Safety
+    ///
+    /// The factory and its module must remain loaded for the call and the returned object.
+    pub(crate) unsafe fn create_instance<I: Interface>(
         factory: &ComPtr<IPluginFactory>,
         cid: &TUID,
     ) -> ScanResult<ComPtr<I>> {
@@ -371,7 +494,8 @@ mod native {
         }
     }
 
-    struct Initialized(ComPtr<IPluginBase>);
+    /// Terminates an initialized plug-in object on drop.
+    pub(crate) struct Initialized(ComPtr<IPluginBase>);
 
     impl Drop for Initialized {
         fn drop(&mut self) {
@@ -380,7 +504,15 @@ mod native {
         }
     }
 
-    fn initialize(plugin: ComPtr<IPluginBase>, context: *mut FUnknown) -> ScanResult<Initialized> {
+    /// Initializes a plug-in object on the UI thread.
+    ///
+    /// # Safety
+    ///
+    /// The host context and module must outlive the guard, which must drop on the UI thread.
+    pub(crate) unsafe fn initialize(
+        plugin: ComPtr<IPluginBase>,
+        context: *mut FUnknown,
+    ) -> ScanResult<Initialized> {
         // SAFETY: The factory returned this interface and the context outlives the guard.
         check(unsafe { plugin.initialize(context) }, "initialize")?;
         Ok(Initialized(plugin))
@@ -456,7 +588,7 @@ mod native {
         }
     }
 
-    fn class_uid(id: TUID) -> String {
+    pub(crate) fn class_uid(id: TUID) -> String {
         use std::fmt::Write as _;
 
         let bytes = id.map(|byte| byte as u8);
@@ -491,7 +623,7 @@ mod native {
         String::from_utf16_lossy(chars.split(|&ch| ch == 0).next().unwrap_or_default())
     }
 
-    fn check(result: tresult, operation: &str) -> ScanResult<()> {
+    pub(crate) fn check(result: tresult, operation: &str) -> ScanResult<()> {
         if result == kResultOk {
             Ok(())
         } else {
@@ -505,7 +637,7 @@ mod native {
         PluginError::Vst3Scan(reason.into())
     }
 
-    struct ScannerHost;
+    pub(crate) struct ScannerHost;
 
     impl Class for ScannerHost {
         type Interfaces = (IHostApplication,);

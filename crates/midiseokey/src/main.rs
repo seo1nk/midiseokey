@@ -31,14 +31,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
 
     if args.is_empty() {
         msk_ui::launch_gui_app(None);
         return Ok(());
     }
 
-    match args[0].as_str() {
+    match args[0].to_str().unwrap_or_default() {
         "-h" | "--help" => {
             print_usage();
             Ok(())
@@ -49,15 +49,19 @@ fn main() -> Result<()> {
         }
         "--self-test-headless" => run_self_test_headless(),
         "--scan-plugin" => {
-            let format = args.get(1).map(String::as_str).unwrap_or("au");
-            let target = args.get(2).map(String::as_str);
-            run_scan_plugin(format, target)
+            let format = args.get(1).map(|arg| arg.to_string_lossy());
+            let target = args.get(2).map(std::ffi::OsString::as_os_str);
+            let class_id = args
+                .get(3)
+                .map(|arg| arg.to_str().context("VST3 class ID must be ASCII"))
+                .transpose()?;
+            run_scan_plugin(format.as_deref().unwrap_or("au"), target, class_id)
         }
         other if other.starts_with('-') => {
             bail!("unknown flag '{other}'. Run `midiseokey --help` for usage.");
         }
-        midi_path => {
-            let path = PathBuf::from(midi_path);
+        _ => {
+            let path = PathBuf::from(&args[0]);
             msk_ui::launch_gui_app(Some(path));
             Ok(())
         }
@@ -69,7 +73,7 @@ fn print_usage() {
         "midiseokey {} — Studio-Grade MIDI Player, Plugin Host & OBS Piano Visualizer\n\n\
          USAGE:\n\
            midiseokey [FILE.mid]                         Launch desktop GUI (optional .mid file)\n\
-           midiseokey --scan-plugin <au|vst3|sf2|builtin> [TARGET]\n\
+           midiseokey --scan-plugin <au|vst3|sf2|builtin> [TARGET] [VST3_CLASS_ID]\n\
                                                          Quarantine plugin scan (JSON stdout)\n\
            midiseokey --self-test-headless               Run headless E2E smoke test and exit 0\n\
            midiseokey --help | --version                 Show help or version",
@@ -78,7 +82,11 @@ fn print_usage() {
 }
 
 /// Executes the out-of-process quarantine plugin scan subcommand, emitting JSON to stdout.
-fn run_scan_plugin(format: &str, target: Option<&str>) -> Result<()> {
+fn run_scan_plugin(
+    format: &str,
+    target: Option<&std::ffi::OsStr>,
+    class_id: Option<&str>,
+) -> Result<()> {
     match format.to_ascii_lowercase().as_str() {
         "au" | "audiounit" => {
             #[cfg(target_os = "macos")]
@@ -87,6 +95,9 @@ fn run_scan_plugin(format: &str, target: Option<&str>) -> Result<()> {
             let list: Vec<PluginDescriptor> = Vec::new();
 
             if let Some(uid_or_filter) = target {
+                let uid_or_filter = uid_or_filter
+                    .to_str()
+                    .context("invalid AudioUnit name or UID")?;
                 let matched = list
                     .into_iter()
                     .find(|d| d.uid == uid_or_filter || d.name == uid_or_filter)
@@ -100,28 +111,8 @@ fn run_scan_plugin(format: &str, target: Option<&str>) -> Result<()> {
         "vst3" => {
             let path_str = target.context("missing VST3 bundle path for `--scan-plugin vst3`")?;
             let bundle_path = PathBuf::from(path_str);
-            if !bundle_path.exists() {
-                bail!("VST3 bundle not found: {}", bundle_path.display());
-            }
-            let name = bundle_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Unknown VST3")
-                .to_owned();
-            let desc = PluginDescriptor {
-                uid: format!("vst3:{name}"),
-                name,
-                vendor: String::from("VST3 Bundle"),
-                format: PluginFormat::Vst3,
-                category: PluginCategory::Instrument,
-                mtime_unix_secs: path_mtime_unix_secs(&bundle_path),
-                bundle_path: Some(bundle_path),
-                input_channels: 0,
-                output_channels: 2,
-                has_custom_ui: true,
-                au_component: None,
-            };
-            println!("{}", serde_json::to_string_pretty(&desc)?);
+            msk_plugin::write_vst3_scan_result(&bundle_path, class_id)
+                .with_context(|| format!("could not inspect {}", bundle_path.display()))?;
             Ok(())
         }
         "sf2" | "soundfont" => {

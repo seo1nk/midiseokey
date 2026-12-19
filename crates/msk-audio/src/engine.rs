@@ -94,6 +94,7 @@ pub struct AudioOutputDeviceInfo {
 
 /// Non-RT UI / controller handle communicating lock-free with [`AudioEngineKernel`].
 pub struct AudioEngineHandle {
+    submitted_commands: u64,
     command_tx: Producer<(u64, AudioCommand)>,
     hardware_capacity: usize,
     ui_midi_tx: Producer<(u64, TimestampedMidiEvent)>,
@@ -198,7 +199,17 @@ impl AudioEngineHandle {
         }
         self.command_tx
             .push((self.panic_generation.load(Ordering::Relaxed), cmd))
-            .map_err(|_| AudioError::CommandQueueFull)
+            .map_err(|_| AudioError::CommandQueueFull)?;
+        self.submitted_commands = self.submitted_commands.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Whether the audio block that produced this snapshot has consumed all
+    /// submitted commands, including the out-of-band panic generation.
+    #[must_use]
+    pub fn commands_applied(&self, snapshot: &AudioTelemetrySnapshot) -> bool {
+        self.submitted_commands == snapshot.processed_commands
+            && self.panic_generation.load(Ordering::Acquire) == snapshot.panic_generation
     }
 
     fn ensure_connected(&self) -> Result<(), AudioError> {
@@ -256,7 +267,11 @@ impl AudioEngineHandle {
 
     /// Loads an SMF into the scheduler (building [`msk_midi::MidiStateChaseIndex`] off-RT).
     pub fn load_smf(&mut self, smf: Arc<LoadedSmf>) -> Result<(), AudioError> {
-        let prepared = PreparedSmfPlayback::from_smf(smf);
+        self.load_prepared_smf(PreparedSmfPlayback::from_smf(smf))
+    }
+
+    /// Queues a song indexed on a background thread, sharing the chase table with the UI.
+    pub fn load_prepared_smf(&mut self, prepared: PreparedSmfPlayback) -> Result<(), AudioError> {
         self.send_command(AudioCommand::LoadSmf(Box::new(prepared.clone())))?;
         self.current_smf = Some(prepared);
         Ok(())
@@ -354,6 +369,7 @@ pub struct AudioEngineKernel {
     arena: SlotArena,
     slicer: SubBlockSlicer,
     scheduler: SampleAccurateScheduler,
+    processed_commands: u64,
     command_rx: Consumer<(u64, AudioCommand)>,
     hw_midi_rx: Option<Consumer<(u64, TimestampedMidiEvent)>>,
     hw_held: HeldMidi,
@@ -522,6 +538,8 @@ impl AudioEngineKernel {
             self.clock_dll
                 .update(callback_monotonic_us, total_frames, self.sample_rate);
         self.telemetry.publish_block(BlockTelemetry {
+            processed_commands: self.processed_commands,
+            panic_generation: self.applied_generation,
             total_frames: self.total_frames_processed,
             anchor_frame: transport_base.continuous_time_samples as u64,
             anchor_song_us: song_start.round() as u64,
@@ -643,6 +661,7 @@ impl AudioEngineKernel {
             let Ok((generation, cmd)) = self.command_rx.pop() else {
                 break;
             };
+            self.processed_commands = self.processed_commands.wrapping_add(1);
             let mut retired = [None, None];
             match cmd {
                 AudioCommand::HardwareMidi(rx) => {
@@ -751,6 +770,7 @@ pub fn create_audio_engine(
 
     let panic_generation = Arc::new(AtomicU64::new(0));
     let handle = AudioEngineHandle {
+        submitted_commands: 0,
         command_tx,
         ui_midi_tx,
         hardware_capacity: config.live_midi_capacity.max(64),
@@ -766,6 +786,7 @@ pub fn create_audio_engine(
         arena: SlotArena::new(config.sample_rate, config.pdc_warning_threshold_ms),
         slicer,
         scheduler: SampleAccurateScheduler::new(),
+        processed_commands: 0,
         command_rx,
         ui_midi_rx,
         hw_midi_rx: None,
@@ -1125,6 +1146,24 @@ mod tests {
         drop(second);
         kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 10);
         assert!(kernel.scheduler.live_active_voices().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn transport_acknowledges_only_processed_commands_and_panic() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let stale = handle.telemetry_snapshot();
+        handle.set_playing(true)?;
+        handle.set_playing(false)?;
+        assert!(!handle.commands_applied(&stale));
+        kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 0);
+        let paused = handle.telemetry_snapshot();
+        assert!(handle.commands_applied(&paused));
+        assert!(!paused.is_playing);
+        handle.panic()?;
+        assert!(!handle.commands_applied(&paused));
+        kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 2667);
+        assert!(handle.commands_applied(&handle.telemetry_snapshot()));
         Ok(())
     }
 

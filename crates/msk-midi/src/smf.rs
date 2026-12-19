@@ -60,6 +60,113 @@ pub struct LoadedSmf {
     pub duration_us: u64,
 }
 
+impl LoadedSmf {
+    /// Builds an interval index over [`Self::notes`] for repeated visible-window queries.
+    #[must_use]
+    pub fn build_note_index(&self) -> SmfNoteIndex {
+        SmfNoteIndex::from_notes(&self.notes)
+    }
+}
+
+/// Time-interval index over SMF notes with `O(log N + K)` overlap queries for `K` matches.
+#[derive(Debug, Clone, Default)]
+pub struct SmfNoteIndex {
+    nodes: Vec<SmfNoteNode>,
+}
+
+// A flat priority search tree. Each subtree stores its longest-reaching note last,
+// and its two children divide the remaining notes at the median start time.
+#[derive(Debug, Clone)]
+struct SmfNoteNode {
+    note: SmfNoteSpan,
+    right_min_start_us: u64,
+}
+
+impl SmfNoteIndex {
+    /// Builds an index from an arbitrary slice of [`SmfNoteSpan`].
+    #[must_use]
+    pub fn from_notes(input: &[SmfNoteSpan]) -> Self {
+        let mut nodes: Vec<_> = input
+            .iter()
+            .map(|&note| SmfNoteNode {
+                note,
+                right_min_start_us: 0,
+            })
+            .collect();
+        Self::build_tree(&mut nodes);
+        Self { nodes }
+    }
+
+    /// Returns the total number of indexed notes.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` if no notes are indexed.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Appends all notes overlapping `[win_lo, win_hi]` (`end_us >= win_lo && start_us <= win_hi`)
+    /// into `out` in `O(log N + K)` time for `K` matches. Results have no specified order.
+    /// An inverted window leaves `out` unchanged.
+    pub fn query_overlapping_into(&self, win_lo: u64, win_hi: u64, out: &mut Vec<SmfNoteSpan>) {
+        if win_lo > win_hi {
+            return;
+        }
+        Self::visit_tree(&self.nodes, win_hi, &mut |note| {
+            if note.end_us < win_lo {
+                return false;
+            }
+            if note.start_us <= win_hi {
+                out.push(note);
+            }
+            true
+        });
+    }
+
+    fn build_tree(nodes: &mut [SmfNoteNode]) {
+        let Some((root, children)) = nodes.split_last_mut() else {
+            return;
+        };
+        for child in children.iter_mut() {
+            if child.note.end_us > root.note.end_us {
+                std::mem::swap(child, root);
+            }
+        }
+        if children.is_empty() {
+            return;
+        }
+
+        let mid = children.len() / 2;
+        let (left, split, _) = children.select_nth_unstable_by_key(mid, |node| node.note.start_us);
+        root.right_min_start_us = split.note.start_us;
+        Self::build_tree(left);
+        Self::build_tree(&mut children[mid..]);
+    }
+
+    fn visit_tree(nodes: &[SmfNoteNode], win_hi: u64, visit: &mut impl FnMut(SmfNoteSpan) -> bool) {
+        let Some((root, children)) = nodes.split_last() else {
+            return;
+        };
+        if !visit(root.note) || children.is_empty() {
+            return;
+        }
+
+        // At most one child straddles win_hi. In subtrees entirely before it, each
+        // visited node either reports a match or prunes its subtree by end time.
+        let (left, right) = children.split_at(children.len() / 2);
+        Self::visit_tree(left, win_hi, visit);
+        if root.right_min_start_us <= win_hi {
+            Self::visit_tree(right, win_hi, visit);
+        }
+    }
+}
+
 /// Event input used for multi-track 960 PPQN SMF writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmfWriteEvent {
@@ -488,6 +595,12 @@ mod tests {
 
         let expected_vel = normalize_velocity_14bit(combine_velocity_14bit(96, Some(73)));
         assert!((n.velocity_norm - expected_vel).abs() < 1e-5);
+
+        let mut visible = Vec::new();
+        loaded
+            .build_note_index()
+            .query_overlapping_into(1_000_000, 1_000_000, &mut visible);
+        assert_eq!(visible, [n]);
         Ok(())
     }
 
@@ -569,5 +682,110 @@ mod tests {
             combine_velocity_14bit(92, Some(55))
         );
         Ok(())
+    }
+
+    #[test]
+    fn smf_note_index_prunes_ended_notes_even_under_a_held_bass_note() {
+        let mut notes = Vec::with_capacity(20_000);
+        // A prefix maximum would keep earlier, already-ended notes in every query.
+        notes.push(SmfNoteSpan {
+            start_us: 100_000,
+            end_us: 199_900_000,
+            track_index: 1,
+            channel: 0,
+            pitch: 24,
+            velocity_norm: 0.7,
+        });
+        for i in 0..19_999_u64 {
+            let start = i * 10_000;
+            notes.push(SmfNoteSpan {
+                start_us: start,
+                end_us: start + 25_000,
+                track_index: (i % 2) as u16,
+                channel: 0,
+                pitch: 48 + (i % 36) as u8,
+                velocity_norm: 0.6,
+            });
+        }
+
+        let index = SmfNoteIndex::from_notes(&notes);
+        let target_us = 199_895_000;
+
+        let mut indexed = Vec::new();
+        index.query_overlapping_into(target_us, target_us, &mut indexed);
+        assert_eq!(indexed.len(), 4);
+        assert!(indexed.iter().any(|n| n.pitch == 24));
+
+        let mut visited = 0;
+        SmfNoteIndex::visit_tree(&index.nodes, target_us, &mut |note| {
+            visited += 1;
+            note.end_us >= target_us
+        });
+        assert!(visited < 64, "inspected {visited} nodes for a point query");
+
+        for (win_lo, win_hi) in [
+            (0, u64::MAX),
+            (100_000_000, 102_500_000),
+            (target_us, target_us),
+            (200_005_001, u64::MAX),
+        ] {
+            indexed.clear();
+            index.query_overlapping_into(win_lo, win_hi, &mut indexed);
+            indexed.sort_unstable_by_key(|n| (n.start_us, n.end_us));
+
+            let mut linear: Vec<_> = notes
+                .iter()
+                .copied()
+                .filter(|n| n.end_us >= win_lo && n.start_us <= win_hi)
+                .collect();
+            linear.sort_unstable_by_key(|n| (n.start_us, n.end_us));
+            assert_eq!(indexed, linear, "window [{win_lo}, {win_hi}]");
+        }
+    }
+
+    #[test]
+    fn smf_note_index_appends_inclusive_matches_with_duplicate_timestamps() {
+        let ending_at_boundary = SmfNoteSpan {
+            start_us: 0,
+            end_us: 10,
+            track_index: 0,
+            channel: 0,
+            pitch: 60,
+            velocity_norm: 1.0,
+        };
+        let starting_at_boundary = SmfNoteSpan {
+            start_us: 10,
+            end_us: u64::MAX,
+            ..ending_at_boundary
+        };
+        let notes = [
+            starting_at_boundary,
+            ending_at_boundary,
+            starting_at_boundary,
+        ];
+        let mut out = vec![ending_at_boundary];
+
+        SmfNoteIndex::default().query_overlapping_into(0, u64::MAX, &mut out);
+        assert_eq!(out, [ending_at_boundary]);
+
+        let index = SmfNoteIndex::from_notes(&notes);
+        index.query_overlapping_into(11, 10, &mut out);
+        assert_eq!(out, [ending_at_boundary]);
+
+        index.query_overlapping_into(10, 10, &mut out);
+        out[1..].sort_unstable_by_key(|note| note.start_us);
+        assert_eq!(
+            out,
+            [
+                ending_at_boundary,
+                ending_at_boundary,
+                starting_at_boundary,
+                starting_at_boundary
+            ]
+        );
+
+        out.clear();
+        index.query_overlapping_into(u64::MAX, u64::MAX, &mut out);
+        assert_eq!(out, [starting_at_boundary, starting_at_boundary]);
     }
 }

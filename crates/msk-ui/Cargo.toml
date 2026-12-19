@@ -8,6 +8,8 @@ description = "gpui 0.3 desktop UI, high-FPS PianoVisualizerElement, ControlWind
 
 [dependencies]
 async-channel.workspace = true
+dirs.workspace = true
+tempfile.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 msk-audio.workspace = true
@@ -22,8 +24,9 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { workspace = true, features = ["NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-foundation = { workspace = true, features = ["NSObject", "NSProcessInfo", "NSString"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMetalLayer"] }
 
 [lints]
 workspace = true

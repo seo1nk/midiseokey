@@ -321,6 +321,24 @@ impl MidiStateChaseIndex {
         self.state_through(Some(target_us))
     }
 
+    /// Returns the maximum current `CC64` sustain value across all 16 channels at `target_us`.
+    /// Looks up only sustain events, including those at `target_us`, without allocating.
+    #[must_use]
+    pub fn sustain_cc64_at(&self, target_us: u64) -> u8 {
+        let mut max_val = 0_u8;
+        let mut mask = self.active_channels;
+        while mask != 0 {
+            let ch = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
+            if let Some(series) = self.cc_timelines.get(&(ch, CC_SUSTAIN))
+                && let Some(val) = lookup_latest(series, target_us)
+            {
+                max_val = max_val.max(val);
+            }
+        }
+        max_val
+    }
+
     fn state_through(&self, through_us: Option<u64>) -> ChasedMidiState {
         let mut sustain_cc64 = [None; 16];
         let mut sostenuto_cc66 = [None; 16];
@@ -613,5 +631,34 @@ mod tests {
         let offs = voices.drain_note_offs(500);
         assert_eq!(offs.len(), 2);
         assert!(voices.is_empty());
+    }
+
+    #[test]
+    fn sustain_cc64_at_matches_full_chased_state() {
+        let events = [
+            (1_000, 0, CC_SUSTAIN, 64),
+            (2_000, 15, CC_SUSTAIN, 110),
+            (2_000, 15, CC_SUSTAIN, 100),
+            (2_000, 1, CC_SOSTENUTO, 127),
+            (3_000, 15, CC_SUSTAIN, 0),
+        ]
+        .map(|(time_us, channel, controller, value)| SmfTimelineEvent {
+            tick: 0,
+            time_us,
+            track_index: 0,
+            event: TimestampedMidiEvent::control_change(time_us, channel, controller, value, 0, 0),
+        });
+        let index = MidiStateChaseIndex::from_events(&events);
+        for t in [0_u64, 1_000, 1_500, 2_000, 2_500, 3_000, 5_000] {
+            let expected = index
+                .state_at(t)
+                .sustain_cc64
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            assert_eq!(index.sustain_cc64_at(t), expected);
+        }
     }
 }

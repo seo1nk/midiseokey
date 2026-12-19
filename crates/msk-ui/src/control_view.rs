@@ -34,12 +34,45 @@ const ACCENT_GREEN: u32 = 0x10B981;
 const ACCENT_AMBER: u32 = 0xF59E0B;
 const ACCENT_RED: u32 = 0xEF4444;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureField {
+    Width,
+    Height,
+    X,
+    Y,
+}
+
+impl CaptureField {
+    fn range(self) -> std::ops::RangeInclusive<i32> {
+        match self {
+            Self::Width | Self::Height => 1..=16384,
+            Self::X | Self::Y => -32768..=32767,
+        }
+    }
+
+    fn apply(self, value: i32, ctrl: &mut AppController, cx: &mut Context<AppController>) {
+        let (w, h) = ctrl.view_only_preset().dimensions_px();
+        let [x, y] = ctrl.capture_origin();
+        match self {
+            Self::Width => {
+                ctrl.set_view_only_preset(ViewOnlyPreset::Custom(value as u16, h as u16), cx)
+            }
+            Self::Height => {
+                ctrl.set_view_only_preset(ViewOnlyPreset::Custom(w as u16, value as u16), cx)
+            }
+            Self::X => ctrl.set_capture_origin([value as f32, y], cx),
+            Self::Y => ctrl.set_capture_origin([x, value as f32], cx),
+        }
+    }
+}
+
 /// Main studio control window view.
 pub struct ControlWindowView {
     controller: Entity<AppController>,
     focus_handle: FocusHandle,
     seekbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     au_page_offset: usize,
+    capture_edit: Option<(CaptureField, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,9 +85,15 @@ impl ControlWindowView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        controller.update(cx, |ctrl, cx| ctrl.observe_control_display(window, cx));
+        let display = cx.observe_window_display(window, |view, window, cx| {
+            view.controller
+                .update(cx, |ctrl, cx| ctrl.observe_control_display(window, cx));
+        });
         let sub = cx.observe(&controller, |_, _, cx| cx.notify());
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
+                view.capture_edit = None;
                 view.controller.update(cx, AppController::release_pc_keys);
             }
         });
@@ -66,12 +105,38 @@ impl ControlWindowView {
             focus_handle,
             seekbar_bounds: Rc::new(Cell::new(Bounds::default())),
             au_page_offset: 0,
-            _subscriptions: vec![sub, activation, blur],
+            capture_edit: None,
+            _subscriptions: vec![sub, display, activation, blur],
         }
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.to_lowercase();
+        if let Some((field, input)) = &mut self.capture_edit {
+            match key.as_str() {
+                "escape" => self.capture_edit = None,
+                "enter" | "return" => {
+                    let field = *field;
+                    if let Ok(value) = input.parse::<i32>()
+                        && field.range().contains(&value)
+                    {
+                        self.controller
+                            .update(cx, |ctrl, cx| field.apply(value, ctrl, cx));
+                        self.capture_edit = None;
+                    }
+                }
+                "backspace" | "delete" => {
+                    input.pop();
+                }
+                "-" if input.is_empty() && field.range().contains(&-1) => input.push('-'),
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && input.len() < 6 => {
+                    input.push_str(k)
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         if key == "escape" {
             self.controller
                 .update(cx, |ctrl, cx| ctrl.toggle_hud_hidden(cx));
@@ -108,7 +173,7 @@ impl ControlWindowView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shift_down = event.modifiers.shift;
+        let shift_down = event.modifiers.shift && self.capture_edit.is_none();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
     }
@@ -135,8 +200,7 @@ impl ControlWindowView {
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
         let ctrl_ref = self.controller.read(cx);
-        let telemetry = ctrl_ref.telemetry();
-        let is_playing = telemetry.is_playing;
+        let is_playing = ctrl_ref.playing_requested();
         let is_recording = ctrl_ref.is_recording();
         let flow_mode = ctrl_ref.visualizer_config().flow_mode;
         let speed = ctrl_ref.playback_speed();
@@ -379,7 +443,7 @@ impl ControlWindowView {
     }
 
     fn render_crash_recovery_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let info = self.controller.read(cx).crash_recovery()?.report.clone();
+        let info = &self.controller.read(cx).crash_recovery()?.report;
         let c_rec = self.controller.clone();
         let c_dis = self.controller.clone();
         Some(
@@ -429,7 +493,7 @@ impl ControlWindowView {
 
     fn render_minimap_seekbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ctrl_ref = self.controller.read(cx);
-        let minimap: Option<NoteDensityMinimap> = ctrl_ref.minimap().cloned();
+        let controller = self.controller.clone();
         let duration_us = ctrl_ref.song_duration_us();
         let current_us = ctrl_ref.current_song_us();
         let (loop_a, loop_b, loop_enabled) = ctrl_ref.ab_loop_state();
@@ -449,10 +513,10 @@ impl ControlWindowView {
                     move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
                         bounds_cell.set(bounds);
                     },
-                    move |bounds: Bounds<Pixels>, (), window: &mut Window, _cx: &mut App| {
+                    move |bounds: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
                         paint_minimap_seekbar(
                             bounds,
-                            minimap.as_ref(),
+                            controller.read(cx).minimap(),
                             duration_us,
                             current_us,
                             loop_a,
@@ -472,8 +536,8 @@ impl ControlWindowView {
         let audio_device = ctrl_ref.audio_device_name().to_owned();
         let midi_label = ctrl_ref.active_midi_port_label();
         let pc_sustain = ctrl_ref.pc_sustain_held();
-        let selected_inst = ctrl_ref.selected_instrument().clone();
-        let au_list = ctrl_ref.available_au_instruments().to_vec();
+        let selected_inst = ctrl_ref.selected_instrument();
+        let au_list = ctrl_ref.available_au_instruments();
         let reverb_on = ctrl_ref.reverb_enabled();
         let high_pdc_added = ctrl_ref.high_pdc_fx_added();
         let live_bypass = ctrl_ref.live_bypass_high_pdc();
@@ -517,9 +581,9 @@ impl ControlWindowView {
         for (idx, desc) in au_list.iter().skip(page_start).take(page_size).enumerate() {
             let is_active = matches!(
                 selected_inst,
-                InstrumentSelection::AudioUnit { ref uid, .. } if uid == &desc.uid
+                InstrumentSelection::AudioUnit { uid, .. } if uid == &desc.uid
             );
-            let desc_clone = desc.clone();
+            let instruments = au_list.clone();
             let c_au = ctrl.clone();
             let short_name: String = desc.name.chars().take(18).collect();
             inst_row = inst_row.child(
@@ -530,7 +594,9 @@ impl ControlWindowView {
                     ACCENT_CYAN,
                 )
                 .on_click(move |_, _, cx| {
-                    c_au.update(cx, |c, cx| c.select_au_instrument(&desc_clone, cx));
+                    c_au.update(cx, |c, cx| {
+                        c.select_au_instrument(&instruments[page_start + idx], cx)
+                    });
                 }),
             );
         }
@@ -891,6 +957,60 @@ impl ControlWindowView {
             );
         }
 
+        let (width, height) = vo_preset.dimensions_px();
+        let [x, y] = ctrl_ref.capture_origin();
+        let capture_status = ctrl_ref.capture_status();
+        let mut geometry = div().flex().flex_wrap().items_center().gap_1();
+        for (field, label, value) in [
+            (CaptureField::Width, "W", width),
+            (CaptureField::Height, "H", height),
+            (CaptureField::X, "X", x),
+            (CaptureField::Y, "Y", y),
+        ] {
+            if !cfg!(target_os = "macos") && matches!(field, CaptureField::X | CaptureField::Y) {
+                continue;
+            }
+            let edit = self.capture_edit.as_ref().filter(|(f, _)| *f == field);
+            let text = edit.map_or_else(
+                || format!("{label} {value:.0}"),
+                |(_, input)| format!("{label} {input}▏"),
+            );
+            geometry = geometry.child(pill_btn(label, text, edit.is_some(), ACCENT_CYAN).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.controller.update(cx, AppController::release_pc_keys);
+                    window.focus(&this.focus_handle, cx);
+                    this.capture_edit = Some((field, String::new()));
+                    cx.notify();
+                }),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let locked = ctrl_ref.capture_locked();
+            let c_lock = ctrl.clone();
+            geometry = geometry.child(
+                pill_btn(
+                    "vo-lock",
+                    if locked { "Locked" } else { "Lock" },
+                    locked,
+                    ACCENT_GOLD,
+                )
+                .on_click(move |_, _, cx| c_lock.update(cx, AppController::toggle_capture_lock)),
+            );
+        }
+        let geometry_help = self
+            .capture_edit
+            .as_ref()
+            .map(|(field, _)| {
+                let range = field.range();
+                format!(
+                    "{}…{}   Enter to apply · Esc to cancel",
+                    range.start(),
+                    range.end()
+                )
+            })
+            .or(capture_status);
+
         let obs_offset_row = render_offset_stepper(
             "obs-offset",
             "OBS:",
@@ -904,6 +1024,10 @@ impl ControlWindowView {
         let card_obs = dock_card("OBS CAPTURE & VIEWONLY")
             .child(bg_row)
             .child(res_row)
+            .child(geometry)
+            .children(
+                geometry_help.map(|text| div().text_xs().text_color(rgb(ACCENT_CYAN)).child(text)),
+            )
             .child(obs_offset_row)
             .child(
                 div()

@@ -10,8 +10,9 @@
 //!   `NSWindow.setHasShadow(false)` and `NSProcessInfo` App Nap guards
 //! - [`launch_gui_app`]: top-level GUI startup entry point
 
-pub mod controller;
+mod capture;
 pub mod control_view;
+pub mod controller;
 pub mod error;
 pub mod macos_window;
 pub mod view_only;

@@ -48,6 +48,10 @@ pub enum PluginError {
         source: std::io::Error,
     },
 
+    /// VST3 bundle or class could not be verified.
+    #[error("VST3 validation failed: {0}")]
+    Vst3Scan(String),
+
     /// Requested AudioUnit component was not found on the system.
     #[error("AudioUnit component not found: {uid}")]
     AudioUnitNotFound {

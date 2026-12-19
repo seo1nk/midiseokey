@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// Plain value snapshot of [`AudioTelemetry`] read atomically by the UI or visualizer thread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioTelemetrySnapshot {
+    /// FIFO commands consumed before rendering this block.
+    pub processed_commands: u64,
+    /// Out-of-band panic generation applied before rendering this block.
+    pub panic_generation: u64,
     /// Master cumulative audio frames rendered since stream start.
     pub total_frames_processed: u64,
     /// Stream frame at the start of the block, corresponding to callback_anchor_us.
@@ -91,6 +95,8 @@ impl AudioTelemetrySnapshot {
 }
 
 pub(crate) struct BlockTelemetry {
+    pub processed_commands: u64,
+    pub panic_generation: u64,
     pub total_frames: u64,
     pub anchor_frame: u64,
     pub anchor_song_us: u64,
@@ -107,6 +113,8 @@ pub(crate) struct BlockTelemetry {
 #[derive(Debug)]
 pub struct AudioTelemetry {
     generation: AtomicU64,
+    processed_commands: AtomicU64,
+    panic_generation: AtomicU64,
     anchor_frame: AtomicU64,
     anchor_song_us: AtomicU64,
     speed_bits: AtomicU64,
@@ -135,6 +143,8 @@ impl AudioTelemetry {
     pub fn new(sample_rate: u32, buffer_frames: u32) -> Self {
         Self {
             generation: AtomicU64::new(0),
+            processed_commands: AtomicU64::new(0),
+            panic_generation: AtomicU64::new(0),
             anchor_frame: AtomicU64::new(0),
             anchor_song_us: AtomicU64::new(0),
             speed_bits: AtomicU64::new(1.0_f64.to_bits()),
@@ -168,24 +178,26 @@ impl AudioTelemetry {
                 continue;
             }
             let snapshot = AudioTelemetrySnapshot {
-            anchor_frame: self.anchor_frame.load(Ordering::SeqCst),
-            anchor_song_us: self.anchor_song_us.load(Ordering::SeqCst),
-            playback_speed: f64::from_bits(self.speed_bits.load(Ordering::SeqCst)),
-            total_frames_processed: self.total_frames_processed.load(Ordering::SeqCst),
-            song_position_us: self.song_position_us.load(Ordering::SeqCst),
-            callback_anchor_us: self.callback_anchor_us.load(Ordering::SeqCst),
-            sample_rate: self.sample_rate,
-            buffer_frames: self.buffer_frames.load(Ordering::SeqCst),
-            driver_out_latency_frames: self.driver_out_latency_frames.load(Ordering::SeqCst),
-            raw_pdc_samples: self.raw_pdc_samples.load(Ordering::SeqCst),
-            effective_pdc_samples: self.effective_pdc_samples.load(Ordering::SeqCst),
-            pdc_warning_active: self.pdc_warning_active.load(Ordering::SeqCst),
-            live_bypass_high_pdc: self.live_bypass_high_pdc.load(Ordering::SeqCst),
-            is_playing: self.is_playing.load(Ordering::SeqCst),
-            peak_left: f32::from_bits(self.peak_left_bits.load(Ordering::SeqCst)),
-            peak_right: f32::from_bits(self.peak_right_bits.load(Ordering::SeqCst)),
-            overflow_count: self.overflow_count.load(Ordering::SeqCst),
-            event_drop_count: self.event_drop_count.load(Ordering::SeqCst),
+                processed_commands: self.processed_commands.load(Ordering::SeqCst),
+                panic_generation: self.panic_generation.load(Ordering::SeqCst),
+                anchor_frame: self.anchor_frame.load(Ordering::SeqCst),
+                anchor_song_us: self.anchor_song_us.load(Ordering::SeqCst),
+                playback_speed: f64::from_bits(self.speed_bits.load(Ordering::SeqCst)),
+                total_frames_processed: self.total_frames_processed.load(Ordering::SeqCst),
+                song_position_us: self.song_position_us.load(Ordering::SeqCst),
+                callback_anchor_us: self.callback_anchor_us.load(Ordering::SeqCst),
+                sample_rate: self.sample_rate,
+                buffer_frames: self.buffer_frames.load(Ordering::SeqCst),
+                driver_out_latency_frames: self.driver_out_latency_frames.load(Ordering::SeqCst),
+                raw_pdc_samples: self.raw_pdc_samples.load(Ordering::SeqCst),
+                effective_pdc_samples: self.effective_pdc_samples.load(Ordering::SeqCst),
+                pdc_warning_active: self.pdc_warning_active.load(Ordering::SeqCst),
+                live_bypass_high_pdc: self.live_bypass_high_pdc.load(Ordering::SeqCst),
+                is_playing: self.is_playing.load(Ordering::SeqCst),
+                peak_left: f32::from_bits(self.peak_left_bits.load(Ordering::SeqCst)),
+                peak_right: f32::from_bits(self.peak_right_bits.load(Ordering::SeqCst)),
+                overflow_count: self.overflow_count.load(Ordering::SeqCst),
+                event_drop_count: self.event_drop_count.load(Ordering::SeqCst),
             };
             if self.generation.load(Ordering::SeqCst) == before {
                 return snapshot;
@@ -202,13 +214,24 @@ impl AudioTelemetry {
     // same total order as the sequence checks. Only readers ever retry.
     pub(crate) fn publish_block(&self, block: BlockTelemetry) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.total_frames_processed.store(block.total_frames, Ordering::SeqCst);
-        self.anchor_frame.store(block.anchor_frame, Ordering::SeqCst);
-        self.anchor_song_us.store(block.anchor_song_us, Ordering::SeqCst);
-        self.speed_bits.store(block.playback_speed.to_bits(), Ordering::SeqCst);
-        self.song_position_us.store(block.song_position_us, Ordering::SeqCst);
-        self.callback_anchor_us.store(block.callback_anchor_us, Ordering::SeqCst);
-        self.buffer_frames.store(block.buffer_frames, Ordering::SeqCst);
+        self.processed_commands
+            .store(block.processed_commands, Ordering::SeqCst);
+        self.panic_generation
+            .store(block.panic_generation, Ordering::SeqCst);
+        self.total_frames_processed
+            .store(block.total_frames, Ordering::SeqCst);
+        self.anchor_frame
+            .store(block.anchor_frame, Ordering::SeqCst);
+        self.anchor_song_us
+            .store(block.anchor_song_us, Ordering::SeqCst);
+        self.speed_bits
+            .store(block.playback_speed.to_bits(), Ordering::SeqCst);
+        self.song_position_us
+            .store(block.song_position_us, Ordering::SeqCst);
+        self.callback_anchor_us
+            .store(block.callback_anchor_us, Ordering::SeqCst);
+        self.buffer_frames
+            .store(block.buffer_frames, Ordering::SeqCst);
         self.is_playing.store(block.is_playing, Ordering::SeqCst);
         self.peak_left_bits.store(block.peaks[0].to_bits(), Ordering::SeqCst);
         self.peak_right_bits.store(block.peaks[1].to_bits(), Ordering::SeqCst);
@@ -303,10 +326,17 @@ mod tests {
             scope.spawn(|| {
                 for n in 1..=20_000_u32 {
                     hub.publish_block(BlockTelemetry {
-                        total_frames: u64::from(n), anchor_frame: 0, anchor_song_us: u64::from(n),
-                        playback_speed: 1.0, song_position_us: u64::from(n) * 2,
-                        callback_anchor_us: u64::from(n) * 3, buffer_frames: n,
-                        is_playing: n % 2 == 1, peaks: [n as f32, -(n as f32)],
+                        processed_commands: u64::from(n),
+                        panic_generation: u64::from(n),
+                        total_frames: u64::from(n),
+                        anchor_frame: 0,
+                        anchor_song_us: u64::from(n),
+                        playback_speed: 1.0,
+                        song_position_us: u64::from(n) * 2,
+                        callback_anchor_us: u64::from(n) * 3,
+                        buffer_frames: n,
+                        is_playing: n % 2 == 1,
+                        peaks: [n as f32, -(n as f32)],
                         pdc: PdcStatus {
                             raw_total_pdc_samples: n * 2, effective_pdc_samples: n,
                             raw_pdc_ms: 0.0, effective_pdc_ms: 0.0,
@@ -318,6 +348,8 @@ mod tests {
             loop {
                 let snap = hub.snapshot();
                 let n = snap.total_frames_processed;
+                assert_eq!(snap.processed_commands, n);
+                assert_eq!(snap.panic_generation, n);
                 assert_eq!(snap.song_position_us, n * 2);
                 assert_eq!(snap.callback_anchor_us, n * 3);
                 assert_eq!(snap.anchor_song_us, n);
@@ -345,13 +377,24 @@ mod tests {
         let t = AudioTelemetry::new(48_000, 128);
         t.set_driver_out_latency_frames(256);
         t.publish_block(BlockTelemetry {
-            total_frames: 9600, anchor_frame: 9472, anchor_song_us: 197_333,
-            playback_speed: 1.0, song_position_us: 200_000,
-            callback_anchor_us: 1_500_000, buffer_frames: 128, is_playing: true,
-            peaks: [0.72, 0.68], pdc: PdcStatus {
-                raw_total_pdc_samples: 2048, effective_pdc_samples: 2048,
-                raw_pdc_ms: 42.67, effective_pdc_ms: 42.67,
-                warning_active: true, live_bypass_active: false,
+            processed_commands: 0,
+            panic_generation: 0,
+            total_frames: 9600,
+            anchor_frame: 9472,
+            anchor_song_us: 197_333,
+            playback_speed: 1.0,
+            song_position_us: 200_000,
+            callback_anchor_us: 1_500_000,
+            buffer_frames: 128,
+            is_playing: true,
+            peaks: [0.72, 0.68],
+            pdc: PdcStatus {
+                raw_total_pdc_samples: 2048,
+                effective_pdc_samples: 2048,
+                raw_pdc_ms: 42.67,
+                effective_pdc_ms: 42.67,
+                warning_active: true,
+                live_bypass_active: false,
             },
         });
 

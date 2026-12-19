@@ -11,6 +11,7 @@ pub mod scan;
 pub mod sf2;
 pub mod simulated_pdc;
 pub mod vst3_bridge;
+mod vst3_scan;
 
 #[cfg(target_os = "macos")]
 pub use au_macos::{
@@ -39,3 +40,5 @@ pub use vst3_bridge::{
     RESTART_FLAG_RELOAD_COMPONENT, Vst3AudioParamEndpoint, Vst3MidiMappingCache, Vst3ParamEdit,
     Vst3UiParamEndpoint, create_vst3_param_bridge,
 };
+
+pub use vst3_scan::write_vst3_scan_result;

@@ -1,10 +1,9 @@
 //! Zero-UI OBS capture window (`ViewOnlyWindowView`).
 //!
-//! By construction (`docs/architecture.md` §7.1), this view holds ONLY a reference to
-//! [`AppController`] and renders EXCLUSIVELY [`piano_visualizer_element`] — guaranteeing
-//! zero buttons, seek bars, hover borders, or menus can ever appear in an OBS capture.
+//! The only rendered child is [`piano_visualizer_element`]. Transport controls,
+//! hover borders and menus remain in the control window.
 
-use crate::controller::AppController;
+use crate::controller::{AppController, ViewOnlyPreset};
 use crate::visualizer::piano_visualizer_element;
 use gpui::{Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*};
 
@@ -12,6 +11,7 @@ use gpui::{Context, Entity, IntoElement, Render, Subscription, Window, div, prel
 pub struct ViewOnlyWindowView {
     controller: Entity<AppController>,
     _subscriptions: Vec<Subscription>,
+    size_request: Option<(ViewOnlyPreset, f32)>,
 }
 
 impl ViewOnlyWindowView {
@@ -22,6 +22,8 @@ impl ViewOnlyWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sub = cx.observe(&controller, |_, _, cx| cx.notify());
+        let bounds = cx.observe_window_bounds(window, Self::update_geometry);
+        let display = cx.observe_window_display(window, Self::update_geometry);
         let controller_on_close = controller.clone();
         window.on_window_should_close(cx, move |_window, cx| {
             controller_on_close.update(cx, |ctrl, cx| ctrl.clear_view_only_window_ref(cx));
@@ -29,7 +31,33 @@ impl ViewOnlyWindowView {
         });
         Self {
             controller,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, bounds, display],
+            size_request: None,
+        }
+    }
+
+    fn update_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let preset = self.controller.read(cx).view_only_preset();
+        self.apply_size(preset, window, cx);
+        self.controller
+            .update(cx, |ctrl, cx| ctrl.observe_capture(window, cx));
+    }
+
+    pub(crate) fn apply_size(
+        &mut self,
+        preset: ViewOnlyPreset,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) {
+        let scale = window.scale_factor();
+        // AppKit can round the content rect. Avoid a resize notification loop
+        // and show the measured size in Control if the OS clips the request.
+        if self.size_request != Some((preset, scale)) {
+            self.size_request = Some((preset, scale));
+            let target = preset.logical_size(scale);
+            if window.viewport_size() != target {
+                crate::macos_window::resize_capture(window, target, cx);
+            }
         }
     }
 }

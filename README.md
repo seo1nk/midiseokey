@@ -2,7 +2,7 @@
 
 **Ultra-lightweight, studio-grade MIDI player, recorder, plugin host, and OBS piano visualizer built in Rust + `gpui` 0.3.**
 
-Designed for experienced pianists, live streamers, and video creators who want to perform and record with real instruments (built-in grand piano, SoundFont `.sf2`, macOS AudioUnit v2, VST3) while outputting clean, 120fps+ Falling & Rising visuals to OBS without running a heavy DAW.
+This work-in-progress app plays and records MIDI with a built-in piano and macOS AudioUnit instruments. It includes a SoundFont processor and native VST3 scanner. VST3 playback and native editor hosting are still in development.
 
 ---
 
@@ -21,13 +21,13 @@ Designed for experienced pianists, live streamers, and video creators who want t
   - Hardware MIDI feeds audio, recording and drawing through independent SPSC rings. Audio and recording continue while the UI is busy.
   - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `./recordings/` or **Discard WAL** to delete that session. Unresolved sessions survive subsequent launches.
 - **Broadcast-First `gpui` 0.3 UI & Zero-UI OBS ViewOnly Window (`msk-ui`)**
-  - **Unified Falling & Rising modes** (physical key press duration only; `CC64` sustain never bloats note bars).
+  - **Falling & Rising modes** for SMF playback. Live keys always produce rising bars, including when playing over a falling SMF. Pause and Stop hide the SMF layer. Both windows share a timeline and keep independent projection buffers.
   - **Anti-flicker Sustain Pedal Ambient** (`PedalSmoother`: `180 ms` attack / `520 ms` release):
     - `Dark` mode: subtle Oklch background gradient shift (`ΔL <= 0.035`).
     - `Transparent` mode: `Alpha = 0` upper playfield + `88 px` localized horizon glow above the 88 keys.
     - `ChromaKey` mode: solid green/blue backdrop with spill-suppressed opaque bars (no outer translucent halo).
-  - **0% GPU Idle**: automatically stops scheduling animation frames when paused/static with no moving bars or pedal decay.
-  - **Separated OBS `ViewOnlyWindowView`**: zero UI elements by construction, resolution presets (`1280×720`, `1920×1080`, `1920×360`), `WindowBackgroundAppearance::Transparent`, `titlebar: None`, plus macOS `NSWindow.setHasShadow(false)` and `NSProcessInfo` App Nap protection.
+  - **Idle rendering** stops advancing the visual timeline when playback, live bars and pedal transitions settle.
+  - **ViewOnly output** provides a separate capture window with physical pixel presets, custom dimensions and saved placement. On macOS, a timer drives GPUI when the native display link stops while the window is covered.
 
 ---
 
@@ -72,6 +72,7 @@ cargo run -- --self-test-headless
 # Run out-of-process quarantine plugin scan (prints JSON to stdout)
 cargo run -- --scan-plugin au
 cargo run -- --scan-plugin builtin
+cargo run -- --scan-plugin vst3 "/path/to/Instrument.vst3"
 
 # Run full workspace unit, integration, and zero-allocation RT audio tests
 cargo test --workspace
@@ -81,6 +82,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ---
+
+### VST3 inspection
+
+On macOS and Windows, the scanner loads the native module, enumerates audio classes, queries main audio buses and checks for a native editor. For a bundle containing multiple audio classes, append one of the reported 32-digit hexadecimal class IDs to the command. Vendor logs go to stderr and a successful scan writes a single JSON descriptor to stdout.
+
+The CLI runs plugin code in its own process. The host-side `QuarantineScanner` enforces a timeout and a 4 MiB limit on each output stream. Old cache entries from the filename-based scanner are invalidated.
 
 ## Keyboard Shortcuts (Control Window)
 
@@ -96,9 +103,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## OBS Capture Guide
 
-1. Click **Open ViewOnly** in the top bar (choose `1280×720`, `1920×1080`, or `1920×360` under **OBS Capture & ViewOnly**).
-2. Select **Transparent** (macOS ScreenCaptureKit Window Capture — `NSWindow.setHasShadow(false)` and `NSProcessInfo` App Nap protection are enabled automatically) or **Chroma G / Chroma B** (spill-suppressed fallback for non-alpha capture sources).
-3. Capture the borderless **ViewOnly** window in OBS while freely operating transport, recordings, themes, and FX from the main Control window with zero UI bleed.
+1. Click **Open ViewOnly**. Under **OBS Capture & ViewOnly**, choose `1280×720`, `1920×1080`, or `1920×360`. For a custom size, click **W** or **H**, type a pixel count and press **Enter**. **Esc** cancels the edit.
+2. On macOS, drag the window or enter **X** and **Y** in logical points relative to the display's top-left corner. **Lock** prevents accidental dragging. The app restores the size, display, position and lock state from `~/Library/Application Support/midiseokey/view-only.json`.
+3. Choose **Transparent** for alpha or **Chroma G / Chroma B** for keying. Select the **midiseokey — ViewOnly** window in OBS. Keep it on the active desktop. Other windows may cover it.
+4. Check the measured size and shadow status in Control, then verify the source in OBS. On a 2× Mac, an odd pixel dimension may leave one extra pixel at the right or bottom of the outer window. If the displayed `window` dimensions exceed the Metal content size, crop the padding or use even dimensions.
+
+See the [macOS capture checks](docs/wave4-validation.md) for results and remaining hardware checks.
 
 ---
 

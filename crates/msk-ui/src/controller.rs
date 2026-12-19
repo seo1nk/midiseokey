@@ -10,26 +10,30 @@
 //!   and anti-flicker [`msk_core::PedalSmoother`]
 //! - Multi-window OBS [`crate::ViewOnlyWindowView`] management with macOS shadow & App Nap guards.
 
+use crate::capture::{CaptureSettings, CaptureSize};
 use crate::error::UiError;
-use crate::macos_window::{AppNapGuard, configure_transparent_obs_window};
+use crate::macos_window::{
+    AppNapGuard, configure_borderless_obs_window, configure_transparent_obs_window,
+    set_obs_window_position, start_occlusion_fallback,
+};
 use crate::view_only::ViewOnlyWindowView;
 use async_channel::Receiver;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Task, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowOptions, point, px, size,
+    WindowHandle, WindowOptions, point, px,
 };
 use msk_audio::{
     AudioEngineConfig, AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot,
-    CpalAudioStream,
+    CpalAudioStream, PreparedSmfPlayback,
 };
 use msk_core::{
-    CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, TimestampedMidiEvent,
-    VelocityCurve, VelocityCurvePreset,
+    CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, SmfNoteSpan,
+    TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset,
 };
 pub use msk_midi::recording::RecoveryInfo as CrashRecoveryInfo;
 use msk_midi::{
     AbLoopRange, HardwareMidiFanout, HardwareMidiInput, HeldMidi, LoadedSmf, MidiPortInfo,
-    MidiStateChaseIndex, MonotonicClock, NoteDensityMinimap, VisualMidiReceiver,
+    MonotonicClock, NoteDensityMinimap, SmfNoteIndex, VisualMidiReceiver,
     compute_note_density_minimap, generate_expressive_piano_demo, list_input_ports, load_smf_file,
     recording::{RecordingUpdate, RecordingWorker},
 };
@@ -39,8 +43,7 @@ use msk_plugin::{
 };
 use msk_scene::{
     BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, LiveSyncTiming,
-    LiveVisualDelayQueue, ProjectableNote, Viewport, VisualizerConfig, VisualizerProjector,
-    VisualizerScene, compute_smf_visual_time_us,
+    LiveVisualDelayQueue, VisualizerConfig, compute_smf_visual_time_us,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -128,7 +131,9 @@ pub fn format_offset_ms(offset_ms: f32) -> String {
 }
 
 /// Resolution presets for the separated zero-UI OBS [`ViewOnlyWindowView`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize, serde::Serialize,
+)]
 pub enum ViewOnlyPreset {
     /// 720p (`1280 × 720`).
     #[default]
@@ -137,10 +142,12 @@ pub enum ViewOnlyPreset {
     Fhd1080,
     /// Wide overlay strip (`1920 × 360`).
     Banner1920x360,
+    /// Custom physical pixel width and height.
+    Custom(u16, u16),
 }
 
 impl ViewOnlyPreset {
-    /// Returns `(width, height)` in logical pixels for this preset.
+    /// Returns `(width, height)` in physical pixels for this preset.
     #[inline]
     #[must_use]
     pub const fn dimensions_px(self) -> (f32, f32) {
@@ -148,17 +155,19 @@ impl ViewOnlyPreset {
             Self::Hd720 => (1280.0, 720.0),
             Self::Fhd1080 => (1920.0, 1080.0),
             Self::Banner1920x360 => (1920.0, 360.0),
+            Self::Custom(w, h) => (w as f32, h as f32),
         }
     }
 
     /// Returns a compact human-readable label.
     #[inline]
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> gpui::SharedString {
         match self {
-            Self::Hd720 => "1280×720",
-            Self::Fhd1080 => "1920×1080",
-            Self::Banner1920x360 => "1920×360",
+            Self::Hd720 => "1280×720".into(),
+            Self::Fhd1080 => "1920×1080".into(),
+            Self::Banner1920x360 => "1920×360".into(),
+            Self::Custom(w, h) => format!("{w}×{h}").into(),
         }
     }
 }
@@ -248,6 +257,36 @@ fn submit_pc_event(
     Ok(())
 }
 
+struct IndexedSong {
+    playback: PreparedSmfPlayback,
+    notes: SmfNoteIndex,
+    minimap: NoteDensityMinimap,
+}
+
+impl IndexedSong {
+    fn new(smf: LoadedSmf) -> Result<Self, UiError> {
+        Ok(Self {
+            notes: smf.build_note_index(),
+            minimap: compute_note_density_minimap(
+                &smf.notes,
+                smf.duration_us,
+                MINIMAP_BUCKET_COUNT,
+            )?,
+            playback: PreparedSmfPlayback::from_smf(Arc::new(smf)),
+        })
+    }
+}
+
+/// Borrowed for one paint. Neither window owns the clock or consumes MIDI.
+pub(crate) struct VisualFrame<'a> {
+    pub config: &'a VisualizerConfig,
+    pub song_notes: &'a [SmfNoteSpan],
+    pub song_time: Option<u64>,
+    pub live_notes: &'a [msk_scene::LiveNoteSpan],
+    pub live_time: u64,
+    pub pedal: f32,
+}
+
 /// Central `gpui` application entity coordinating audio, MIDI, recording, visualization, and windows.
 pub struct AppController {
     clock: MonotonicClock,
@@ -270,10 +309,9 @@ pub struct AppController {
     is_recording: bool,
 
     // SMF playback, minimap, speed & A-B loop
-    loaded_smf: Option<Arc<LoadedSmf>>,
+    song: Option<IndexedSong>,
     loaded_smf_name: String,
-    chase_index: Option<MidiStateChaseIndex>,
-    minimap: Option<NoteDensityMinimap>,
+    requested_playing: Option<bool>,
     playback_speed: f64,
     ab_loop_a_us: Option<u64>,
     ab_loop_b_us: Option<u64>,
@@ -283,7 +321,10 @@ pub struct AppController {
     obs_visual_offset_ms: f32,
 
     // Visualizer projection, live visual delay queue & pedal smoother
-    projector: VisualizerProjector,
+    timeline_running: bool,
+    control_interval: Option<Duration>,
+    capture_interval: Option<Duration>,
+    control_scale: f32,
     visualizer_config: VisualizerConfig,
     audio_curve_preset: VelocityCurvePreset,
     visual_curve_preset: VelocityCurvePreset,
@@ -293,19 +334,23 @@ pub struct AppController {
     last_pedal_target: f32,
     hardware_scratch: Vec<TimestampedMidiEvent>,
     ready_visual_scratch: Vec<msk_scene::ScheduledVisualEvent>,
-    projectable_scratch: Vec<ProjectableNote>,
+    visible_notes: Vec<SmfNoteSpan>,
     last_frame_us: u64,
     cached_telemetry: AudioTelemetrySnapshot,
 
     // Instrument & FX rack state
-    available_au_instruments: Vec<PluginDescriptor>,
+    available_au_instruments: Arc<[PluginDescriptor]>,
     selected_instrument: InstrumentSelection,
     reverb_enabled: bool,
     high_pdc_fx_added: bool,
     live_bypass_high_pdc: bool,
 
     // Multi-window OBS ViewOnly & HUD controls
-    view_only_preset: ViewOnlyPreset,
+    capture: CaptureSettings,
+    capture_writer: Option<async_channel::Sender<CaptureSettings>>,
+    capture_size: Option<CaptureSize>,
+    shadow_disabled: bool,
+    opening_view_only: bool,
     view_only_window: Option<WindowHandle<ViewOnlyWindowView>>,
     hud_hidden: bool,
     status_message: String,
@@ -343,11 +388,7 @@ impl AppController {
         // Scan macOS AUv2 instruments (fast component metadata query, no DSP instantiation).
         let available_au_instruments = scan_au_instruments_metadata();
 
-        // Default visualizer projector (will dynamically adapt to actual canvas viewport).
-        let default_viewport = Viewport::new(1280.0, 720.0, DEFAULT_KEYBOARD_HEIGHT_RATIO)?;
-        let visualizer_config = VisualizerConfig::default();
-        let projector = VisualizerProjector::new(default_viewport, visualizer_config.clone())?;
-
+        let (capture, capture_writer) = CaptureSettings::load(cx);
         let now_us = clock.now_us();
 
         let mut controller = Self {
@@ -365,10 +406,9 @@ impl AppController {
             recorder,
             crash_recovery: None,
             is_recording: false,
-            loaded_smf: None,
+            song: None,
             loaded_smf_name: String::from("No MIDI Loaded"),
-            chase_index: None,
-            minimap: None,
+            requested_playing: None,
             playback_speed: 1.0,
             ab_loop_a_us: None,
             ab_loop_b_us: None,
@@ -376,8 +416,11 @@ impl AppController {
             last_song_us: 0,
             manual_av_offset_ms: 0.0,
             obs_visual_offset_ms: 0.0,
-            projector,
-            visualizer_config,
+            timeline_running: false,
+            control_interval: None,
+            capture_interval: None,
+            control_scale: 1.0,
+            visualizer_config: VisualizerConfig::default(),
             audio_curve_preset: VelocityCurvePreset::Linear,
             visual_curve_preset: VelocityCurvePreset::Linear,
             delay_queue: LiveVisualDelayQueue::default(),
@@ -386,15 +429,19 @@ impl AppController {
             last_pedal_target: 0.0,
             hardware_scratch: Vec::with_capacity(256),
             ready_visual_scratch: Vec::with_capacity(256),
-            projectable_scratch: Vec::with_capacity(512),
+            visible_notes: Vec::with_capacity(512),
             last_frame_us: now_us,
             cached_telemetry,
-            available_au_instruments,
+            available_au_instruments: available_au_instruments.into(),
             selected_instrument: InstrumentSelection::BuiltInPiano,
             reverb_enabled: online,
             high_pdc_fx_added: false,
             live_bypass_high_pdc: false,
-            view_only_preset: ViewOnlyPreset::Hd720,
+            capture,
+            capture_writer,
+            capture_size: None,
+            shadow_disabled: false,
+            opening_view_only: false,
             view_only_window: None,
             hud_hidden: false,
             status_message: String::new(),
@@ -411,6 +458,7 @@ impl AppController {
             controller.audio_device_name.clone()
         };
         let entity = cx.new(move |cx| {
+            cx.observe_self(Self::wake_timeline).detach();
             controller
                 ._background_tasks
                 .push(spawn_recording_task(updates, cx));
@@ -425,6 +473,7 @@ impl AppController {
             {
                 controller.status_message = err.to_string();
             }
+            cx.notify();
             controller
         });
 
@@ -467,38 +516,78 @@ impl AppController {
         true
     }
 
-    /// Returns whether any visual animation is currently active.
-    ///
-    /// When this returns `false`, `PianoVisualizerElement` does NOT request further animation
-    /// frames, keeping GPU usage at **0% idle** until user input or incoming MIDI wakes the view.
-    #[must_use]
-    pub fn needs_animation(&self) -> bool {
-        let snap = self.telemetry();
-        if snap.is_playing {
-            return true;
-        }
-        if !self.delay_queue.is_empty() {
-            return true;
-        }
-        if !self.live_tracker.spans().is_empty() {
-            return true;
-        }
-        if (self.pedal_smoother.value() - self.last_pedal_target).abs() > 0.002 {
-            return true;
-        }
-        false
+    pub(crate) fn observe_control_display(&mut self, window: &gpui::Window, cx: &App) {
+        self.control_interval = window.refresh_interval(cx);
+        self.control_scale = window.scale_factor();
     }
 
-    /// Advances visual timing, drains delayed live MIDI events, updates the anti-flicker
-    /// [`PedalSmoother`], and projects a fresh [`VisualizerScene`] for `viewport`.
-    pub fn advance_and_project(&mut self, viewport: Viewport, out: &mut VisualizerScene) {
-        self.drain_hardware_midi_ring();
+    // Both windows read the same MIDI/CC64 state. Prioritize the capture
+    // display's expected presentation time while broadcasting.
+    fn presentation_lead_us(&self) -> u64 {
+        self.capture_interval
+            .or(self.control_interval)
+            .filter(|interval| !interval.is_zero())
+            .map_or(8_333, |interval| interval.as_micros() as u64)
+    }
 
+    /// Requested state for the transport controls until the audio engine acknowledges it.
+    #[must_use]
+    pub fn playing_requested(&self) -> bool {
+        self.requested_playing
+            .unwrap_or(self.cached_telemetry.is_playing)
+    }
+
+    /// Pending commands keep the timeline awake even before the first playing block.
+    #[must_use]
+    pub fn needs_animation(&self) -> bool {
+        self.requested_playing.is_some()
+            || self.cached_telemetry.is_playing
+            || !self.delay_queue.is_empty()
+            || !self.live_tracker.spans().is_empty()
+            || (self.pedal_smoother.value() - self.last_pedal_target).abs() > 0.002
+    }
+
+    // The two display links may run at different refresh rates or stop independently.
+    // Sample one timeline at up to 240 Hz and let GPUI coalesce dirty views at VSync.
+    fn wake_timeline(&mut self, cx: &mut Context<Self>) {
+        if self.timeline_running || !self.needs_animation() {
+            return;
+        }
+        self.advance_timeline();
+        self.timeline_running = self.needs_animation();
+        if !self.timeline_running {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_micros(4_167))
+                    .await;
+                let active = this.update(cx, |controller, cx| {
+                    controller.advance_timeline();
+                    controller.timeline_running = controller.needs_animation();
+                    cx.notify();
+                    controller.timeline_running
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn advance_timeline(&mut self) {
         let now_us = self.clock.now_us();
         let dt_sec = ((now_us.saturating_sub(self.last_frame_us)) as f32 * 1e-6).clamp(0.0, 0.1);
         self.last_frame_us = now_us;
 
         let telemetry = self.telemetry();
+        if let Some((handle, _)) = &self.audio
+            && handle.commands_applied(&telemetry)
+        {
+            self.requested_playing = None;
+        }
         self.cached_telemetry = telemetry;
         self.refresh_app_nap_guard();
 
@@ -514,100 +603,53 @@ impl AppController {
         let prune_cutoff = now_us.saturating_sub(span_us.saturating_add(50_000));
         self.live_tracker.prune_before(prune_cutoff);
 
-        // Compute current SMF visual timestamp (compensated for audio latency + manual offset).
-        let smf_visual_us = if telemetry.is_playing {
-            let manual_offset_us = (f64::from(self.manual_av_offset_ms) * 1_000.0).round() as i64;
-            let computed = compute_smf_visual_time_us(
-                telemetry.anchor_song_us,
-                telemetry.callback_anchor_us,
-                now_us,
-                telemetry.playback_speed,
-                telemetry.total_output_latency_us(),
-                manual_offset_us,
-            );
-            self.last_song_us = computed;
-            computed
-        } else {
+        let mut cc64 = self.live_tracker.sustain_cc64();
+        self.visible_notes.clear();
+        if self.requested_playing.is_none() {
             self.last_song_us = telemetry.song_position_us;
-            telemetry.song_position_us
-        };
-
-        // Determine raw CC64 sustain target from both live input and SMF chase timeline.
-        let mut raw_cc64 = self.live_tracker.sustain_cc64();
-        if let Some(ref chase) = self.chase_index
-            && (telemetry.is_playing || self.last_song_us > 0)
-        {
-            let chased = chase.state_at(smf_visual_us);
-            let smf_cc64 = chased.sustain_cc64.iter().flatten().copied().max().unwrap_or(0);
-            raw_cc64 = raw_cc64.max(smf_cc64);
-        }
-        self.last_pedal_target = f32::from(raw_cc64.min(127)) / 127.0;
-        let pedal_smoothed = self.pedal_smoother.update_cc64(raw_cc64, dt_sec);
-
-        // Update projector viewport if window size changed.
-        if (self.projector.layout().viewport_width() - viewport.width).abs() > 0.5
-            || (self.projector.layout().keyboard_top_y() - viewport.keyboard_top_y()).abs() > 0.5
-        {
-            let _ = self.projector.set_viewport(viewport);
-        }
-
-        // Merge SMF notes (when loaded) and live notes onto a unified reference timeline `t_ref`.
-        // Shifting live note spans by `(t_ref - now_us)` preserves exact bar lengths and hit times
-        // even when playing live over an SMF track!
-        let use_smf_timeline = self.loaded_smf.is_some()
-            && (telemetry.is_playing
-                || self.visualizer_config.flow_mode == FlowMode::Falling
-                || self.live_tracker.spans().is_empty());
-
-        let t_ref = if use_smf_timeline {
-            smf_visual_us
-        } else {
-            now_us
-        };
-
-        self.projectable_scratch.clear();
-        if use_smf_timeline
-            && let Some(ref smf) = self.loaded_smf
-        {
-            let win_lo = t_ref.saturating_sub(span_us.saturating_add(100_000));
-            let win_hi = t_ref.saturating_add(span_us.saturating_add(100_000));
-            for &note in &smf.notes {
-                if note.end_us >= win_lo && note.start_us <= win_hi {
-                    self.projectable_scratch.push(ProjectableNote::from(note));
-                }
+            if telemetry.is_playing
+                && let Some(song) = &self.song
+            {
+                self.last_song_us = compute_smf_visual_time_us(
+                    telemetry.anchor_song_us,
+                    telemetry.callback_anchor_us,
+                    now_us.saturating_add(self.presentation_lead_us()),
+                    telemetry.playback_speed,
+                    telemetry.total_output_latency_us(),
+                    (f64::from(self.manual_av_offset_ms) * 1_000.0).round() as i64,
+                );
+                let t = self.last_song_us;
+                let (lo, hi) = match self.visualizer_config.flow_mode {
+                    FlowMode::Rising => (t.saturating_sub(span_us), t),
+                    FlowMode::Falling => (t, t.saturating_add(span_us)),
+                };
+                song.notes
+                    .query_overlapping_into(lo, hi, &mut self.visible_notes);
+                cc64 = cc64.max(song.playback.chase_index.sustain_cc64_at(t));
             }
         }
-
-        for &live in self.live_tracker.spans() {
-            let age_start = now_us.saturating_sub(live.start_us);
-            let mapped_start = t_ref.saturating_sub(age_start);
-            let mapped_end = live.end_us.map(|e| {
-                let age_end = now_us.saturating_sub(e);
-                t_ref.saturating_sub(age_end).max(mapped_start)
-            });
-            self.projectable_scratch.push(ProjectableNote {
-                start_us: mapped_start,
-                end_us: mapped_end,
-                track_index: 0,
-                channel: live.channel,
-                pitch: live.pitch,
-                velocity_norm: live.velocity_norm,
-            });
-        }
-
-        self.projector.project_iter_into(
-            self.projectable_scratch.iter().copied(),
-            t_ref,
-            pedal_smoothed,
-            out,
-        );
+        self.last_pedal_target = f32::from(cc64) / 127.0;
+        self.pedal_smoother.update_cc64(cc64, dt_sec);
     }
 
-    /// Refreshes transport telemetry. Persistence runs independently of GPUI.
+    pub(crate) fn visual_frame(&self) -> VisualFrame<'_> {
+        VisualFrame {
+            config: &self.visualizer_config,
+            song_notes: &self.visible_notes,
+            song_time: (self.requested_playing.is_none() && self.cached_telemetry.is_playing)
+                .then_some(self.last_song_us),
+            live_notes: self.live_tracker.spans(),
+            live_time: self.last_frame_us,
+            pedal: self.pedal_smoother.value(),
+        }
+    }
+
+    /// Refreshes transport telemetry while the visual clock is asleep.
     pub fn run_maintenance(&mut self) {
-        // Keep telemetry snapshot fresh when playback ends naturally.
-        self.cached_telemetry = self.telemetry();
-        self.refresh_app_nap_guard();
+        if !self.timeline_running {
+            self.cached_telemetry = self.telemetry();
+            self.refresh_app_nap_guard();
+        }
     }
 
     /// Consumes only the drawing branch. Audio and recording have their own receivers.
@@ -622,6 +664,7 @@ impl AppController {
         if overflow {
             self.delay_queue.clear();
             self.live_tracker.clear();
+            self.last_pedal_target = 0.0;
             self.visual_held = HeldMidi::default();
             self.status_message = "MIDI drawing queue overflow".into();
             batch.clear();
@@ -656,10 +699,16 @@ impl AppController {
             snap.buffer_frames,
             snap.driver_out_latency_frames,
             snap.effective_pdc_samples,
-            8_333,
+            self.presentation_lead_us(),
             self.obs_visual_offset_ms,
         ) {
-            let _ = self.delay_queue.push(event, &timing);
+            if self.delay_queue.push(event, &timing).is_err() {
+                // A dropped release must not leave a permanently highlighted key.
+                self.delay_queue.clear();
+                self.live_tracker.clear();
+                self.last_pedal_target = 0.0;
+                self.status_message = "Live visual queue overflow".into();
+            }
         }
     }
 
@@ -737,7 +786,7 @@ impl AppController {
 
     fn load_demo_song_internal(&mut self) -> Result<(), UiError> {
         let smf = generate_expressive_piano_demo()?;
-        self.install_loaded_smf(smf, "Demo: Nocturne in F".to_owned())
+        self.install_loaded_smf(IndexedSong::new(smf)?, "Demo: Nocturne in F".to_owned())
     }
 
     /// Reads and parses a Standard MIDI File off the GPUI main thread.
@@ -747,7 +796,7 @@ impl AppController {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let load = cx.background_spawn(async move { load_smf_file(path) });
+        let load = cx.background_spawn(async move { IndexedSong::new(load_smf_file(path)?) });
         cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |controller, cx| {
@@ -767,38 +816,28 @@ impl AppController {
         .detach();
     }
 
-    fn install_loaded_smf(&mut self, smf: LoadedSmf, name: String) -> Result<(), UiError> {
-        let arc_smf = Arc::new(smf);
-        let chase = MidiStateChaseIndex::from_smf(&arc_smf);
-        let minimap = compute_note_density_minimap(
-            &arc_smf.notes,
-            arc_smf.duration_us,
-            MINIMAP_BUCKET_COUNT,
-        )?;
+    fn install_loaded_smf(&mut self, song: IndexedSong, name: String) -> Result<(), UiError> {
         if let Some((handle, _)) = &mut self.audio {
-            handle.load_smf(Arc::clone(&arc_smf))?;
+            handle.load_prepared_smf(song.playback.clone())?;
+            self.requested_playing = Some(false);
         }
-        self.loaded_smf = Some(arc_smf);
+        self.song = Some(song);
+        self.visible_notes.clear();
         self.loaded_smf_name = name;
-        self.chase_index = Some(chase);
-        self.minimap = Some(minimap);
         self.ab_loop_a_us = None;
         self.ab_loop_b_us = None;
         self.ab_loop_enabled = false;
         self.last_song_us = 0;
-        self.pedal_smoother.reset();
         Ok(())
     }
 
     /// Toggles SMF Play / Pause.
     pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
-        let currently_playing = self.telemetry().is_playing;
-        let next = !currently_playing;
+        let next = !self.playing_requested();
         let rewind = next
-            && self
-                .loaded_smf
-                .as_ref()
-                .is_some_and(|smf| self.last_song_us >= smf.duration_us.saturating_sub(50_000));
+            && self.song.as_ref().is_some_and(|song| {
+                self.last_song_us >= song.playback.smf.duration_us.saturating_sub(50_000)
+            });
         if !self.send_audio(cx, |handle| {
             if rewind {
                 handle.rewind_and_set_playing(next)
@@ -811,7 +850,7 @@ impl AppController {
         if rewind {
             self.last_song_us = 0;
         }
-        self.cached_telemetry.is_playing = next;
+        self.requested_playing = Some(next);
         self.refresh_app_nap_guard();
         self.status_message = if next {
             format!(
@@ -829,9 +868,8 @@ impl AppController {
         if !self.send_audio(cx, |handle| handle.rewind_and_set_playing(false)) {
             return;
         }
-        self.cached_telemetry.is_playing = false;
+        self.requested_playing = Some(false);
         self.last_song_us = 0;
-        self.pedal_smoother.reset();
         self.refresh_app_nap_guard();
         self.status_message = String::from("Stopped — Playhead reset to 0:00");
         cx.notify();
@@ -848,7 +886,8 @@ impl AppController {
         self.delay_queue.clear();
         self.pc_held = HeldMidi::default();
         self.pedal_smoother.reset();
-        self.cached_telemetry.is_playing = false;
+        self.last_pedal_target = 0.0;
+        self.requested_playing = Some(false);
         self.refresh_app_nap_guard();
         self.status_message = String::from("PANIC — All voices silenced");
         cx.notify();
@@ -856,11 +895,12 @@ impl AppController {
 
     /// Seeks to normalized song position `ratio` in `[0.0, 1.0]` with click-free MIDI State Chase.
     pub fn seek_to_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
-        let Some(ref smf) = self.loaded_smf else {
+        let Some(ref song) = self.song else {
             return;
         };
         let clamped = ratio.clamp(0.0, 1.0);
-        let target_us = ((smf.duration_us as f64) * f64::from(clamped)).round() as u64;
+        let target_us =
+            ((song.playback.smf.duration_us as f64) * f64::from(clamped)).round() as u64;
         self.seek_to_us(target_us, cx);
     }
 
@@ -870,12 +910,7 @@ impl AppController {
             return;
         }
         self.last_song_us = target_us;
-        if let Some(ref chase) = self.chase_index {
-            let state = chase.state_at(target_us);
-            let sustain_norm = state.max_sustain_norm();
-            self.pedal_smoother.snap_to(sustain_norm);
-            self.last_pedal_target = sustain_norm;
-        }
+        self.requested_playing = Some(self.playing_requested());
         self.status_message = format!("Seek (MIDI State Chase) → {}", format_time_us(target_us));
         cx.notify();
     }
@@ -1185,7 +1220,7 @@ impl AppController {
 
     /// Re-scans installed macOS AudioUnit v2 instruments.
     pub fn scan_au_instruments(&mut self, cx: &mut Context<Self>) {
-        self.available_au_instruments = scan_au_instruments_metadata();
+        self.available_au_instruments = scan_au_instruments_metadata().into();
         self.status_message = format!(
             "Scanned {} AUv2 instrument(s)",
             self.available_au_instruments.len()
@@ -1331,7 +1366,6 @@ impl AppController {
         }
         self.audio_curve_preset = preset;
         self.visualizer_config.velocity_curves.audio = curve;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = format!("Audio Velocity Curve: {preset:?}");
         cx.notify();
     }
@@ -1341,7 +1375,6 @@ impl AppController {
         self.visual_curve_preset = preset;
         self.visualizer_config.velocity_curves.visual = VelocityCurve::from_preset(preset);
         self.visualizer_config.velocity_curves.link_visual_to_audio = false;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = format!("Visual Velocity Curve: {preset:?}");
         cx.notify();
     }
@@ -1350,7 +1383,6 @@ impl AppController {
     pub fn toggle_link_visual_to_audio(&mut self, cx: &mut Context<Self>) {
         let linked = !self.visualizer_config.velocity_curves.link_visual_to_audio;
         self.visualizer_config.velocity_curves.link_visual_to_audio = linked;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = if linked {
             String::from("Visual curve linked to Audio curve")
         } else {
@@ -1362,7 +1394,6 @@ impl AppController {
     /// Switches note flow direction (`Falling` / `Rising`) seamlessly during playback.
     pub fn set_flow_mode(&mut self, mode: FlowMode, cx: &mut Context<Self>) {
         self.visualizer_config.flow_mode = mode;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = format!("Flow Mode: {mode:?}");
         cx.notify();
     }
@@ -1370,7 +1401,6 @@ impl AppController {
     /// Switches note coloring mode (`Velocity` / `Track`).
     pub fn set_coloring_mode(&mut self, mode: ColoringMode, cx: &mut Context<Self>) {
         self.visualizer_config.coloring_mode = mode;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = format!("Coloring: {mode:?}");
         cx.notify();
     }
@@ -1378,7 +1408,6 @@ impl AppController {
     /// Switches between the 4 Oklch color themes.
     pub fn set_theme(&mut self, theme_id: ColorThemeId, cx: &mut Context<Self>) {
         self.visualizer_config.theme_id = theme_id;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = format!("Theme: {theme_id:?}");
         cx.notify();
     }
@@ -1386,7 +1415,6 @@ impl AppController {
     /// Switches background rendering mode (`Dark`, `Transparent`, or `ChromaKey`).
     pub fn set_background_mode(&mut self, mode: BackgroundMode, cx: &mut Context<Self>) {
         self.visualizer_config.background_mode = mode;
-        let _ = self.projector.set_config(self.visualizer_config.clone());
         self.status_message = match mode {
             BackgroundMode::Dark => String::from("Background: Dark (Oklch pedal ambient)"),
             BackgroundMode::Transparent => {
@@ -1400,40 +1428,125 @@ impl AppController {
         cx.notify();
     }
 
-    /// Selects the ViewOnly window resolution preset and resizes the ViewOnly window if open.
-    pub fn set_view_only_preset(&mut self, preset: ViewOnlyPreset, cx: &mut Context<Self>) {
-        self.view_only_preset = preset;
-        let (w, h) = preset.dimensions_px();
-        if let Some(handle) = self.view_only_window {
-            let _ = handle.update(cx, |_, window, _| {
-                window.resize(size(px(w), px(h)));
-            });
+    fn save_capture(&self) {
+        if let Some(writer) = &self.capture_writer {
+            let _ = writer.force_send(self.capture.clone());
         }
-        self.status_message = format!("ViewOnly preset: {}", preset.label());
+    }
+
+    /// Selects a physical output resolution and updates an open capture window.
+    pub fn set_view_only_preset(&mut self, preset: ViewOnlyPreset, cx: &mut Context<Self>) {
+        if !preset.valid() {
+            self.status_message = "Use 1–16384 pixels per side".into();
+            cx.notify();
+            return;
+        }
+        self.capture.preset = preset;
+        self.save_capture();
+        if let Some(handle) = self.view_only_window {
+            let _ = handle.update(cx, |view, window, cx| view.apply_size(preset, window, cx));
+        }
+        self.status_message = format!("ViewOnly target: {} px", preset.label());
         cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn capture_locked(&self) -> bool {
+        self.capture.locked
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn toggle_capture_lock(&mut self, cx: &mut Context<Self>) {
+        self.capture.locked = !self.capture.locked;
+        self.save_capture();
+        if let Some(handle) = self.view_only_window {
+            crate::macos_window::lock_capture_position(handle, self.capture.locked, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn capture_origin(&self) -> [f32; 2] {
+        self.capture.origin
+    }
+
+    pub(crate) fn set_capture_origin(&mut self, origin: [f32; 2], cx: &mut Context<Self>) {
+        self.capture.origin = origin;
+        self.save_capture();
+        if let Some(handle) = self.view_only_window {
+            set_obs_window_position(handle, point(px(origin[0]), px(origin[1])), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn observe_capture(&mut self, window: &gpui::Window, cx: &mut Context<Self>) {
+        if self.view_only_window.is_none() {
+            return;
+        }
+        self.capture_interval = window.refresh_interval(cx);
+        let moved = self.capture.record_position(window, cx);
+        if moved {
+            self.save_capture();
+        }
+        let size = CaptureSize::measure(window);
+        if moved || self.capture_size != Some(size) {
+            self.capture_size = Some(size);
+            cx.notify();
+        }
+    }
+
+    /// Observed physical content and shadow configuration for the active capture window.
+    #[must_use]
+    pub fn capture_status(&self) -> Option<String> {
+        self.view_only_window?;
+        let size = self
+            .capture_size
+            .map_or_else(|| "Measuring…".into(), |s| s.label(self.capture.preset));
+        let mode = match self.visualizer_config.background_mode {
+            BackgroundMode::Dark => "Dark",
+            BackgroundMode::Transparent => "Transparent",
+            BackgroundMode::ChromaKey { .. } => "Chroma",
+        };
+        let shadow = if self.shadow_disabled {
+            "shadow off"
+        } else {
+            "shadow unverified"
+        };
+        Some(format!("{mode} · {size} · {shadow}"))
     }
 
     /// Opens or closes the separated zero-UI OBS [`ViewOnlyWindowView`].
     pub fn toggle_view_only_window(&mut self, cx: &mut Context<Self>) {
+        if self.opening_view_only {
+            return;
+        }
         if let Some(handle) = self.view_only_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-            self.refresh_app_nap_guard();
-            self.status_message = String::from("ViewOnly OBS window closed");
-            cx.notify();
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            self.clear_view_only_window_ref(cx);
             return;
         }
 
-        let (w, h) = self.view_only_preset.dimensions_px();
-        let controller_entity = cx.entity();
-        let bounds = Bounds::new(point(px(120.0), px(120.0)), size(px(w), px(h)));
+        self.opening_view_only = true;
+        let display = self.capture.display.as_deref().and_then(|id| {
+            cx.displays()
+                .into_iter()
+                .find(|d| d.uuid().is_ok_and(|uuid| uuid.to_string() == id))
+        });
+        let [x, y] = if display.is_none() && self.capture.display.is_some() {
+            CaptureSettings::default().origin
+        } else {
+            self.capture.origin
+        };
+        let origin = point(px(x), px(y));
+        let controller = cx.entity();
+        // Use the main window's scale until GPUI creates the actual target window.
+        let bounds = Bounds::new(origin, self.capture.preset.logical_size(self.control_scale));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id: display.map(|d| d.id()),
             titlebar: None,
             focus: false,
             show: true,
-            is_movable: true,
+            is_movable: !self.capture.locked,
             is_resizable: false,
             is_minimizable: false,
             inactive_frame_interval: None,
@@ -1441,25 +1554,37 @@ impl AppController {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-
         let opening = cx.open_window(options, move |window, cx| {
-            // Apply macOS NSWindow.setHasShadow(false) so OBS ScreenCaptureKit has zero dark halo.
-            let _ = configure_transparent_obs_window(window);
-            cx.new(|cx| ViewOnlyWindowView::new(controller_entity.clone(), window, cx))
+            window.set_window_title("midiseokey — ViewOnly");
+            cx.new(|cx| ViewOnlyWindowView::new(controller, window, cx))
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(handle) = opening.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.view_only_window = Some(handle);
-                    this.refresh_app_nap_guard();
-                    this.status_message = format!(
-                        "ViewOnly OBS window opened ({}, Transparent, No Shadow)",
-                        this.view_only_preset.label()
-                    );
-                    cx.notify();
-                });
-            }
+            let result = opening.await;
+            let _ = this.update(cx, |this, cx| {
+                this.opening_view_only = false;
+                match result {
+                    Ok(handle) => {
+                        this.view_only_window = Some(handle);
+                        this.refresh_app_nap_guard();
+                        configure_borderless_obs_window(handle, cx);
+                        let preset = this.capture.preset;
+                        this.shadow_disabled = handle
+                            .update(cx, |view, window, cx| {
+                                view.apply_size(preset, window, cx);
+                                this.capture_interval = window.refresh_interval(cx);
+                                this.capture_size = Some(CaptureSize::measure(window));
+                                configure_transparent_obs_window(window)
+                            })
+                            .unwrap_or(false);
+                        set_obs_window_position(handle, origin, cx);
+                        start_occlusion_fallback(handle, cx);
+                        this.status_message = "ViewOnly open · verify capture in OBS".into();
+                    }
+                    Err(err) => this.status_message = format!("ViewOnly open failed: {err}"),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1467,7 +1592,10 @@ impl AppController {
     /// Clears the ViewOnly handle if the user closed the ViewOnly window externally.
     pub fn clear_view_only_window_ref(&mut self, cx: &mut Context<Self>) {
         self.view_only_window = None;
+        self.capture_size = None;
+        self.capture_interval = None;
         self.refresh_app_nap_guard();
+        self.status_message = "ViewOnly closed".into();
         cx.notify();
     }
 
@@ -1479,7 +1607,7 @@ impl AppController {
 
     fn refresh_app_nap_guard(&mut self) {
         let should_guard =
-            self.view_only_window.is_some() || self.cached_telemetry.is_playing || self.is_recording;
+            self.view_only_window.is_some() || self.playing_requested() || self.is_recording;
         if should_guard && self._app_nap_guard.is_none() {
             self._app_nap_guard = Some(AppNapGuard::acquire(
                 "midiseokey real-time audio and OBS ViewOnly rendering",
@@ -1524,24 +1652,19 @@ impl AppController {
     /// Returns the total duration of the loaded SMF in microseconds (`0` if none).
     #[must_use]
     pub fn song_duration_us(&self) -> u64 {
-        self.loaded_smf.as_ref().map_or(0, |s| s.duration_us)
+        self.song.as_ref().map_or(0, |s| s.playback.smf.duration_us)
     }
 
     /// Returns the current song playhead position in microseconds.
     #[must_use]
     pub fn current_song_us(&self) -> u64 {
-        let snap = self.telemetry();
-        if snap.is_playing {
-            self.last_song_us
-        } else {
-            snap.song_position_us
-        }
+        self.last_song_us
     }
 
     /// Returns the precomputed seek-bar [`NoteDensityMinimap`], if an SMF is loaded.
     #[must_use]
     pub fn minimap(&self) -> Option<&NoteDensityMinimap> {
-        self.minimap.as_ref()
+        self.song.as_ref().map(|song| &song.minimap)
     }
 
     /// Returns current SMF playback speed multiplier.
@@ -1624,7 +1747,7 @@ impl AppController {
 
     /// Returns scanned macOS AUv2 instruments.
     #[must_use]
-    pub fn available_au_instruments(&self) -> &[PluginDescriptor] {
+    pub fn available_au_instruments(&self) -> &Arc<[PluginDescriptor]> {
         &self.available_au_instruments
     }
 
@@ -1655,7 +1778,7 @@ impl AppController {
     /// Returns the active ViewOnly resolution preset.
     #[must_use]
     pub const fn view_only_preset(&self) -> ViewOnlyPreset {
-        self.view_only_preset
+        self.capture.preset
     }
 
     /// Returns `true` if the separated ViewOnly window is currently open.

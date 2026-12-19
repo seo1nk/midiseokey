@@ -6,52 +6,82 @@
 //!   or ChromaKey spill-suppressed solid backdrop
 //! - Rounded note bars with velocity-linked vertical gradient & analytical box-shadow glow
 //! - Accurate 88-key (`A0`..=`C8`) white & black piano keyboard with active hit highlights
-//! - Automatic **0% GPU idle** frame scheduling: only calls `window.request_animation_frame()`
-//!   when [`AppController::needs_animation`] is `true`.
+//! - Window-local projection buffers fed by the shared controller timeline.
 
-use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO};
+use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO, VisualFrame};
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, ColorSpace, Corners, Edges, Entity, Hsla, IntoElement,
     Pixels, Rgba as GpuiRgba, Styled, Window, canvas, fill, linear_color_stop, linear_gradient,
     point, px, quad, size, transparent_black,
 };
 use msk_core::{ColorTheme, Rgba};
-use msk_scene::{BackgroundVisual, Viewport, VisualizerScene};
+use msk_scene::{
+    BackgroundVisual, ProjectableNote, SceneError, Viewport, VisualizerProjector, VisualizerScene,
+};
+
+struct WindowProjection {
+    projector: VisualizerProjector,
+    scene: VisualizerScene,
+}
+
+impl WindowProjection {
+    fn update(
+        slot: &mut Option<Self>,
+        viewport: Viewport,
+        frame: VisualFrame<'_>,
+    ) -> Result<(), SceneError> {
+        let surface = match slot {
+            Some(surface) => surface,
+            None => slot.insert(Self {
+                projector: VisualizerProjector::new(viewport, frame.config.clone())?,
+                scene: VisualizerScene::with_capacity(viewport, 160),
+            }),
+        };
+        if surface.scene.viewport != viewport {
+            surface.projector.set_viewport(viewport)?;
+        }
+        if surface.projector.config() != frame.config {
+            surface.projector.set_config(frame.config.clone())?;
+        }
+        surface.projector.project_layered_into(
+            frame.song_notes.iter().copied().map(ProjectableNote::from),
+            frame.song_time,
+            frame.live_notes.iter().copied().map(ProjectableNote::from),
+            frame.live_time,
+            frame.pedal,
+            &mut surface.scene,
+        );
+        Ok(())
+    }
+}
 
 /// Creates a full-size GPU-batched piano visualizer element bound to `controller`.
 pub fn piano_visualizer_element(controller: Entity<AppController>) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-            let width = f32::from(bounds.size.width).max(1.0);
-            let height = f32::from(bounds.size.height).max(1.0);
-            let viewport = Viewport::new(width, height, DEFAULT_KEYBOARD_HEIGHT_RATIO)
-                .unwrap_or(Viewport {
-                    width,
-                    height,
-                    keyboard_height_ratio: DEFAULT_KEYBOARD_HEIGHT_RATIO,
-                });
-
-            let mut scene = VisualizerScene::with_capacity(viewport, 160);
-            let (theme_key_border, animate) = controller.update(cx, |ctrl, _cx| {
-                ctrl.advance_and_project(viewport, &mut scene);
-                let border = ColorTheme::from_id(ctrl.visualizer_config().theme_id).key_border;
-                let animate = ctrl.needs_animation();
-                (border, animate)
-            });
-
-            // Zero-idle GPU policy: request the next VSync frame ONLY while notes, playback,
-            // delayed live events, or sustain pedal decay are actively changing.
-            if animate {
-                window.request_animation_frame();
-            }
-
-            (scene, theme_key_border)
+            let viewport = Viewport::new(
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                DEFAULT_KEYBOARD_HEIGHT_RATIO,
+            )
+            .ok()?;
+            // GPUI keeps this entity with the element in this window across frames.
+            let projection = window.use_state(cx, |_, _| None);
+            let border = projection.update(cx, |slot, cx| {
+                let frame = controller.read(cx).visual_frame();
+                let border = ColorTheme::from_id(frame.config.theme_id).key_border;
+                WindowProjection::update(slot, viewport, frame)
+                    .ok()
+                    .map(|()| border)
+            })?;
+            Some((projection, border))
         },
-        move |bounds: Bounds<Pixels>,
-              (scene, key_border): (VisualizerScene, Rgba),
-              window: &mut Window,
-              _cx: &mut App| {
-            paint_visualizer_scene(bounds, &scene, key_border, window);
+        move |bounds, state, window, cx| {
+            if let Some((projection, key_border)) = state
+                && let Some(surface) = projection.read(cx)
+            {
+                paint_visualizer_scene(bounds, &surface.scene, key_border, window);
+            }
         },
     )
     .size_full()
@@ -221,7 +251,7 @@ pub fn paint_visualizer_scene(
             linear_gradient(
                 180.0,
                 linear_color_stop(fill_hsla, 0.0),
-                linear_color_stop(fill_hsla.opacity(0.92), 1.0),
+                linear_color_stop(pressed_white_bottom(fill_hsla, spill_suppressed), 1.0),
             )
         } else {
             let bottom_tint = Hsla::from(GpuiRgba {
@@ -343,4 +373,64 @@ fn premul_to_straight_hsla(c: Rgba) -> Hsla {
         b: (c.b / a).clamp(0.0, 1.0),
         a,
     })
+}
+
+fn pressed_white_bottom(fill: Hsla, chroma_key: bool) -> Hsla {
+    if chroma_key { fill } else { fill.opacity(0.92) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use msk_scene::{LiveNoteSpan, VisualizerConfig};
+
+    #[test]
+    fn chroma_key_keeps_pressed_white_key_opaque() {
+        let fill = rgba_to_hsla(Rgba::new(0.4, 0.6, 0.9, 1.0));
+        assert_eq!(pressed_white_bottom(fill, true).a, 1.0);
+        assert_eq!(pressed_white_bottom(fill, false).a, 0.92);
+    }
+
+    #[test]
+    fn two_windows_reuse_independent_layouts_and_read_the_same_live_frame() -> Result<(), SceneError>
+    {
+        let config = VisualizerConfig::default();
+        let live = [LiveNoteSpan {
+            start_us: 100,
+            end_us: None,
+            physical_start_us: 100,
+            physical_end_us: None,
+            channel: 0,
+            pitch: 60,
+            velocity_norm: 0.5,
+        }];
+        let frame = || VisualFrame {
+            config: &config,
+            song_notes: &[],
+            song_time: None,
+            live_notes: &live,
+            live_time: 500_100,
+            pedal: 0.6,
+        };
+        let wide = Viewport::new(1920.0, 360.0, 0.2)?;
+        let tall = Viewport::new(960.0, 720.0, 0.2)?;
+        let (mut control, mut obs) = (None, None);
+        WindowProjection::update(&mut control, tall, frame())?;
+        let ptr = control.as_ref().map(|c| c.scene.note_bars.as_ptr());
+        WindowProjection::update(&mut obs, wide, frame())?;
+        WindowProjection::update(&mut control, tall, frame())?;
+        assert!(control.is_some() && obs.is_some());
+        if let (Some(c), Some(o)) = (control, obs) {
+            assert_eq!(ptr, Some(c.scene.note_bars.as_ptr()));
+            assert_eq!(c.scene.viewport, tall);
+            assert_eq!(o.scene.viewport, wide);
+            assert_eq!(c.scene.pedal_smoothed, o.scene.pedal_smoothed);
+            assert_eq!(c.scene.visual_time_us, o.scene.visual_time_us);
+            assert_eq!(
+                c.scene.note_bars[0].rect.height,
+                2.0 * o.scene.note_bars[0].rect.height
+            );
+        }
+        Ok(())
+    }
 }

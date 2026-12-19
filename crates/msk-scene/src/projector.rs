@@ -463,7 +463,9 @@ impl VisualizerProjector {
         pedal_smoothed: f32,
         out: &mut VisualizerScene,
     ) {
-        self.project_iter_into(
+        self.project_layered_into(
+            core::iter::empty(),
+            None,
             notes.iter().copied().map(ProjectableNote::from),
             visual_time_us,
             pedal_smoothed,
@@ -481,6 +483,31 @@ impl VisualizerProjector {
     ) where
         I: IntoIterator<Item = ProjectableNote>,
     {
+        self.project_layered_into(
+            notes,
+            Some(visual_time_us),
+            core::iter::empty(),
+            visual_time_us,
+            pedal_smoothed,
+            out,
+        );
+    }
+
+    /// Projects SMF playback and live input using independent clocks. A stopped
+    /// transport (no song time) contributes neither bars nor key highlights.
+    /// Live notes always rise because their release time isn't known in advance.
+    pub fn project_layered_into<ISmf, ILive>(
+        &self,
+        smf_notes: ISmf,
+        smf_visual_time_us: Option<u64>,
+        live_notes: ILive,
+        live_now_us: u64,
+        pedal_smoothed: f32,
+        out: &mut VisualizerScene,
+    ) where
+        ISmf: IntoIterator<Item = ProjectableNote>,
+        ILive: IntoIterator<Item = ProjectableNote>,
+    {
         let theme = ColorTheme::from_id(self.config.theme_id);
         let pedal = pedal_smoothed.clamp(0.0, 1.0);
         let y_key = self.layout.keyboard_top_y();
@@ -489,7 +516,7 @@ impl VisualizerProjector {
         let spill_suppressed = matches!(self.config.background_mode, BackgroundMode::ChromaKey { .. });
 
         out.viewport = self.viewport;
-        out.visual_time_us = visual_time_us;
+        out.visual_time_us = smf_visual_time_us.unwrap_or(live_now_us);
         out.pedal_smoothed = pedal;
         out.spill_suppressed = spill_suppressed;
         out.background = self.build_background(&theme, pedal, y_key);
@@ -499,17 +526,28 @@ impl VisualizerProjector {
         let mut key_states: [(bool, f32, Rgba); PIANO_KEY_COUNT] =
             [(false, 0.0, Rgba::TRANSPARENT); PIANO_KEY_COUNT];
 
-        let t_vis_f = visual_time_us as f64;
-        let window_start_f = match self.config.flow_mode {
-            FlowMode::Falling => t_vis_f,
-            FlowMode::Rising => t_vis_f - time_span_us,
-        };
-        let window_end_f = match self.config.flow_mode {
-            FlowMode::Falling => t_vis_f + time_span_us,
-            FlowMode::Rising => t_vis_f,
-        };
+        let song = smf_visual_time_us
+            .map(|time| {
+                smf_notes
+                    .into_iter()
+                    .map(move |note| (note, self.config.flow_mode, time))
+            })
+            .into_iter()
+            .flatten();
+        let live = live_notes
+            .into_iter()
+            .map(|note| (note, FlowMode::Rising, live_now_us));
+        for (note, flow_mode, visual_time_us) in song.chain(live) {
+            let t_vis_f = visual_time_us as f64;
+            let window_start_f = match flow_mode {
+                FlowMode::Falling => t_vis_f,
+                FlowMode::Rising => t_vis_f - time_span_us,
+            };
+            let window_end_f = match flow_mode {
+                FlowMode::Falling => t_vis_f + time_span_us,
+                FlowMode::Rising => t_vis_f,
+            };
 
-        for note in notes {
             if !(PIANO_MIN_PITCH..=PIANO_MAX_PITCH).contains(&note.pitch) {
                 continue;
             }
@@ -528,11 +566,11 @@ impl VisualizerProjector {
             };
 
             // Rising mode shows zero lookahead (future notes with start_us > visual_time_us are hidden).
-            if self.config.flow_mode == FlowMode::Rising && note.start_us > visual_time_us {
+            if flow_mode == FlowMode::Rising && note.start_us > visual_time_us {
                 continue;
             }
 
-            let overlaps = match self.config.flow_mode {
+            let overlaps = match flow_mode {
                 FlowMode::Falling => start_f < window_end_f && end_f > window_start_f,
                 FlowMode::Rising => {
                     // Active held notes with start_us == visual_time_us have zero height initially
@@ -584,7 +622,7 @@ impl VisualizerProjector {
             }
 
             // Project physical duration [start_f, end_f] onto vertical screen coordinates [0.0, y_key].
-            let (raw_y_top, raw_y_bottom) = match self.config.flow_mode {
+            let (raw_y_top, raw_y_bottom) = match flow_mode {
                 FlowMode::Falling => {
                     let y_bottom = f64::from(y_key) - (start_f - t_vis_f) * px_per_us;
                     let y_top = f64::from(y_key) - (end_f - t_vis_f) * px_per_us;
@@ -630,9 +668,14 @@ impl VisualizerProjector {
             });
         }
 
-        // Render white-key bars behind black-key bars for clean visual layering.
-        out.note_bars
-            .sort_by_key(|b| (b.is_black_key, b.pitch, b.rect.y.to_bits()));
+        // Only the white/black layering matters. Partition in place in linear time.
+        let mut white_count = 0;
+        for index in 0..out.note_bars.len() {
+            if !out.note_bars[index].is_black_key {
+                out.note_bars.swap(white_count, index);
+                white_count += 1;
+            }
+        }
 
         // Populate all 88 keyboard keys.
         out.keys.clear();
@@ -830,5 +873,64 @@ mod tests {
         // Generated = 2_000_000 us, present == anchor, latency = 50_000 us, manual = +10_000 us, speed = 1.0
         let t_vis = compute_smf_visual_time_us(2_000_000, 5_000_000, 5_000_000, 1.0, 50_000, 10_000);
         assert_eq!(t_vis, 1_940_000);
+    }
+
+    #[test]
+    fn layered_projection_hides_stopped_smf_hits_and_renders_live_rising_bars_in_falling_mode()
+    -> Result<(), SceneError> {
+        let viewport = Viewport::new(1280.0, 720.0, 0.20)?;
+        let proj = VisualizerProjector::new(
+            viewport,
+            VisualizerConfig {
+                flow_mode: FlowMode::Falling,
+                time_span_sec: 2.0,
+                ..VisualizerConfig::default()
+            },
+        )?;
+
+        let smf_note = ProjectableNote {
+            start_us: 0,
+            end_us: Some(1_000_000),
+            track_index: 1,
+            channel: 0,
+            pitch: 41,
+            velocity_norm: 0.7,
+        };
+        let mut scene = VisualizerScene::with_capacity(viewport, 16);
+        proj.project_layered_into(
+            [smf_note],
+            None,
+            core::iter::empty(),
+            5_000_000,
+            0.0,
+            &mut scene,
+        );
+        assert!(
+            !scene.keys[(41 - PIANO_MIN_PITCH) as usize].pressed,
+            "stopped SMF at t=0 must not highlight key 41 as pressed"
+        );
+
+        assert!(scene.note_bars.is_empty());
+        let live_note = ProjectableNote {
+            start_us: 4_500_000,
+            end_us: None,
+            track_index: 0,
+            channel: 0,
+            pitch: 60,
+            velocity_norm: 0.8,
+        };
+        proj.project_layered_into([smf_note], Some(0), [live_note], 5_000_000, 0.0, &mut scene);
+        assert!(scene.keys[(41 - PIANO_MIN_PITCH) as usize].pressed);
+        assert!(scene.keys[(60 - PIANO_MIN_PITCH) as usize].pressed);
+        let live_bar = scene.note_bars.iter().find(|b| b.pitch == 60);
+        assert!(
+            live_bar.is_some(),
+            "live note held 0.5s in Falling mode must produce a Rising bar"
+        );
+        if let Some(bar) = live_bar {
+            assert!(bar.rect.height > 100.0);
+            assert!((bar.rect.bottom() - viewport.keyboard_top_y()).abs() < 1.0);
+        }
+        Ok(())
     }
 }

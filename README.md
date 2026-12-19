@@ -62,6 +62,12 @@ cargo run --release
 cargo run --release -- path/to/performance.mid
 ```
 
+### Open a MIDI file while the app is running
+
+Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `./recordings/`. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
+
+The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Demo SMF** returns to the built-in demo.
+
 ### CLI Modes & Verification
 
 ```bash
@@ -93,6 +99,7 @@ The CLI runs plugin code in its own process. The host-side `QuarantineScanner` e
 
 | Key | Action |
 | :--- | :--- |
+| `⌘O` (macOS) / `Ctrl+O` (Windows) | Open a MIDI file |
 | `Space` | Play / Pause SMF playback |
 | `Esc` | Toggle single-window HUD visibility |
 | `Z` `S` `X` `D` `C` `V` `G` `B` `H` `N` `J` `M` | Play lower octave (`C3`–`B3`) |

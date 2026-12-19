@@ -264,6 +264,15 @@ struct IndexedSong {
 }
 
 impl IndexedSong {
+    fn open(path: &std::path::Path) -> Result<Self, UiError> {
+        let smf = load_smf_file(path)?;
+        // midly can parse a file truncated just after MThd as a zero-track song.
+        if smf.track_count == 0 {
+            return Err(msk_midi::MidiError::SmfParse("no MIDI tracks found".into()).into());
+        }
+        Self::new(smf)
+    }
+
     fn new(smf: LoadedSmf) -> Result<Self, UiError> {
         Ok(Self {
             notes: smf.build_note_index(),
@@ -311,6 +320,8 @@ pub struct AppController {
     // SMF playback, minimap, speed & A-B loop
     song: Option<IndexedSong>,
     loaded_smf_name: String,
+    smf_load: Option<Task<()>>,
+    smf_open_error: Option<String>,
     requested_playing: Option<bool>,
     playback_speed: f64,
     ab_loop_a_us: Option<u64>,
@@ -408,6 +419,8 @@ impl AppController {
             is_recording: false,
             song: None,
             loaded_smf_name: String::from("No MIDI Loaded"),
+            smf_load: None,
+            smf_open_error: None,
             requested_playing: None,
             playback_speed: 1.0,
             ab_loop_a_us: None,
@@ -773,9 +786,12 @@ impl AppController {
 
     /// Loads the built-in expressive polyphonic piano demo SMF.
     pub fn load_demo_song(&mut self, cx: &mut Context<Self>) {
+        self.smf_load = None;
+        self.smf_open_error = None;
         match self.load_demo_song_internal() {
             Ok(()) => {
-                self.status_message = String::from("Loaded built-in demo: Nocturne in F (960 PPQN)");
+                self.status_message =
+                    String::from("Loaded built-in demo: Nocturne in F (960 PPQN)");
             }
             Err(err) => {
                 self.status_message = format!("Demo load error: {err}");
@@ -789,31 +805,67 @@ impl AppController {
         self.install_loaded_smf(IndexedSong::new(smf)?, "Demo: Nocturne in F".to_owned())
     }
 
-    /// Reads and parses a Standard MIDI File off the GPUI main thread.
+    pub(crate) fn smf_loading(&self) -> bool {
+        self.smf_load.is_some()
+    }
+
+    pub(crate) fn smf_open_error(&self) -> Option<&str> {
+        self.smf_open_error.as_deref()
+    }
+
+    pub(crate) fn dismiss_smf_error(&mut self, cx: &mut Context<Self>) {
+        self.smf_open_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_midi_selection(
+        &mut self,
+        selection: Result<PathBuf, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match selection {
+            Ok(path) => self.load_smf_from_path(path, cx),
+            Err(message) => {
+                self.smf_load = None;
+                self.smf_open_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Reads and indexes a Standard MIDI File while the current song keeps playing.
     pub fn load_smf_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let label = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let load = cx.background_spawn(async move { IndexedSong::new(load_smf_file(path)?) });
-        cx.spawn(async move |this, cx| {
+        self.smf_open_error = None;
+        let load = cx.background_spawn(async move { IndexedSong::open(&path) });
+        // Dropping the previous GPUI task cancels its continuation, even if the
+        // underlying disk read has already started. Only the latest choice installs.
+        self.smf_load = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |controller, cx| {
-                controller.status_message = match result {
-                    Ok(smf) => match controller.install_loaded_smf(smf, label) {
-                        Ok(()) => format!("Loaded SMF: {}", controller.loaded_smf_name),
-                        Err(err) => err.to_string(),
-                    },
-                    Err(err) => match controller.load_demo_song_internal() {
-                        Ok(()) => format!("SMF load failed: {err}. Loaded demo"),
-                        Err(fallback) => format!("SMF load failed: {err}. Demo failed: {fallback}"),
-                    },
-                };
+                controller.smf_load = None;
+                match result.and_then(|song| controller.install_loaded_smf(song, label.clone())) {
+                    Ok(()) => controller.status_message = format!("Loaded SMF: {label}"),
+                    Err(err) => {
+                        let mut message = format!("Cannot open {label} — {err}");
+                        // Only a failed launch without any song needs a fallback.
+                        if controller.song.is_none() {
+                            match controller.load_demo_song_internal() {
+                                Ok(()) => message.push_str(". Loaded demo"),
+                                Err(e) => message.push_str(&format!(". Demo failed: {e}")),
+                            }
+                        }
+                        controller.smf_open_error = Some(message);
+                    }
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
+        cx.notify();
     }
 
     fn install_loaded_smf(&mut self, song: IndexedSong, name: String) -> Result<(), UiError> {
@@ -1937,6 +1989,53 @@ pub fn init_controller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_take_reopens_with_matching_timeline_minimap_and_audio() -> Result<(), UiError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("録音 01.mid");
+        let events = [
+            TimestampedMidiEvent::note_on(200, 0, 64, 96, 0, 0),
+            TimestampedMidiEvent::note_off(500_200, 0, 64, 0, 0, 0),
+        ];
+        std::fs::write(
+            &path,
+            msk_midi::write_smf_960_from_events(&events, 500_000)?,
+        )?;
+        let take = IndexedSong::open(&path)?;
+        assert_eq!(take.minimap.duration_us, 500_000);
+        assert_eq!(take.minimap.buckets.len(), MINIMAP_BUCKET_COUNT);
+        assert_eq!(take.minimap.max_bucket_notes, 1);
+        let mut visible = Vec::new();
+        take.notes
+            .query_overlapping_into(100_000, 200_000, &mut visible);
+        assert_eq!(visible, take.playback.smf.notes);
+
+        let (mut handle, mut kernel) =
+            msk_audio::create_audio_engine(AudioEngineConfig::default())?;
+        handle.load_smf(Arc::new(generate_expressive_piano_demo()?))?;
+        handle.set_playing(true)?;
+        kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 0);
+        assert!(handle.telemetry_snapshot().is_playing);
+        handle.load_prepared_smf(take.playback)?;
+        kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 3_000);
+        let snapshot = handle.telemetry_snapshot();
+        assert!(!snapshot.is_playing);
+        assert_eq!(snapshot.song_position_us, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_invalid_and_header_only_files_never_become_playable() -> Result<(), UiError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("broken.mid");
+        assert!(IndexedSong::open(&path).is_err());
+        std::fs::write(&path, b"not midi")?;
+        assert!(IndexedSong::open(&path).is_err());
+        std::fs::write(&path, b"MThd\0\0\0\x06\0\0\0\x01\0\x60")?;
+        assert!(IndexedSong::open(&path).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pc_focus_loss_releases_keys_and_sustain_and_failed_sends_do_not_change_state()

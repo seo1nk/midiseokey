@@ -9,15 +9,17 @@ use crate::controller::{
 };
 use crate::visualizer::piano_visualizer_element;
 use gpui::{
-    App, BorderStyle, Bounds, Context, Corners, Div, Edges, Entity, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, Pixels, Render, Rgba as GpuiRgba, SharedString, Stateful, Subscription, Window,
-    canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size, transparent_black,
+    App, BorderStyle, Bounds, Context, Corners, Div, Edges, Entity, ExternalPaths, FocusHandle,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Render, Rgba as GpuiRgba, SharedString,
+    Stateful, Subscription, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba,
+    size, transparent_black,
 };
 use msk_core::{ColorThemeId, VelocityCurvePreset};
 use msk_midi::NoteDensityMinimap;
 use msk_scene::{BackgroundMode, ColoringMode, FlowMode};
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 const BG_APP: u32 = 0x0B0D12;
@@ -66,6 +68,19 @@ impl CaptureField {
     }
 }
 
+fn midi_selection(paths: &[PathBuf]) -> Result<PathBuf, String> {
+    let [path] = paths else {
+        return Err("Choose one MIDI file (.mid or .midi)".into());
+    };
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi"))
+    {
+        return Err("Choose a Standard MIDI File (.mid or .midi)".into());
+    }
+    Ok(path.clone())
+}
+
 /// Main studio control window view.
 pub struct ControlWindowView {
     controller: Entity<AppController>,
@@ -73,6 +88,7 @@ pub struct ControlWindowView {
     seekbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     au_page_offset: usize,
     capture_edit: Option<(CaptureField, String)>,
+    picking_midi: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -106,12 +122,56 @@ impl ControlWindowView {
             seekbar_bounds: Rc::new(Cell::new(Bounds::default())),
             au_page_offset: 0,
             capture_edit: None,
+            picking_midi: false,
             _subscriptions: vec![sub, display, activation, blur],
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_for_midi(&mut self, cx: &mut Context<Self>) {
+        if self.picking_midi {
+            return;
+        }
+        self.picking_midi = true;
+        self.capture_edit = None;
+        self.controller.update(cx, AppController::release_pc_keys);
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open MIDI".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let selection = match prompt.await {
+                Ok(Ok(None)) => None,
+                Ok(Ok(Some(paths))) => Some(midi_selection(&paths)),
+                Ok(Err(err)) => Some(Err(format!("Cannot open file picker — {err}"))),
+                Err(_) => Some(Err("MIDI file picker unavailable".into())),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.picking_midi = false;
+                if let Some(selection) = selection {
+                    view.controller
+                        .update(cx, |ctrl, cx| ctrl.open_midi_selection(selection, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.to_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        if key == "o" && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
+            if !event.is_held {
+                self.prompt_for_midi(cx);
+            }
+            return;
+        }
         if let Some((field, input)) = &mut self.capture_edit {
             match key.as_str() {
                 "escape" => self.capture_edit = None,
@@ -206,6 +266,7 @@ impl ControlWindowView {
         let speed = ctrl_ref.playback_speed();
         let (loop_a, loop_b, loop_enabled) = ctrl_ref.ab_loop_state();
         let song_name = ctrl_ref.loaded_smf_name().to_owned();
+        let loading = ctrl_ref.smf_loading();
         let pos_str = format_time_us(ctrl_ref.current_song_us());
         let dur_str = format_time_us(ctrl_ref.song_duration_us());
         let retro_count = ctrl_ref.retrospective_event_count();
@@ -248,11 +309,20 @@ impl ControlWindowView {
                     .child("midiseokey"),
             )
             .child(
+                pill_btn(
+                    "btn-open-midi",
+                    if loading { "Loading…" } else { "Open MIDI…" },
+                    loading,
+                    ACCENT_CYAN,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.prompt_for_midi(cx))),
+            )
+            .child(
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_PRIMARY))
                     .max_w(px(160.0))
-                    .overflow_hidden()
+                    .truncate()
                     .child(song_name),
             )
             .child(
@@ -1064,6 +1134,23 @@ impl Render for ControlWindowView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+            // GPUI 0.3 keeps keyboard hover suppression on FileDrop::Entered.
+            // Forward the actual drag move as pointer input before hit-testing the drop.
+            .on_drag_move::<ExternalPaths>(|drag, window, cx| {
+                if window.last_input_was_keyboard() {
+                    let event = drag.event.clone();
+                    window.defer(cx, move |window, cx| {
+                        if cx.has_active_drag() && window.last_input_was_keyboard() {
+                            window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+                        }
+                    });
+                }
+            })
+            .on_drop(cx.listener(|view, files: &ExternalPaths, _, cx| {
+                view.controller.update(cx, |ctrl, cx| {
+                    ctrl.open_midi_selection(midi_selection(files.paths()), cx);
+                });
+            }))
             .size_full()
             .bg(rgb(BG_APP))
             .text_color(rgb(TEXT_PRIMARY))
@@ -1071,6 +1158,27 @@ impl Render for ControlWindowView {
             .flex_col()
             .relative();
 
+        if let Some(message) = self.controller.read(cx).smf_open_error() {
+            let controller = self.controller.clone();
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0x2B1F0A))
+                    .text_xs()
+                    .text_color(rgb(ACCENT_AMBER))
+                    .child(
+                        pill_btn("dismiss-midi-error", "Dismiss", false, ACCENT_AMBER)
+                            .on_click(move |_, _, cx| {
+                                controller.update(cx, AppController::dismiss_smf_error);
+                            }),
+                    )
+                    .child(message.to_owned()),
+            );
+        }
         if hud_hidden {
             let c_show = self.controller.clone();
             root = root
@@ -1403,4 +1511,22 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_and_drop_accept_one_midi_path_without_changing_its_case() -> Result<(), String> {
+        for filename in ["Take.mid", "録音 01.MIDI", "take.02.MiD"] {
+            let path = PathBuf::from("recordings").join(filename);
+            assert_eq!(midi_selection(std::slice::from_ref(&path))?, path);
+        }
+        assert!(midi_selection(&[]).is_err());
+        assert!(midi_selection(&["a.mid".into(), "b.mid".into()]).is_err());
+        assert!(midi_selection(&["file.mid.wav".into()]).is_err());
+        assert!(midi_selection(&["folder".into()]).is_err());
+        Ok(())
+    }
 }

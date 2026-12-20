@@ -20,6 +20,8 @@ pub const CC_SOFT: u8 = 67;
 pub const CC_HIGH_RES_VELOCITY: u8 = 88;
 /// MIDI Control Change 120: All Sound Off.
 pub const CC_ALL_SOUND_OFF: u8 = 120;
+/// MIDI Control Change 121: Reset All Controllers.
+pub const CC_RESET_CONTROLLERS: u8 = 121;
 /// MIDI Control Change 123: All Notes Off.
 pub const CC_ALL_NOTES_OFF: u8 = 123;
 

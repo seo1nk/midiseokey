@@ -8,17 +8,25 @@
 //! rebased relative to each sub-block (`0..sub_frames`) and zero heap allocation.
 
 use crate::error::AudioError;
-use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_SOSTENUTO, CC_SUSTAIN};
+use msk_core::{
+    CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_RESET_CONTROLLERS, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN,
+};
 use msk_plugin::{MAX_PLUGIN_BLOCK_FRAMES, PluginEventKind, SampleAccurateEvent};
 
 pub(crate) fn is_release_cc(controller: u8, value: u8) -> bool {
-    matches!(controller, CC_ALL_SOUND_OFF | CC_ALL_NOTES_OFF)
-        || (matches!(controller, CC_SUSTAIN | CC_SOSTENUTO) && value <= 10)
+    matches!(
+        controller,
+        CC_ALL_SOUND_OFF | CC_ALL_NOTES_OFF | CC_RESET_CONTROLLERS
+    ) || (matches!(controller, CC_SUSTAIN | CC_SOSTENUTO | CC_SOFT) && value <= 10)
 }
 
 fn is_release(kind: PluginEventKind) -> bool {
     match kind {
-        PluginEventKind::NoteOff { .. } => true,
+        PluginEventKind::NoteOff { .. }
+        | PluginEventKind::PitchBend {
+            value: msk_midi::PITCH_BEND_CENTER,
+            ..
+        } => true,
         PluginEventKind::ControlChange {
             controller, value, ..
         } => is_release_cc(controller, value),
@@ -31,6 +39,7 @@ pub(crate) enum Admission {
     Displaced,
     Rejected,
     Silenced(u64),
+    HardwareReset(u8, u64),
 }
 
 impl Admission {
@@ -38,9 +47,55 @@ impl Admission {
         match self {
             Self::Accepted => 0,
             Self::Displaced | Self::Rejected => 1,
-            Self::Silenced(count) => *count,
+            Self::Silenced(count) | Self::HardwareReset(_, count) => *count,
         }
     }
+}
+
+fn hardware_channel(event: &SampleAccurateEvent) -> Option<u8> {
+    if !event.hardware_input {
+        return None;
+    }
+    match event.kind {
+        PluginEventKind::NoteOn { channel, .. }
+        | PluginEventKind::NoteOff { channel, .. }
+        | PluginEventKind::ControlChange { channel, .. }
+        | PluginEventKind::PitchBend { channel, .. }
+        | PluginEventKind::ProgramChange { channel, .. }
+        | PluginEventKind::PolyPressure { channel, .. }
+        | PluginEventKind::ChannelPressure { channel, .. } => Some(channel & 15),
+        PluginEventKind::ParameterChange { .. } => None,
+    }
+}
+
+// Only scan a full block. Hardware Parts have distinct routed channels and
+// share this buffer with the PC keyboard and SMF. Leave those streams intact.
+fn recover_hardware_burst(events: &mut Vec<SampleAccurateEvent>, offset: u32) -> Option<Admission> {
+    let mut counts = [0usize; 16];
+    for channel in events.iter().filter_map(hardware_channel) {
+        counts[usize::from(channel)] += 1;
+    }
+    if counts.iter().sum::<usize>() < events.len().div_ceil(2) {
+        return None;
+    }
+    let (channel, count) = counts.into_iter().enumerate().max_by_key(|&(_, n)| n)?;
+    // Reserve five resets and the incoming event, even for small test buffers.
+    if count < 6 {
+        return None;
+    }
+    let ch = channel as u8;
+    events.retain(|ev| hardware_channel(ev) != Some(ch));
+    for cc in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT, CC_ALL_SOUND_OFF] {
+        events.push(SampleAccurateEvent {
+            hardware_input: true,
+            ..SampleAccurateEvent::control_change(offset, ch, cc, 0)
+        });
+    }
+    events.push(SampleAccurateEvent {
+        hardware_input: true,
+        ..SampleAccurateEvent::pitch_bend(offset, ch, msk_midi::PITCH_BEND_CENTER)
+    });
+    Some(Admission::HardwareReset(ch, count as u64))
 }
 
 // Never evict an individual NoteOn: its key may already be tracked by the scheduler.
@@ -51,19 +106,22 @@ pub(crate) fn admit(
 ) -> Admission {
     let result = if events.len() < events.capacity() {
         Admission::Accepted
-    } else if !is_release(event.kind) {
+    } else if let Some(reset) = recover_hardware_burst(events, event.sample_offset) {
+        reset
+    } else if !event.hardware_input && !is_release(event.kind) {
         return Admission::Rejected;
-    } else if let Some(index) = events
-        .iter()
-        .rposition(|ev| !matches!(ev.kind, PluginEventKind::NoteOn { .. }) && !is_release(ev.kind))
-    {
+    } else if let Some(index) = events.iter().rposition(|ev| {
+        !ev.hardware_input
+            && !matches!(ev.kind, PluginEventKind::NoteOn { .. })
+            && !is_release(ev.kind)
+    }) {
         events.remove(index);
         Admission::Displaced
-    } else if events.capacity() > 16 * 3 {
-        // Only notes and releases remain. Replace the whole burst with a bounded
-        // all-channel emergency release, including any pedals held in earlier blocks.
-        let lost = events.len() as u64;
-        events.clear();
+    } else if events.iter().filter(|ev| !ev.hardware_input).count() > 16 * 3 {
+        // PC and SMF share one controller bank. Preserve the hardware bank.
+        let before = events.len();
+        events.retain(|ev| ev.hardware_input);
+        let lost = (before - events.len()) as u64;
         for channel in 0..16 {
             for cc in [CC_SUSTAIN, CC_SOSTENUTO, CC_ALL_SOUND_OFF] {
                 events.push(SampleAccurateEvent::control_change(
@@ -242,7 +300,10 @@ mod tests {
                 seen_chunks.push(sl.len());
                 covered += sl.len();
             });
-            assert_eq!(seen_chunks, expected_chunks, "failed for total={total_frames}");
+            assert_eq!(
+                seen_chunks, expected_chunks,
+                "failed for total={total_frames}"
+            );
             assert_eq!(covered, total_frames);
         }
 

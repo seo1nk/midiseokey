@@ -50,24 +50,44 @@ struct Position {
     dropped: AtomicUsize,
 }
 
+enum Entry {
+    Event(TimestampedMidiEvent),
+    Gap(u64),
+}
+
+impl Entry {
+    fn time(&self) -> u64 {
+        match self {
+            Self::Event(event) => event.monotonic_us,
+            Self::Gap(time) => *time,
+        }
+    }
+}
+
 /// Dedicated SPSC producer owned by the hardware callback.
 pub struct RecordingInput {
-    tx: Producer<TimestampedMidiEvent>,
+    tx: Producer<Entry>,
     position: Arc<Position>,
 }
 
 impl RecordingInput {
     pub(crate) fn push(&mut self, event: TimestampedMidiEvent) {
-        if self.tx.push(event).is_ok() {
-            self.position.published.fetch_add(1, Ordering::Release);
-        } else {
+        // Reserve the last slot for a timestamped boundary, even when no
+        // further callback follows. A full ring already ends in a gap.
+        let entry = if self.tx.slots() <= 1 {
             self.position.dropped.fetch_add(1, Ordering::Relaxed);
+            Entry::Gap(event.monotonic_us)
+        } else {
+            Entry::Event(event)
+        };
+        if self.tx.push(entry).is_ok() {
+            self.position.published.fetch_add(1, Ordering::Release);
         }
     }
 }
 
 struct Source {
-    rx: Consumer<TimestampedMidiEvent>,
+    rx: Consumer<Entry>,
     position: Arc<Position>,
     consumed: usize,
     port: u16,
@@ -164,7 +184,7 @@ impl RecordingWorker {
         if slot >= INPUTS {
             return Err(MidiError::PortNotFound(format!("recording slot {slot}")));
         }
-        let (tx, rx) = RingBuffer::new(16384);
+        let (tx, rx) = RingBuffer::new(16384 + 1);
         let position = Arc::new(Position::default());
         self.send(Command::Attach(
             slot,
@@ -391,7 +411,7 @@ impl Recorder {
                 if source.consumed == boundary[slot] {
                     return None;
                 }
-                Some((source.rx.peek().ok()?.monotonic_us, slot))
+                Some((source.rx.peek().ok()?.time(), slot))
             })
             .min()
             .map(|(_, slot)| slot)
@@ -399,8 +419,22 @@ impl Recorder {
             let Some(source) = &mut self.sources[slot] else {
                 break;
             };
-            let Ok(event) = source.rx.pop() else { break };
+            let Ok(entry) = source.rx.pop() else { break };
             source.consumed = source.consumed.wrapping_add(1);
+            let event = match entry {
+                Entry::Event(event) => event,
+                Entry::Gap(now) => {
+                    source.prefixes.fill(None);
+                    source.physical = HeldMidi::default();
+                    if let Some(mut source) = self.sources[slot].take() {
+                        source
+                            .held
+                            .release(now, source.port, |event| self.capture(event));
+                        self.sources[slot] = Some(source);
+                    }
+                    continue;
+                }
+            };
             // InputRouter emits CC88 immediately before its note, with the
             // same timestamp. Commit both at the note's capture boundary.
             let prefix = match event.parse() {
@@ -440,7 +474,10 @@ impl Recorder {
         for source in self.sources.iter().flatten() {
             let lost = source.position.dropped.swap(0, Ordering::Relaxed);
             if lost != 0 {
-                self.status(format!("Recording input overflow: {lost} events lost"));
+                self.status(format!(
+                    "MIDI input {} lost {lost} recording events",
+                    source.port
+                ));
             }
         }
     }
@@ -633,6 +670,73 @@ mod tests {
                 saved += 1;
             }
         }
+        assert_eq!(saved, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_releases_only_the_failed_input_at_the_gap() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("wal");
+        let (mut worker, updates) =
+            RecordingWorker::start(Some(dir.clone()), root.path().join("mid"))?;
+        // Suppress idle draining. Commands still drain to their original cursors.
+        worker.pending.fetch_add(1, Ordering::SeqCst);
+        let mut input = worker.connect(5, 0)?;
+        let mut other = worker.connect_at(1, 6, 0)?;
+        worker.set_recording(true)?;
+        input.push(ON);
+        other.push(TimestampedMidiEvent::note_on(20, 4, 63, 90, 6, 1));
+        input.push(TimestampedMidiEvent::control_change(30, 3, 64, 127, 5, 1));
+        input.push(TimestampedMidiEvent::pitch_bend(40, 3, 9000, 5, 1));
+        while input.tx.slots() > 1 {
+            input.push(TimestampedMidiEvent::control_change(
+                200_000, 3, 88, 1, 5, 1,
+            ));
+        }
+        input.push(OFF);
+        input.push(OFF);
+        worker.set_recorded_channels(u16::MAX, 200_000)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while input.tx.slots() < 3 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        input.push(TimestampedMidiEvent::note_on(200_000, 3, 65, 90, 5, 1));
+        other.push(TimestampedMidiEvent::note_off(250_000, 4, 63, 0, 6, 1));
+        worker.disconnect(300_000)?;
+        worker.set_recording(false)?;
+        worker.save_recent(310_000)?;
+        let done = worker.completion();
+        drop(worker);
+        done.recv_blocking()?;
+        let wal = recover_wal_file(fs::read_dir(dir)?.next().ok_or("missing WAL")??.path())?;
+        let bytes: Vec<_> = wal.events.iter().map(|e| e.bytes).collect();
+        assert_eq!(bytes.len(), 10);
+        assert!(wal.events[4..7].iter().all(|e| e.monotonic_us == 200_000));
+        for release in [OFF.bytes, [0xb3, 64, 0], [0xe3, 0, 64]] {
+            assert!(bytes[4..7].contains(&release));
+        }
+        assert_eq!(bytes[7..], [[0x93, 65, 90], [0x84, 63, 0], [0x83, 65, 0]]);
+        let mut saved = 0;
+        let mut warned = false;
+        while let Ok(update) = updates.try_recv() {
+            if let RecordingUpdate::Status(message) = &update {
+                warned |= message == "MIDI input 5 lost 2 recording events";
+            }
+            if let RecordingUpdate::Saved(path) = update {
+                let take = load_smf_file(path)?;
+                assert_eq!(
+                    take.events
+                        .iter()
+                        .map(|e| e.event.bytes)
+                        .collect::<Vec<_>>(),
+                    bytes
+                );
+                saved += 1;
+            }
+        }
+        assert!(warned);
         assert_eq!(saved, 2);
         Ok(())
     }

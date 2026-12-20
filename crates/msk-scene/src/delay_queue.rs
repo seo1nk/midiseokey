@@ -7,8 +7,12 @@
 //!   where `L_audio_live = (buffer_frames + driver_out_frames + pdc_frames) / sample_rate`.
 
 use crate::error::SceneError;
-use msk_core::{Cc88StateMachine, ParsedMidiMessage, ResolvedMidiEvent, TimestampedMidiEvent};
+use msk_core::{
+    CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_RESET_CONTROLLERS, CC_SUSTAIN, Cc88StateMachine,
+    ParsedMidiMessage, ResolvedMidiEvent, TimestampedMidiEvent,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Default fixed capacity of [`LiveVisualDelayQueue`] (power of two, zero-alloc push/drain).
 pub const DEFAULT_DELAY_QUEUE_CAPACITY: usize = 4096;
@@ -90,11 +94,16 @@ pub struct ScheduledVisualEvent {
     pub emit_us: u64,
     /// Unmodified input timestamp and bytes.
     pub event: TimestampedMidiEvent,
+    reset_cc88_after: bool,
 }
 
 impl From<TimestampedMidiEvent> for ScheduledVisualEvent {
     fn from(event: TimestampedMidiEvent) -> Self {
-        Self { emit_us: event.monotonic_us, event }
+        Self {
+            emit_us: event.monotonic_us,
+            event,
+            reset_cc88_after: false,
+        }
     }
 }
 
@@ -109,7 +118,7 @@ pub struct LiveVisualDelayQueue {
     head: usize,
     len: usize,
     last_emit_us: u64,
-    onset_delays: Box<[[Option<u64>; 128]]>,
+    onset_delays: Box<[[[Option<u64>; 128]; 16]]>,
 }
 
 impl Default for LiveVisualDelayQueue {
@@ -130,7 +139,7 @@ impl LiveVisualDelayQueue {
             head: 0,
             len: 0,
             last_emit_us: 0,
-            onset_delays: vec![[None; 128]; 16].into_boxed_slice(),
+            onset_delays: vec![[[None; 128]; 16]; 17].into_boxed_slice(),
         }
     }
 
@@ -161,7 +170,73 @@ impl LiveVisualDelayQueue {
         self.head = 0;
         self.len = 0;
         self.last_emit_us = 0;
-        self.onset_delays.fill([None; 128]);
+        self.onset_delays.fill([[None; 128]; 16]);
+    }
+
+    /// End a port's CC88 history after its pending events, even when the ring is full.
+    pub fn reset_cc88(&mut self, port_id: u16, tracker: &mut LiveNoteStateTracker) {
+        for i in (0..self.len).rev() {
+            let entry = &mut self.ring[(self.head + i) % self.capacity];
+            if entry.event.port_id == port_id {
+                entry.reset_cc88_after = true;
+                return;
+            }
+        }
+        tracker.cc88.remove(&port_id);
+    }
+
+    /// A burst from one input must not evict another port's next release.
+    /// Only called when the shared presentation queue is already full.
+    pub fn busiest_port(&self) -> Option<u16> {
+        let mut counts = [0usize; 17];
+        let mut max = 0;
+        let mut selected = None;
+        for i in 0..self.len {
+            let port = self.ring[(self.head + i) % self.capacity].event.port_id;
+            if let Some(count) = counts.get_mut(usize::from(port)) {
+                *count += 1;
+                if *count > max {
+                    max = *count;
+                    selected = Some(port);
+                }
+            }
+        }
+        selected
+    }
+
+    /// Recover from lost events by removing just this input from the queue and display.
+    pub fn discard_port(&mut self, port_id: u16, now_us: u64, tracker: &mut LiveNoteStateTracker) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            let entry = self.ring[(self.head + i) % self.capacity];
+            if entry.event.port_id != port_id {
+                self.ring[(self.head + kept) % self.capacity] = entry;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+        self.last_emit_us = if kept == 0 {
+            0
+        } else {
+            self.ring[(self.head + kept - 1) % self.capacity].emit_us
+        };
+        if let Some(delays) = self.onset_delays.get_mut(usize::from(port_id)) {
+            delays.fill([None; 128]);
+        }
+        tracker.cc88.remove(&port_id);
+        for span in &mut tracker.spans {
+            if span.port_id == port_id && span.end_us.is_none() {
+                span.physical_end_us = Some(now_us.max(span.physical_start_us));
+                span.end_us = Some(now_us.max(span.start_us));
+            }
+        }
+        if let Some(depths) = tracker.pedals.remove(&port_id) {
+            for (channel, depth) in depths.into_iter().enumerate() {
+                if depth != 0 {
+                    tracker.update_pedal(now_us, channel as u8);
+                }
+            }
+        }
     }
 
     /// Returns the next scheduled emission timestamp, if the queue is non-empty.
@@ -188,25 +263,50 @@ impl LiveVisualDelayQueue {
                 capacity: self.capacity,
             });
         }
-        let mut emit_us = timing.emit_timestamp_us(event.monotonic_us).max(self.last_emit_us);
+        let mut emit_us = timing
+            .emit_timestamp_us(event.monotonic_us)
+            .max(self.last_emit_us);
         // Keep the key's presentation delay for its release. A sudden PDC drop
         // must not move that release onto the same frame as the attack.
-        match event.parse() {
-            ParsedMidiMessage::NoteOn { channel, pitch, velocity: 1.. } => {
-                self.onset_delays[channel as usize][pitch as usize] =
-                    Some(emit_us.saturating_sub(event.monotonic_us));
-            }
-            ParsedMidiMessage::NoteOff { channel, pitch, .. }
-            | ParsedMidiMessage::NoteOn { channel, pitch, velocity: 0 } => {
-                if let Some(delay) = self.onset_delays[channel as usize][pitch as usize].take() {
-                    emit_us = event.monotonic_us.saturating_add(delay).max(self.last_emit_us);
+        // Port zero is the computer keyboard, ports 1..=16 are hardware slots.
+        if let Some(delays) = self.onset_delays.get_mut(usize::from(event.port_id)) {
+            match event.parse() {
+                ParsedMidiMessage::NoteOn {
+                    channel,
+                    pitch,
+                    velocity: 1..,
+                } => {
+                    delays[channel as usize][pitch as usize] =
+                        Some(emit_us.saturating_sub(event.monotonic_us));
                 }
+                ParsedMidiMessage::NoteOff { channel, pitch, .. }
+                | ParsedMidiMessage::NoteOn {
+                    channel,
+                    pitch,
+                    velocity: 0,
+                } => {
+                    if let Some(delay) = delays[channel as usize][pitch as usize].take() {
+                        emit_us = event
+                            .monotonic_us
+                            .saturating_add(delay)
+                            .max(self.last_emit_us);
+                    }
+                }
+                ParsedMidiMessage::ControlChange {
+                    channel,
+                    controller: CC_ALL_NOTES_OFF | CC_ALL_SOUND_OFF,
+                    ..
+                } => delays[usize::from(channel)].fill(None),
+                _ => {}
             }
-            _ => {}
         }
         self.last_emit_us = emit_us;
         let tail = (self.head + self.len) % self.capacity;
-        self.ring[tail] = ScheduledVisualEvent { emit_us, event };
+        self.ring[tail] = ScheduledVisualEvent {
+            emit_us,
+            event,
+            reset_cc88_after: false,
+        };
         self.len += 1;
         Ok(emit_us)
     }
@@ -254,11 +354,10 @@ pub struct LiveNoteSpan {
 /// Tracks live physical key presses and raw sustain pedal (`CC64`) state from delayed visual events.
 #[derive(Debug, Clone, Default)]
 pub struct LiveNoteStateTracker {
-    cc88: Cc88StateMachine,
+    cc88: BTreeMap<u16, Cc88StateMachine>,
     spans: Vec<LiveNoteSpan>,
     controls: crate::StringControls,
-    pc_pedal: u8,
-    hardware_pedals: [u8; 16],
+    pedals: BTreeMap<u16, [u8; 16]>,
 }
 
 impl LiveNoteStateTracker {
@@ -270,22 +369,35 @@ impl LiveNoteStateTracker {
 
     /// Feeds a ready visual [`TimestampedMidiEvent`] into the tracker.
     pub fn apply_event(&mut self, ready: impl Into<ScheduledVisualEvent>) {
-        let ScheduledVisualEvent { emit_us, event } = ready.into();
-        self.controls.push(emit_us, event);
+        let ScheduledVisualEvent {
+            emit_us,
+            event,
+            reset_cc88_after,
+        } = ready.into();
         if let ParsedMidiMessage::ControlChange {
             channel,
-            controller: cc @ (64 | 121),
+            controller: cc @ (CC_SUSTAIN | CC_RESET_CONTROLLERS),
             value,
         } = event.parse()
         {
-            let pedal = if cc == 121 { 0 } else { value };
-            if event.port_id == 0 {
-                self.pc_pedal = pedal;
-            } else {
-                self.hardware_pedals[usize::from(channel)] = pedal;
+            if cc == CC_RESET_CONTROLLERS {
+                self.controls.push(emit_us, event);
             }
+            self.pedals.entry(event.port_id).or_default()[usize::from(channel)] =
+                if cc == CC_RESET_CONTROLLERS { 0 } else { value };
+            self.update_pedal(emit_us, channel);
+        } else {
+            self.controls.push(emit_us, event);
         }
-        match self.cc88.process_event(event) {
+        let resolved = self
+            .cc88
+            .entry(event.port_id)
+            .or_default()
+            .process_event(event);
+        if reset_cc88_after {
+            self.cc88.remove(&event.port_id);
+        }
+        match resolved {
             ResolvedMidiEvent::NoteOn {
                 monotonic_us,
                 channel,
@@ -314,6 +426,24 @@ impl LiveNoteStateTracker {
             } => {
                 // Physical key release closes the bar immediately regardless of CC64 sustain pedal!
                 self.close_oldest_open(event.port_id, channel, pitch, monotonic_us);
+            }
+            ResolvedMidiEvent::PassThrough {
+                message:
+                    ParsedMidiMessage::ControlChange {
+                        channel,
+                        controller: CC_ALL_NOTES_OFF | CC_ALL_SOUND_OFF,
+                        ..
+                    },
+                ..
+            } => {
+                for span in &mut self.spans {
+                    if span.port_id == event.port_id
+                        && span.channel == channel
+                        && span.end_us.is_none()
+                    {
+                        span.close(event.monotonic_us);
+                    }
+                }
             }
             ResolvedMidiEvent::Cc88PrefixLatched { .. } | ResolvedMidiEvent::PassThrough { .. } => {
             }
@@ -348,34 +478,56 @@ impl LiveNoteStateTracker {
 
     /// Sustain contribution to the background from visible parts and computer keys.
     pub fn visible_sustain(&self, channels: u16) -> u8 {
-        self.hardware_pedals
+        self.pedals
             .iter()
-            .enumerate()
-            .filter(|(i, _)| channels & (1 << i) != 0)
-            .fold(self.pc_pedal, |max, (_, &depth)| max.max(depth))
+            .map(|(&port, depths)| {
+                depths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| port == 0 || channels & (1 << i) != 0)
+                    .map(|(_, &depth)| depth)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn update_pedal(&mut self, us: u64, channel: u8) {
+        let depth = self
+            .pedals
+            .values()
+            .map(|p| p[usize::from(channel)])
+            .max()
+            .unwrap_or(0);
+        self.controls.push(
+            us,
+            TimestampedMidiEvent::control_change(us, channel, 64, depth, 0, 0),
+        );
     }
 
     /// Clears all tracked notes and resets `CC88` and pedal state.
     pub fn clear(&mut self) {
-        self.cc88.reset();
+        self.cc88.clear();
         self.spans.clear();
         self.controls = crate::StringControls::default();
-        self.pc_pedal = 0;
-        self.hardware_pedals.fill(0);
+        self.pedals.clear();
     }
 
     fn close_oldest_open(&mut self, port_id: u16, channel: u8, pitch: u8, end_us: u64) {
-        if let Some(span) = self
-            .spans
-            .iter_mut()
-            .find(|s| {
-                s.end_us.is_none() && s.port_id == port_id && s.channel == channel && s.pitch == pitch
-            })
-        {
-            span.physical_end_us = Some(end_us);
-            let held = end_us.saturating_sub(span.physical_start_us);
-            span.end_us = Some(span.start_us.saturating_add(held));
+        if let Some(span) = self.spans.iter_mut().find(|s| {
+            s.end_us.is_none() && s.port_id == port_id && s.channel == channel && s.pitch == pitch
+        }) {
+            span.close(end_us);
         }
+    }
+}
+
+impl LiveNoteSpan {
+    fn close(&mut self, end_us: u64) {
+        self.physical_end_us = Some(end_us);
+        let held = end_us.saturating_sub(self.physical_start_us);
+        self.end_us = Some(self.start_us.saturating_add(held));
     }
 }
 
@@ -384,11 +536,141 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_prefixes_follow_port_and_connection_boundaries() -> Result<(), SceneError> {
+        let timing = LiveSyncTiming::new(48_000, 0, 0, 0, 0, 50.0)?;
+        let mut queue = LiveVisualDelayQueue::default();
+        let mut tracker = LiveNoteStateTracker::new();
+        for port in [1, 2] {
+            queue.push(
+                TimestampedMidiEvent::control_change(0, 0, 88, 12, port, 0),
+                &timing,
+            )?;
+        }
+        queue.push(TimestampedMidiEvent::note_on(1, 0, 60, 90, 0, 0), &timing)?;
+        queue.reset_cc88(1, &mut tracker);
+        for port in [1, 2] {
+            queue.push(
+                TimestampedMidiEvent::note_on(2, 0, 60, 90, port, 0),
+                &timing,
+            )?;
+        }
+        let mut ready = Vec::new();
+        queue.drain_ready(60_000, &mut ready);
+        for event in ready {
+            tracker.apply_event(event);
+        }
+        let plain = msk_core::normalize_velocity_14bit(90 << 7);
+        assert_eq!(tracker.spans()[0].velocity_norm, plain);
+        assert_eq!(tracker.spans()[1].velocity_norm, plain);
+        assert_eq!(
+            tracker.spans()[2].velocity_norm,
+            msk_core::normalize_velocity_14bit((90 << 7) | 12)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discard_preserves_other_ports_in_wrapped_full_ring() -> Result<(), SceneError> {
+        let mut timing = LiveSyncTiming::new(48_000, 0, 0, 0, 0, 50.0)?;
+        let mut queue = LiveVisualDelayQueue::with_capacity(16);
+        let mut tracker = LiveNoteStateTracker::new();
+        for (port, depth) in [(0, 44), (16, 127)] {
+            queue.push(
+                TimestampedMidiEvent::note_on(0, 0, 60, 90, port, 0),
+                &timing,
+            )?;
+            queue.push(
+                TimestampedMidiEvent::control_change(0, 0, 64, depth, port, 0),
+                &timing,
+            )?;
+            timing.obs_visual_offset_ms = 0.0;
+        }
+        let mut ready = Vec::new();
+        queue.drain_ready(50_000, &mut ready);
+        for event in ready.drain(..) {
+            tracker.apply_event(event);
+        }
+        for i in 0..16 {
+            queue.push(
+                TimestampedMidiEvent::control_change(60_000 + i, 0, 88, 1, (i % 2 * 16) as u16, 0),
+                &timing,
+            )?;
+        }
+        queue.discard_port(16, 70_000, &mut tracker);
+        assert_eq!(tracker.spans()[0].end_us, None);
+        assert_eq!(tracker.spans()[1].end_us, Some(70_000));
+        assert_eq!(tracker.sustain_cc64(), 44);
+        assert_eq!(tracker.visible_sustain(u16::MAX), 44);
+        assert_eq!(queue.drain_ready(80_000, &mut ready), 8);
+        for (i, event) in ready.iter().enumerate() {
+            assert_eq!(event.event.port_id, 0);
+            assert_eq!(event.emit_us, 60_000 + 2 * i as u64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn burst_recovery_and_channel_releases_leave_other_ports_visible() -> Result<(), SceneError> {
+        let timing = LiveSyncTiming::new(48_000, 0, 0, 0, 0, 0.0)?;
+        let mut queue = LiveVisualDelayQueue::with_capacity(16);
+        let mut tracker = LiveNoteStateTracker::new();
+        for (port, channel) in [(1, 0), (2, 0), (2, 1), (3, 0)] {
+            tracker.apply_event(TimestampedMidiEvent::note_on(1, channel, 60, 90, port, 0));
+        }
+        for _ in 0..15 {
+            queue.push(
+                TimestampedMidiEvent::control_change(2, 0, 64, 127, 1, 0),
+                &timing,
+            )?;
+        }
+        queue.push(
+            TimestampedMidiEvent::control_change(3, 0, 123, 0, 2, 0),
+            &timing,
+        )?;
+        assert_eq!(queue.busiest_port(), Some(1));
+        queue.discard_port(1, 4, &mut tracker);
+        queue.push(
+            TimestampedMidiEvent::control_change(5, 1, 120, 0, 2, 0),
+            &timing,
+        )?;
+        let mut ready = Vec::new();
+        assert_eq!(queue.drain_ready(6, &mut ready), 2);
+        for event in ready {
+            tracker.apply_event(event);
+        }
+        assert_eq!(
+            tracker.spans().iter().map(|s| s.end_us).collect::<Vec<_>>(),
+            [Some(4), Some(3), Some(5), None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_key_release_uses_its_own_ports_delay() -> Result<(), SceneError> {
+        let mut timing = LiveSyncTiming::new(48_000, 0, 0, 0, 0, 50.0)?;
+        let mut queue = LiveVisualDelayQueue::default();
+        queue.push(TimestampedMidiEvent::note_on(0, 0, 60, 90, 0, 0), &timing)?;
+        timing.obs_visual_offset_ms = 0.0;
+        queue.push(
+            TimestampedMidiEvent::note_on(60_000, 0, 60, 90, 1, 0),
+            &timing,
+        )?;
+        let off = queue.push(
+            TimestampedMidiEvent::note_off(70_000, 0, 60, 0, 0, 0),
+            &timing,
+        )?;
+        assert_eq!(off, 120_000);
+        Ok(())
+    }
+
+    #[test]
     fn hiding_hardware_preserves_computer_keys_and_pedal_on_the_same_channel() {
         let mut tracker = LiveNoteStateTracker::new();
         for (port, pedal) in [(0, 44), (1, 127)] {
             tracker.apply_event(TimestampedMidiEvent::note_on(0, 0, 60, 80, port, 0));
-            tracker.apply_event(TimestampedMidiEvent::control_change(1, 0, 64, pedal, port, 0));
+            tracker.apply_event(TimestampedMidiEvent::control_change(
+                1, 0, 64, pedal, port, 0,
+            ));
         }
         tracker.apply_event(TimestampedMidiEvent::note_off(2, 0, 60, 0, 1, 0));
         assert_eq!(tracker.spans()[0].end_us, None);
@@ -407,15 +689,23 @@ mod tests {
         let mut queue = LiveVisualDelayQueue::default();
         let on = queue.push(TimestampedMidiEvent::note_on(0, 0, 65, 100, 0, 0), &timing)?;
         timing.pdc_frames = 0;
-        let off = queue.push(TimestampedMidiEvent::note_off(20_000, 0, 65, 0, 0, 0), &timing)?;
+        let off = queue.push(
+            TimestampedMidiEvent::note_off(20_000, 0, 65, 0, 0, 0),
+            &timing,
+        )?;
         assert_eq!(off - on, 20_000);
         let mut ready = Vec::new();
         assert_eq!(queue.drain_ready(off - 1, &mut ready), 1);
         assert_eq!(queue.drain_ready(off, &mut ready), 1);
         let mut tracker = LiveNoteStateTracker::new();
-        for ev in ready { tracker.apply_event(ev); }
+        for ev in ready {
+            tracker.apply_event(ev);
+        }
         let span = tracker.spans()[0];
-        assert_eq!((span.physical_start_us, span.physical_end_us), (0, Some(20_000)));
+        assert_eq!(
+            (span.physical_start_us, span.physical_end_us),
+            (0, Some(20_000))
+        );
         assert_eq!((span.start_us, span.end_us), (42_667, Some(62_667)));
         Ok(())
     }
@@ -430,7 +720,10 @@ mod tests {
         assert_eq!(timing.effective_visual_delay_us(), 95_000);
 
         let mut queue = LiveVisualDelayQueue::default();
-        let emit_us = queue.push(TimestampedMidiEvent::note_on(100_000, 0, 60, 100, 0, 0), &timing)?;
+        let emit_us = queue.push(
+            TimestampedMidiEvent::note_on(100_000, 0, 60, 100, 0, 0),
+            &timing,
+        )?;
         assert_eq!(emit_us, 195_000);
 
         let mut ready = Vec::new();

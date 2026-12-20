@@ -5,11 +5,11 @@
 //! shared [`MonotonicClock`] anchored to `std::time::Instant`.
 
 use crate::error::MidiError;
-use crate::{ActiveVoiceBitset, recording::RecordingInput};
+use crate::{ActiveVoiceBitset, PITCH_BEND_CENTER, recording::RecordingInput};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use msk_core::{
-    CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT, EVENT_FLAG_SYNTHETIC, ParsedMidiMessage,
-    TimestampedMidiEvent,
+    CC_RESET_CONTROLLERS, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT,
+    EVENT_FLAG_SYNTHETIC, ParsedMidiMessage, TimestampedMidiEvent,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
@@ -210,11 +210,31 @@ impl VisualMidiReceiver {
     }
 }
 
-/// Per-input key and pedal state. Each consumer tracks only events it received.
-#[derive(Clone, Default)]
+/// Per-input key, pedal and pitch bend state. Each consumer tracks only events it received.
+#[derive(Clone)]
 pub struct HeldMidi {
     notes: ActiveVoiceBitset,
-    pedals: [[bool; 16]; 3],
+    pedals: [[u8; 16]; 3],
+    bends: [u16; 16],
+}
+
+impl Default for HeldMidi {
+    fn default() -> Self {
+        Self {
+            notes: ActiveVoiceBitset::new(),
+            pedals: [[0; 16]; 3],
+            bends: [PITCH_BEND_CENTER; 16],
+        }
+    }
+}
+
+fn pedal_index(controller: u8) -> Option<usize> {
+    match controller {
+        CC_SUSTAIN => Some(0),
+        CC_SOSTENUTO => Some(1),
+        CC_SOFT => Some(2),
+        _ => None,
+    }
 }
 
 impl HeldMidi {
@@ -225,7 +245,18 @@ impl HeldMidi {
 
     /// Whether sustain has a nonzero value on the specified channel.
     pub const fn sustain_down(&self, channel: u8) -> bool {
-        self.pedals[0][(channel & 0x0f) as usize]
+        self.pedals[0][(channel & 0x0f) as usize] != 0
+    }
+
+    /// Last continuous value for CC64, 66 or 67.
+    pub fn pedal_value(&self, channel: u8, controller: u8) -> Option<u8> {
+        let index = pedal_index(controller)?;
+        Some(self.pedals[index][usize::from(channel & 15)])
+    }
+
+    /// Last 14-bit bend value, initially centered.
+    pub fn pitch_bend(&self, channel: u8) -> u16 {
+        self.bends[usize::from(channel & 15)]
     }
 
     pub(crate) fn holds_release(&self, event: TimestampedMidiEvent) -> bool {
@@ -240,12 +271,9 @@ impl HeldMidi {
                 channel,
                 controller,
                 value: 0,
-            } => match controller {
-                CC_SUSTAIN => self.sustain_down(channel),
-                CC_SOSTENUTO => self.pedals[1][channel as usize],
-                CC_SOFT => self.pedals[2][channel as usize],
-                _ => false,
-            },
+            } => self
+                .pedal_value(channel, controller)
+                .is_some_and(|v| v != 0),
             _ => false,
         }
     }
@@ -253,18 +281,30 @@ impl HeldMidi {
     /// Tracks physical keys, including velocity-zero releases and half pedals.
     pub fn apply(&mut self, event: TimestampedMidiEvent) {
         self.notes.apply_event(event);
-        if let ParsedMidiMessage::ControlChange {
-            channel,
-            controller,
-            value,
-        } = event.parse()
-        {
-            match controller {
-                CC_SUSTAIN => self.pedals[0][channel as usize] = value != 0,
-                CC_SOSTENUTO => self.pedals[1][channel as usize] = value != 0,
-                CC_SOFT => self.pedals[2][channel as usize] = value != 0,
-                _ => {}
+        match event.parse() {
+            ParsedMidiMessage::ControlChange {
+                channel,
+                controller: CC_RESET_CONTROLLERS,
+                ..
+            } => {
+                for pedal in &mut self.pedals {
+                    pedal[usize::from(channel)] = 0;
+                }
+                self.bends[usize::from(channel)] = PITCH_BEND_CENTER;
             }
+            ParsedMidiMessage::ControlChange {
+                channel,
+                controller,
+                value,
+            } => {
+                if let Some(index) = pedal_index(controller) {
+                    self.pedals[index][usize::from(channel)] = value;
+                }
+            }
+            ParsedMidiMessage::PitchBend { channel, value } => {
+                self.bends[usize::from(channel)] = value
+            }
+            _ => {}
         }
     }
 
@@ -287,11 +327,21 @@ impl HeldMidi {
                 continue;
             }
             for (index, cc) in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT].into_iter().enumerate() {
-                if std::mem::take(&mut self.pedals[index][ch as usize]) {
+                if std::mem::take(&mut self.pedals[index][ch as usize]) != 0 {
                     emit(TimestampedMidiEvent::control_change(
                         now, ch, cc, 0, port, flags,
                     ));
                 }
+            }
+            if self.pitch_bend(ch) != PITCH_BEND_CENTER {
+                self.bends[usize::from(ch)] = PITCH_BEND_CENTER;
+                emit(TimestampedMidiEvent::pitch_bend(
+                    now,
+                    ch,
+                    PITCH_BEND_CENTER,
+                    port,
+                    flags,
+                ));
             }
             while let Some(pitch) = self.notes.first_pitch(ch) {
                 self.notes.note_off(ch, pitch);
@@ -457,6 +507,44 @@ impl HardwareMidiInput {
 mod tests {
     use super::*;
     use msk_core::ParsedMidiMessage;
+
+    #[test]
+    fn release_selected_channels_preserves_continuous_pedals_and_bends_elsewhere() {
+        let mut held = HeldMidi::default();
+        for ch in [0, 15] {
+            held.apply(TimestampedMidiEvent::note_on(0, ch, 60, 80, 1, 1));
+            held.apply(TimestampedMidiEvent::pitch_bend(1, ch, 12000, 1, 1));
+            for (cc, value) in [(64, 31), (66, 88), (67, 51)] {
+                held.apply(TimestampedMidiEvent::control_change(2, ch, cc, value, 1, 1));
+            }
+        }
+        let mut events = Vec::new();
+        held.release_channels(1, 10, 1, |e| events.push(e));
+        assert_eq!(events.len(), 5);
+        assert!(events.iter().all(|e| e.channel() == Some(0)
+            && e.monotonic_us == 10
+            && e.flags & EVENT_FLAG_SYNTHETIC != 0));
+        assert!(!held.key_down(0, 60));
+        assert!(held.key_down(15, 60));
+        assert_eq!(held.pitch_bend(0), PITCH_BEND_CENTER);
+        assert_eq!(held.pitch_bend(15), 12000);
+        for (cc, value) in [(64, 31), (66, 88), (67, 51)] {
+            assert_eq!(held.pedal_value(0, cc), Some(0));
+            assert_eq!(held.pedal_value(15, cc), Some(value));
+        }
+        held.apply(TimestampedMidiEvent::control_change(
+            11,
+            15,
+            CC_RESET_CONTROLLERS,
+            0,
+            1,
+            1,
+        ));
+        events.clear();
+        held.release(12, 1, |e| events.push(e));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].bytes, [0x8f, 60, 0]);
+    }
 
     #[test]
     fn unplug_releases_all_three_pedals_only_once() {

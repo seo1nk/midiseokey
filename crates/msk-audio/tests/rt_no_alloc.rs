@@ -287,6 +287,34 @@ fn all_hardware_inputs_drain_and_retire_without_rt_allocations() -> Result<(), A
 }
 
 #[test]
+fn hardware_fifo_and_shared_block_recovery_do_not_allocate() -> Result<(), AudioError> {
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig {
+        live_midi_capacity: 2048,
+        ..AudioEngineConfig::default()
+    })?;
+    let mut a = handle.connect_hardware_midi_at(0)?;
+    let mut b = handle.connect_hardware_midi_at(1)?;
+    b(TimestampedMidiEvent::note_on(1, 1, 60, 100, 2, 0));
+    for cc in [64, 66, 67, 88] {
+        a(TimestampedMidiEvent::control_change(1, 0, cc, 127, 1, 0));
+    }
+    a(TimestampedMidiEvent::pitch_bend(1, 0, 9000, 1, 0));
+    a(TimestampedMidiEvent::note_on(1, 0, 60, 100, 1, 0));
+    kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 2);
+    for burst in [1025, 2049] {
+        let before = handle.telemetry_snapshot().event_drop_count;
+        assert_no_rt_alloc("overloaded hardware input", || {
+            for _ in 0..burst {
+                a(TimestampedMidiEvent::control_change(3, 0, 64, 127, 1, 0));
+            }
+            kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 4);
+        });
+        assert!(handle.telemetry_snapshot().event_drop_count > before);
+    }
+    Ok(())
+}
+
+#[test]
 fn split_routing_and_velocity_prefix_use_no_heap_on_midi_thread() -> Result<(), String> {
     use msk_core::{part::ensure_keyboard, routing::InputLayout};
     let mut layout = InputLayout::default();

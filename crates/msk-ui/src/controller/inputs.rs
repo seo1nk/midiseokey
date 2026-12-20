@@ -205,15 +205,18 @@ impl AppController {
     pub fn drain_hardware_midi_ring(&mut self) -> bool {
         let mut batch = std::mem::take(&mut self.hardware_scratch);
         batch.clear();
+        let mut lost = false;
         for input in &mut self.inputs {
             let start = batch.len();
             if input.visual.drain(&mut batch) {
                 batch.truncate(start);
-                input
-                    .held
-                    .release(self.clock.now_us(), input.endpoint.device.port_id(), |e| {
-                        batch.push(e)
-                    });
+                lost = true;
+                input.held = HeldMidi::default();
+                self.delay_queue.discard_port(
+                    input.endpoint.device.port_id(),
+                    self.clock.now_us(),
+                    &mut self.live_tracker,
+                );
                 self.status_message =
                     format!("Drawing overflow on {}", input.endpoint.device.port_name());
             } else {
@@ -222,7 +225,7 @@ impl AppController {
                 }
             }
         }
-        let changed = !batch.is_empty();
+        let changed = lost || !batch.is_empty();
         if self.inputs.len() > 1 {
             batch.sort_by_key(|event| event.monotonic_us);
         }
@@ -277,13 +280,18 @@ impl AppController {
         held: &mut HeldMidi,
     ) -> Result<(), UiError> {
         let mut batch = Vec::new();
-        visual.drain(&mut batch);
-        for event in batch {
-            held.apply(event);
-            self.draw_live_event(event);
-        }
         let now = self.clock.now_us();
-        held.release(now, port, |event| self.draw_live_event(event));
+        if visual.drain(&mut batch) {
+            self.delay_queue
+                .discard_port(port, now, &mut self.live_tracker);
+        } else {
+            for event in batch {
+                held.apply(event);
+                self.draw_live_event(event);
+            }
+            self.delay_queue.reset_cc88(port, &mut self.live_tracker);
+            held.release(now, port, |event| self.draw_live_event(event));
+        }
         self.recorder.disconnect_at(slot, now)?;
         Ok(())
     }

@@ -778,11 +778,13 @@ impl AppController {
             self.obs_visual_offset_ms,
         ) {
             if self.delay_queue.push(event, &timing).is_err() {
-                // A dropped release must not leave a permanently highlighted key.
-                self.delay_queue.clear();
-                self.live_tracker.clear();
-                self.last_pedal_target = 0.0;
-                self.status_message = "Live visual queue overflow".into();
+                let port = self.delay_queue.busiest_port().unwrap_or(event.port_id);
+                self.delay_queue
+                    .discard_port(port, self.clock.now_us(), &mut self.live_tracker);
+                if port != event.port_id {
+                    let _ = self.delay_queue.push(event, &timing);
+                }
+                self.status_message = format!("Live visual queue overflow on input {port}");
             }
         }
     }

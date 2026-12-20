@@ -37,6 +37,23 @@ impl ActiveVoiceBitset {
         Self { channels: [0; 16], counts: [[0; 128]; 16] }
     }
 
+    /// Snapshot of two independent sources, counting overlapping strikes.
+    #[must_use]
+    pub fn combined(&self, other: &Self) -> Self {
+        let mut result = self.clone();
+        for ch in 0..16 {
+            let mut bits = other.channels[ch];
+            result.channels[ch] |= bits;
+            while bits != 0 {
+                let key = bits.trailing_zeros() as usize;
+                result.counts[ch][key] =
+                    result.counts[ch][key].saturating_add(other.counts[ch][key]);
+                bits &= bits - 1;
+            }
+        }
+        result
+    }
+
     /// Adds a voice, including repeated strikes of an already held key.
     pub fn note_on(&mut self, channel: u8, pitch: u8) {
         let ch = usize::from(channel & 15);

@@ -111,8 +111,8 @@ pub enum PluginEventKind {
 pub struct SampleAccurateEvent {
     /// Frame offset from the start of the current processing block (`0..frames`).
     pub sample_offset: u32,
-    /// Hardware note source for built-in monitoring. External hosts ignore this flag.
-    pub hardware_note: bool,
+    /// Hardware input for separate built-in piano voices and controllers. External hosts ignore this flag.
+    pub hardware_input: bool,
     /// Event payload.
     pub kind: PluginEventKind,
 }
@@ -124,7 +124,7 @@ impl SampleAccurateEvent {
     pub const fn new(sample_offset: u32, kind: PluginEventKind) -> Self {
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind,
         }
     }
@@ -137,7 +137,7 @@ impl SampleAccurateEvent {
         let raw_14 = ((clamped * 16_383.0).round() as u16).clamp(1, 16_383);
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::NoteOn {
                 channel: channel & 0x0F,
                 pitch: pitch & 0x7F,
@@ -159,7 +159,7 @@ impl SampleAccurateEvent {
     ) -> Self {
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::NoteOn {
                 channel: channel & 0x0F,
                 pitch: pitch & 0x7F,
@@ -180,7 +180,7 @@ impl SampleAccurateEvent {
     ) -> Self {
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::NoteOff {
                 channel: channel & 0x0F,
                 pitch: pitch & 0x7F,
@@ -200,7 +200,7 @@ impl SampleAccurateEvent {
     ) -> Self {
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::ControlChange {
                 channel: channel & 0x0F,
                 controller: controller & 0x7F,
@@ -216,7 +216,7 @@ impl SampleAccurateEvent {
         let clamped = if value > 16_383 { 16_383 } else { value };
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::PitchBend {
                 channel: channel & 0x0F,
                 value: clamped,
@@ -230,7 +230,7 @@ impl SampleAccurateEvent {
     pub const fn program_change(sample_offset: u32, channel: u8, program: u8) -> Self {
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::ProgramChange {
                 channel: channel & 0x0F,
                 program: program & 0x7F,
@@ -244,7 +244,7 @@ impl SampleAccurateEvent {
     pub fn parameter_change(sample_offset: u32, param_id: u32, normalized_value: f64) -> Self {
         Self {
             sample_offset,
-            hardware_note: false,
+            hardware_input: false,
             kind: PluginEventKind::ParameterChange {
                 param_id,
                 normalized_value: normalized_value.clamp(0.0, 1.0),

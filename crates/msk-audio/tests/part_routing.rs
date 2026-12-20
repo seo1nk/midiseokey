@@ -112,3 +112,127 @@ fn split_and_external_pedal_survive_fanout_and_both_exports()
     assert_eq!(takes, [expected[2..].to_vec(), expected]);
     Ok(())
 }
+
+#[test]
+fn unplug_and_reassign_preserve_the_other_pianos_samples_and_take()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut layout = InputLayout::default();
+    for id in ["a", "b"] {
+        ensure_keyboard(&mut layout.parts, id, "Piano");
+    }
+    layout.parts[0].pan = -100;
+    layout.parts[1].pan = 100;
+    let (mut handle, mut audio) = create_default_audio_engine(AudioEngineConfig::default())?;
+    let (mut baseline, mut reference) = create_default_audio_engine(AudioEngineConfig::default())?;
+    for engine in [&mut handle, &mut baseline] {
+        engine.set_slot_bypass(1, true)?;
+        engine.set_hardware_mix(layout.hardware_mix());
+    }
+    let mut direct_b = baseline.connect_hardware_midi_at(1)?;
+    let root = tempfile::tempdir()?;
+    let (mut worker, updates) =
+        RecordingWorker::start(Some(root.path().join("wal")), root.path().join("mid"))?;
+    let mut router_b = layout.router("b")?;
+    let (mut b, _view_b) = HardwareMidiFanout::new(
+        handle.connect_hardware_midi_at(1)?,
+        worker.connect_at(1, 2, 0)?,
+        16,
+    );
+    let mut expected_b = Vec::new();
+    let mut play_b = |time, raw: [u8; 3]| -> Result<(), &'static str> {
+        let event = stamp_raw_midi_message(&raw, time, 2).ok_or("bad B message")?;
+        router_b.route(event, |e| {
+            expected_b.push(e.bytes);
+            direct_b(e);
+            b.push(e);
+        });
+        Ok(())
+    };
+    let mut compare = |now| {
+        let (mut left, mut right, mut solo) = ([0.; 512], [0.; 512], [0.; 512]);
+        audio.process_stereo(&mut left, &mut right, now);
+        reference.process_stereo(&mut [0.; 512], &mut solo, now);
+        assert_eq!(right, solo, "B changed at {now} us");
+        assert!(right.iter().any(|s| s.abs() > 0.0001));
+        left.iter().any(|s| s.abs() > 0.0001)
+    };
+    worker.set_recording(true)?;
+    play_b(1000, [0xb0, 88, 90])?;
+    play_b(1000, [0x90, 60, 95])?;
+    play_b(2000, [0xb0, 64, 103])?;
+    play_b(3000, [0xe0, 42, 70])?;
+
+    // Same wire channel and key. Drop A mid-note with three pedals, a bend
+    // and an unconsumed velocity prefix. Reopen its slot with a new filter.
+    for (time, channel) in [(4000, 0), (40_000, 1)] {
+        layout.parts[0].input.channel = Some(channel + 1);
+        let mut router = layout.router("a")?;
+        let (mut a, _view_a) = HardwareMidiFanout::new(
+            handle.connect_hardware_midi_at(0)?,
+            worker.connect_at(0, 1, time)?,
+            16,
+        );
+        for [status, x, y] in [
+            [0x90, 60, 95],
+            [0xb0, 64, 85],
+            [0xb0, 66, 127],
+            [0xb0, 67, 74],
+            [0xe0, 17, 50],
+            [0xb0, 88, 33],
+        ] {
+            let event = stamp_raw_midi_message(&[status | channel, x, y], time, 1)
+                .ok_or("bad A message")?;
+            router.route(event, |e| a.push(e));
+        }
+        assert!(compare(time + 1000));
+        drop(a);
+        worker.disconnect_at(0, time + 12_000)?;
+        compare(time + 13_000);
+        if channel == 0 {
+            play_b(30_000, [0x80, 60, 0])?;
+            compare(31_000);
+        }
+    }
+    play_b(70_000, [0xb0, 64, 0])?;
+    play_b(71_000, [0xe0, 0, 64])?;
+    compare(72_000);
+    worker.set_recording(false)?;
+    worker.save_recent(80_000)?;
+    worker.shutdown(90_000)?;
+    worker.completion().recv_blocking()?;
+    let mut saved = 0;
+    while let Ok(update) = updates.try_recv() {
+        match update {
+            RecordingUpdate::Saved(path) => {
+                let smf = load_smf_file(path)?;
+                let (a, b): (Vec<_>, Vec<_>) = smf
+                    .events
+                    .iter()
+                    .map(|e| e.event.bytes)
+                    .partition(|bytes| bytes[0] & 15 == 0);
+                assert_eq!(b, expected_b);
+                assert_eq!(
+                    a,
+                    [
+                        [0x90, 60, 95],
+                        [0xb0, 64, 85],
+                        [0xb0, 66, 127],
+                        [0xb0, 67, 74],
+                        [0xe0, 17, 50],
+                        [0xb0, 64, 0],
+                        [0xb0, 66, 0],
+                        [0xb0, 67, 0],
+                        [0xe0, 0, 64],
+                        [0x80, 60, 0],
+                    ]
+                    .repeat(2)
+                );
+                saved += 1;
+            }
+            RecordingUpdate::Status(message) => return Err(message.into()),
+            RecordingUpdate::Recovery(_) => {}
+        }
+    }
+    assert_eq!(saved, 2);
+    Ok(())
+}

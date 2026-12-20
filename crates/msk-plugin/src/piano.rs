@@ -9,7 +9,9 @@ use crate::processor::{
 };
 use core::f32::consts::{FRAC_PI_4, TAU};
 use msk_core::piano_envelope::{damper_lift, decay_times, strike_gain};
-use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN};
+use msk_core::{
+    CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_RESET_CONTROLLERS, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN,
+};
 use rustysynth::SoundFont;
 use std::sync::OnceLock;
 
@@ -180,6 +182,25 @@ impl PianoVoice {
     }
 }
 
+// Hardware and host playback may use the same channel at the same time.
+// The hardware bank includes separately routed pedals for each live part.
+#[derive(Debug, Clone, Copy)]
+struct PianoControls {
+    sustain: f32,
+    sostenuto: bool,
+    soft: f32,
+    bend: f32,
+}
+
+impl PianoControls {
+    const NEUTRAL: Self = Self {
+        sustain: 0.,
+        sostenuto: false,
+        soft: 0.,
+        bend: 1.,
+    };
+}
+
 /// Zero-allocation 64-voice polyphonic built-in acoustic grand piano synthesizer.
 #[derive(Debug, Clone)]
 pub struct BuiltInPianoProcessor {
@@ -187,10 +208,7 @@ pub struct BuiltInPianoProcessor {
     bank: Option<&'static SoundFont>,
     voices: [PianoVoice; PIANO_MAX_VOICES],
     voice_age_seq: u64,
-    sustain_cc64: [f32; 16],
-    sostenuto_cc66_down: [bool; 16],
-    soft_cc67: [f32; 16],
-    pitch_bend_mult: [f32; 16],
+    controls: [[PianoControls; 16]; 2],
     master_gain: f32,
     hardware_mix: [[f32; 2]; 16],
 }
@@ -210,10 +228,7 @@ impl BuiltInPianoProcessor {
             bank: None,
             voices: [PianoVoice::default(); PIANO_MAX_VOICES],
             voice_age_seq: 0,
-            sustain_cc64: [0.0; 16],
-            sostenuto_cc66_down: [false; 16],
-            soft_cc67: [0.0; 16],
-            pitch_bend_mult: [1.0; 16],
+            controls: [[PianoControls::NEUTRAL; 16]; 2],
             hardware_mix: [[1.0; 2]; 16],
             master_gain: DEFAULT_VOLUME_PERCENT as f32 / 100.0,
         }
@@ -229,21 +244,29 @@ impl BuiltInPianoProcessor {
     #[inline]
     #[must_use]
     pub fn sustain_pedal_norm(&self, channel: u8) -> f32 {
-        self.sustain_cc64[(channel & 0x0F) as usize]
+        self.controls
+            .iter()
+            .map(|bank| bank[(channel & 15) as usize].sustain)
+            .fold(0., f32::max)
     }
 
     /// Returns `true` if the sostenuto pedal (`CC66`) is currently engaged on `channel`.
     #[inline]
     #[must_use]
     pub fn sostenuto_down(&self, channel: u8) -> bool {
-        self.sostenuto_cc66_down[(channel & 0x0F) as usize]
+        self.controls
+            .iter()
+            .any(|bank| bank[(channel & 15) as usize].sostenuto)
     }
 
     /// Returns the current normalized soft pedal (`CC67`) position on `channel` (`0.0..=1.0`).
     #[inline]
     #[must_use]
     pub fn soft_pedal_norm(&self, channel: u8) -> f32 {
-        self.soft_cc67[(channel & 0x0F) as usize]
+        self.controls
+            .iter()
+            .map(|bank| bank[(channel & 15) as usize].soft)
+            .fold(0., f32::max)
     }
 
     fn allocate_voice_slot(&self, channel: u8, pitch: u8, hardware: bool) -> usize {
@@ -310,7 +333,7 @@ impl BuiltInPianoProcessor {
                 }
                 let slot = self.allocate_voice_slot(ch, pitch & 0x7F, hardware);
                 self.voice_age_seq = self.voice_age_seq.wrapping_add(1);
-                let soft = self.soft_cc67[ch as usize];
+                let soft = self.controls[usize::from(hardware)][ch as usize].soft;
                 let voice = &mut self.voices[slot];
                 voice.hardware = hardware;
                 voice.gain = if hardware {
@@ -340,43 +363,56 @@ impl BuiltInPianoProcessor {
             } => {
                 let ch = (channel & 0x0F) as usize;
                 let norm = f32::from(value.min(127)) / 127.0;
+                let state = &mut self.controls[usize::from(hardware)][ch];
                 match controller {
                     CC_SUSTAIN => {
-                        self.sustain_cc64[ch] = norm;
+                        state.sustain = norm;
                     }
                     CC_SOSTENUTO => {
                         let now_down = value >= 64;
-                        let was_down = self.sostenuto_cc66_down[ch];
-                        self.sostenuto_cc66_down[ch] = now_down;
+                        let was_down = state.sostenuto;
+                        state.sostenuto = now_down;
                         if now_down && !was_down {
                             // Rising edge: latch ONLY notes whose physical key is currently held.
                             for v in &mut self.voices {
-                                if v.active && v.channel as usize == ch && v.key_held {
+                                if v.active
+                                    && v.hardware == hardware
+                                    && v.channel as usize == ch
+                                    && v.key_held
+                                {
                                     v.sostenuto_latched = true;
                                 }
                             }
                         } else if !now_down && was_down {
                             // Release sostenuto latch.
                             for v in &mut self.voices {
-                                if v.active && v.channel as usize == ch {
+                                if v.active && v.hardware == hardware && v.channel as usize == ch {
                                     v.sostenuto_latched = false;
                                 }
                             }
                         }
                     }
                     CC_SOFT => {
-                        self.soft_cc67[ch] = norm;
+                        state.soft = norm;
+                    }
+                    CC_RESET_CONTROLLERS => {
+                        *state = PianoControls::NEUTRAL;
+                        for v in &mut self.voices {
+                            if v.hardware == hardware && v.channel as usize == ch {
+                                v.sostenuto_latched = false;
+                            }
+                        }
                     }
                     CC_ALL_NOTES_OFF => {
                         for v in &mut self.voices {
-                            if v.active && v.channel as usize == ch {
+                            if v.active && v.hardware == hardware && v.channel as usize == ch {
                                 v.key_held = false;
                             }
                         }
                     }
                     CC_ALL_SOUND_OFF => {
                         for v in &mut self.voices {
-                            if v.channel as usize == ch {
+                            if v.hardware == hardware && v.channel as usize == ch {
                                 v.active = false;
                                 v.key_held = false;
                                 v.sostenuto_latched = false;
@@ -390,7 +426,7 @@ impl BuiltInPianoProcessor {
                 let ch = (channel & 0x0F) as usize;
                 let centered = (f32::from(value.min(16_383)) - 8192.0) / 8192.0;
                 let semitones = centered * PITCH_BEND_SEMITONES;
-                self.pitch_bend_mult[ch] = (semitones / 12.0).exp2();
+                self.controls[usize::from(hardware)][ch].bend = (semitones / 12.0).exp2();
             }
             PluginEventKind::ParameterChange {
                 param_id: PIANO_PARAM_VOLUME,
@@ -425,7 +461,8 @@ impl BuiltInPianoProcessor {
         for voice in &mut self.voices {
             if voice.active {
                 let ch = voice.channel as usize;
-                voice.mix(left, right, self.pitch_bend_mult[ch], self.sustain_cc64[ch]);
+                let state = self.controls[usize::from(voice.hardware)][ch];
+                voice.mix(left, right, state.bend, state.sustain);
             }
         }
         for sample in left.iter_mut().chain(right) {
@@ -487,7 +524,7 @@ impl RealtimeAudioProcessor for BuiltInPianoProcessor {
                 self.render_range(&mut left[cursor..offset], &mut right[cursor..offset]);
                 cursor = offset;
             }
-            self.apply_event(ev.kind, ev.hardware_note);
+            self.apply_event(ev.kind, ev.hardware_input);
         }
         if cursor < frames {
             self.render_range(&mut left[cursor..frames], &mut right[cursor..frames]);
@@ -500,10 +537,7 @@ impl RealtimeAudioProcessor for BuiltInPianoProcessor {
             v.key_held = false;
             v.sostenuto_latched = false;
         }
-        self.sustain_cc64 = [0.0; 16];
-        self.sostenuto_cc66_down = [false; 16];
-        self.soft_cc67 = [0.0; 16];
-        self.pitch_bend_mult = [1.0; 16];
+        self.controls = [[PianoControls::NEUTRAL; 16]; 2];
     }
 
     fn parameter_count(&self) -> usize {
@@ -537,6 +571,41 @@ mod tests {
         }
         let diff_sum: f32 = samples.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
         (diff_sum / (samples.len() - 1) as f32) / r
+    }
+
+    #[test]
+    fn hardware_pedals_bend_and_release_do_not_cross_into_playback() -> Result<(), PluginError> {
+        let mut piano = BuiltInPianoProcessor::new();
+        piano.prepare(48_000., 256)?;
+        let on = SampleAccurateEvent::note_on(0, 0, 60, 0.8);
+        for hardware in [false, true] {
+            piano.apply_event(on.kind, hardware);
+        }
+        for cc in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT] {
+            piano.apply_event(SampleAccurateEvent::control_change(0, 0, cc, 93).kind, true);
+        }
+        piano.apply_event(SampleAccurateEvent::pitch_bend(0, 0, 14000).kind, true);
+        assert!(!piano.voices[0].sostenuto_latched);
+        assert!(piano.voices[1].sostenuto_latched);
+        assert_eq!(piano.controls[0][0].sustain, 0.);
+        assert_eq!(piano.controls[0][0].soft, 0.);
+        assert_eq!(piano.controls[0][0].bend, 1.);
+        assert!(piano.controls[1][0].bend > 1.);
+        assert_eq!(piano.controls[1][0].soft, 93. / 127.);
+        piano.apply_event(
+            SampleAccurateEvent::control_change(0, 0, CC_RESET_CONTROLLERS, 0).kind,
+            true,
+        );
+        assert!(!piano.voices[1].sostenuto_latched);
+        assert_eq!(piano.controls[1][0].bend, 1.);
+        assert_eq!(piano.sustain_pedal_norm(0), 0.);
+        piano.apply_event(
+            SampleAccurateEvent::control_change(0, 0, CC_ALL_SOUND_OFF, 0).kind,
+            true,
+        );
+        assert!(piano.voices[0].active && piano.voices[0].key_held);
+        assert!(!piano.voices[1].active);
+        Ok(())
     }
 
     #[test]

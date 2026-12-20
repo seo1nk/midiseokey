@@ -143,6 +143,7 @@ impl SampleAccurateScheduler {
             smf_cc88: Cc88StateMachine::new(),
             accepted: AcceptedEvents {
                 live: ActiveVoiceBitset::new(),
+                hardware: ActiveVoiceBitset::new(),
                 smf: ActiveVoiceBitset::new(),
                 drops: 0,
             },
@@ -225,6 +226,7 @@ impl SampleAccurateScheduler {
         self.live_cc88.reset();
         self.smf_cc88.reset();
         self.accepted.live.clear();
+        self.accepted.hardware.clear();
         self.accepted.smf.clear();
         self.is_playing = false;
     }
@@ -316,8 +318,8 @@ impl SampleAccurateScheduler {
     /// Returns the currently held live physical voice bitset.
     #[inline]
     #[must_use]
-    pub const fn live_active_voices(&self) -> &ActiveVoiceBitset {
-        &self.accepted.live
+    pub fn live_active_voices(&self) -> ActiveVoiceBitset {
+        self.accepted.live.combined(&self.accepted.hardware)
     }
 
     /// Converts a live hardware MIDI event into a [`SampleAccurateEvent`] pinned at
@@ -335,17 +337,28 @@ impl SampleAccurateScheduler {
         }
     }
 
+    // A lost UI release must never trigger transport Panic or touch hardware.
+    pub(crate) fn release_ui_channels(&mut self, mask: u16, out: &mut Vec<SampleAccurateEvent>) {
+        for channel in 0..16 {
+            if mask & (1 << channel) != 0 {
+                self.live_cc88.reset_channel(channel);
+                for cc in [CC_ALL_SOUND_OFF, msk_core::CC_RESET_CONTROLLERS] {
+                    let reset = SampleAccurateEvent::control_change(0, channel, cc, 0);
+                    self.accepted.emit(Source::Live, reset, out);
+                }
+            }
+        }
+    }
+
     pub(crate) fn push_hardware_event(
         &mut self,
         event: TimestampedMidiEvent,
+        cc88: &mut Cc88StateMachine,
         velocity_curve: &RtVelocityCurve,
         out_events: &mut Vec<SampleAccurateEvent>,
     ) {
-        if let Some(mut ev) = translate_midi_event(event, 0, &mut self.live_cc88, velocity_curve) {
-            ev.hardware_note = matches!(
-                ev.kind,
-                PluginEventKind::NoteOn { .. } | PluginEventKind::NoteOff { .. }
-            );
+        if let Some(mut ev) = translate_midi_event(event, 0, cc88, velocity_curve) {
+            ev.hardware_input = true;
             self.accepted.emit(Source::Live, ev, out_events);
         }
     }
@@ -443,6 +456,7 @@ enum Source {
 
 struct AcceptedEvents {
     live: ActiveVoiceBitset,
+    hardware: ActiveVoiceBitset,
     smf: ActiveVoiceBitset,
     drops: u64,
 }
@@ -458,6 +472,7 @@ impl AcceptedEvents {
         self.drops += result.drops();
         match result {
             Admission::Rejected => return false,
+            Admission::HardwareReset(channel, _) => self.hardware.clear_channel(channel),
             Admission::Silenced(_) => {
                 self.live.clear();
                 self.smf.clear();
@@ -465,6 +480,7 @@ impl AcceptedEvents {
             Admission::Accepted | Admission::Displaced => {}
         }
         let voices = match source {
+            Source::Live if event.hardware_input => &mut self.hardware,
             Source::Live => &mut self.live,
             Source::Smf => &mut self.smf,
         };
@@ -476,9 +492,12 @@ impl AcceptedEvents {
                 controller: CC_ALL_NOTES_OFF | CC_ALL_SOUND_OFF,
                 ..
             } => {
-                // Both sources address the same instrument channel.
-                self.smf.clear_channel(channel);
-                self.live.clear_channel(channel);
+                if event.hardware_input {
+                    self.hardware.clear_channel(channel);
+                } else {
+                    self.smf.clear_channel(channel);
+                    self.live.clear_channel(channel);
+                }
             }
             _ => {}
         }
@@ -751,6 +770,34 @@ mod tests {
         assert_eq!(out, [SampleAccurateEvent::note_off(0, 1, 60, 0.0); 2]);
         assert!(sched.smf_active_voices().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn all_notes_off_keeps_overlapping_hardware_and_song_state_independent() {
+        let mut scheduler = SampleAccurateScheduler::new();
+        let mut out = Vec::with_capacity(64);
+        let note = SampleAccurateEvent::note_on(0, 0, 60, 0.8);
+        let hardware = SampleAccurateEvent {
+            hardware_input: true,
+            ..note
+        };
+        let off = SampleAccurateEvent::control_change(0, 0, CC_ALL_NOTES_OFF, 0);
+        scheduler.accepted.emit(Source::Smf, note, &mut out);
+        scheduler.accepted.emit(Source::Live, hardware, &mut out);
+        scheduler.accepted.emit(
+            Source::Live,
+            SampleAccurateEvent {
+                hardware_input: true,
+                ..off
+            },
+            &mut out,
+        );
+        assert!(scheduler.live_active_voices().is_empty());
+        assert!(scheduler.smf_active_voices().is_active(0, 60));
+        scheduler.accepted.emit(Source::Live, hardware, &mut out);
+        scheduler.accepted.emit(Source::Smf, off, &mut out);
+        assert!(scheduler.smf_active_voices().is_empty());
+        assert!(scheduler.live_active_voices().is_active(0, 60));
     }
 
     #[test]

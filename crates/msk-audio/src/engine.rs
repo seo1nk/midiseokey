@@ -26,7 +26,9 @@ use crate::velocity_bridge::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use crossbeam_utils::atomic::AtomicCell;
-use msk_core::{ParsedMidiMessage, TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset};
+use msk_core::{
+    Cc88StateMachine, ParsedMidiMessage, TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset,
+};
 use msk_midi::{AbLoopRange, HeldMidi, LoadedSmf, MonotonicClock};
 use msk_plugin::{
     BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES, RealtimeAudioProcessor,
@@ -34,8 +36,7 @@ use msk_plugin::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -90,6 +91,7 @@ pub struct AudioEngineHandle {
     hardware_capacity: usize,
     ui_midi_tx: Producer<(u64, TimestampedMidiEvent)>,
     garbage_rx: Option<Consumer<AudioGarbage>>,
+    ui_release_mask: Arc<AtomicU16>,
     panic_generation: Arc<AtomicU64>,
     velocity_pub: VelocityCurvePublisher,
     mix_pub: triple_buffer::Input<[[f32; 2]; 16]>,
@@ -100,6 +102,7 @@ pub struct AudioEngineHandle {
 fn enqueue_live(
     tx: &mut Producer<(u64, TimestampedMidiEvent)>,
     generation: &AtomicU64,
+    ui_release_mask: &AtomicU16,
     telemetry: &AudioTelemetry,
     event: TimestampedMidiEvent,
 ) -> Result<(), AudioError> {
@@ -115,8 +118,8 @@ fn enqueue_live(
                 } => is_release_cc(controller, value),
                 _ => false,
             };
-            if release {
-                generation.fetch_add(1, Ordering::Release);
+            if release && let Some(channel) = event.channel() {
+                ui_release_mask.fetch_or(1 << channel, Ordering::Release);
             }
             AudioError::LiveMidiQueueFull
         })
@@ -144,6 +147,7 @@ impl AudioEngineHandle {
         enqueue_live(
             &mut self.ui_midi_tx,
             &self.panic_generation,
+            &self.ui_release_mask,
             &self.telemetry,
             event,
         )
@@ -173,18 +177,34 @@ impl AudioEngineHandle {
 
     /// Replaces one of 16 independent hardware inputs at the next block boundary.
     /// Dropping the producer drains pending events before releasing its keys and pedals.
+    /// On overflow only this connection discards queued events, releases its state
+    /// and resumes accepting input once the audio thread acknowledges the loss.
     pub fn connect_hardware_midi_at(
         &mut self,
         slot: usize,
     ) -> Result<impl FnMut(TimestampedMidiEvent) + Send + use<>, AudioError> {
         validate_input(slot)?;
         let (mut tx, rx) = RingBuffer::new(self.hardware_capacity);
-        self.send_command(AudioCommand::HardwareMidiAt(slot, rx))?;
+        let overflow = Arc::new(AtomicBool::new(false));
+        self.send_command(AudioCommand::ManagedHardwareMidi(
+            slot,
+            rx,
+            overflow.clone(),
+        ))?;
         let generation = self.panic_generation.clone();
         let telemetry = self.telemetry.clone();
         Ok(move |event| {
-            // Drops are metered and lost releases request an out-of-band panic.
-            let _ = enqueue_live(&mut tx, &generation, &telemetry, event);
+            // Once full, keep this FIFO closed until the consumer discards the stale
+            // batch. Never reassert a flag that the consumer just acknowledged.
+            if overflow.load(Ordering::Acquire) {
+                telemetry.record_event_drops(1);
+            } else if tx
+                .push((generation.load(Ordering::Relaxed), event))
+                .is_err()
+            {
+                telemetry.record_event_drops(1);
+                overflow.store(true, Ordering::Release);
+            }
         })
     }
 
@@ -199,7 +219,9 @@ impl AudioEngineHandle {
     /// Sends a raw [`AudioCommand`] over the lock-free SPSC command ring.
     pub fn send_command(&mut self, cmd: AudioCommand) -> Result<(), AudioError> {
         self.ensure_connected()?;
-        if let AudioCommand::HardwareMidiAt(slot, _) = &cmd {
+        if let AudioCommand::HardwareMidiAt(slot, _) | AudioCommand::ManagedHardwareMidi(slot, ..) =
+            &cmd
+        {
             validate_input(*slot)?;
         }
         if matches!(cmd, AudioCommand::Panic) {
@@ -394,6 +416,8 @@ fn validate_input(slot: usize) -> Result<(), AudioError> {
 #[derive(Default)]
 struct HardwareInput {
     rx: Option<Consumer<(u64, TimestampedMidiEvent)>>,
+    overflow: Option<Arc<AtomicBool>>,
+    cc88: Cc88StateMachine,
     held: HeldMidi,
     port: Option<u16>,
     switched: bool,
@@ -401,13 +425,34 @@ struct HardwareInput {
 
 impl HardwareInput {
     fn reset(&mut self) {
+        self.cc88.reset();
         self.held = HeldMidi::default();
         self.port = None;
     }
 
-    fn replace(&mut self, rx: Consumer<(u64, TimestampedMidiEvent)>) -> Option<AudioGarbage> {
+    fn replace(
+        &mut self,
+        rx: Consumer<(u64, TimestampedMidiEvent)>,
+        overflow: Option<Arc<AtomicBool>>,
+    ) -> Option<AudioGarbage> {
         self.switched = true;
-        self.rx.replace(rx).map(AudioGarbage::HardwareMidi)
+        let old = std::mem::replace(&mut self.overflow, overflow);
+        self.rx.replace(rx).map(|rx| match old {
+            Some(flag) => AudioGarbage::ManagedHardwareMidi(rx, flag),
+            None => AudioGarbage::HardwareMidi(rx),
+        })
+    }
+
+    fn release(
+        &mut self,
+        now: u64,
+        emit: &mut impl FnMut(TimestampedMidiEvent, &mut Cc88StateMachine),
+    ) {
+        self.cc88.reset();
+        if let Some(port) = self.port.take() {
+            self.held
+                .release(now, port, |event| emit(event, &mut self.cc88));
+        }
     }
 
     fn pop_current(
@@ -437,14 +482,24 @@ fn drain_hardware(
     inputs: &mut [HardwareInput; HARDWARE_INPUTS],
     now: u64,
     generation: u64,
-    mut emit: impl FnMut(TimestampedMidiEvent),
+    telemetry: &AudioTelemetry,
+    mut emit: impl FnMut(TimestampedMidiEvent, &mut Cc88StateMachine),
 ) {
     // Finish old routes before a new input can play the same channel and key.
     for input in &mut *inputs {
-        if std::mem::take(&mut input.switched)
-            && let Some(port) = input.port.take()
+        if let (Some(flag), Some(rx)) = (&input.overflow, &mut input.rx)
+            && flag.load(Ordering::Acquire)
         {
-            input.held.release(now, port, &mut emit);
+            let stale = rx.slots();
+            for _ in 0..stale {
+                let _ = rx.pop();
+            }
+            telemetry.record_event_drops(stale as u64);
+            input.switched = true;
+            flag.store(false, Ordering::Release);
+        }
+        if std::mem::take(&mut input.switched) {
+            input.release(now, &mut emit);
         }
     }
 
@@ -458,13 +513,11 @@ fn drain_hardware(
         let mut remaining = rx.slots();
         if closed {
             while let Some(event) = input.pop_current(generation, &mut remaining) {
-                emit(event);
+                emit(event, &mut input.cc88);
             }
             // Retire the allocation via the GC queue on replacement.
-            if remaining == 0
-                && let Some(port) = input.port.take()
-            {
-                input.held.release(now, port, &mut emit);
+            if remaining == 0 {
+                input.release(now, &mut emit);
             }
         } else if let Some(event) = input.pop_current(generation, &mut remaining) {
             heads[count] = (slot, event, remaining);
@@ -479,7 +532,7 @@ fn drain_hardware(
             }
         }
         let (slot, event, remaining) = &mut heads[next];
-        emit(*event);
+        emit(*event, &mut inputs[*slot].cc88);
         if let Some(head) = inputs[*slot].pop_current(generation, remaining) {
             *event = head;
         } else {
@@ -503,6 +556,7 @@ pub struct AudioEngineKernel {
     hardware: [HardwareInput; HARDWARE_INPUTS],
     ui_midi_rx: Consumer<(u64, TimestampedMidiEvent)>,
     garbage_tx: Producer<AudioGarbage>,
+    ui_release_mask: Arc<AtomicU16>,
     panic_generation: Arc<AtomicU64>,
     applied_generation: u64,
     velocity_cons: VelocityCurveConsumer,
@@ -569,6 +623,11 @@ impl AudioEngineKernel {
         // Snapshot both FIFO tails *before* acquiring the generation. Newer messages stay
         // queued for the next block, so a concurrent panic cannot discard post-panic notes.
         let commands = self.command_rx.slots();
+        let ui_release_mask = if self.ui_release_mask.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            self.ui_release_mask.swap(0, Ordering::Acquire)
+        };
         let live_events = self.ui_midi_rx.slots();
         let generation = self.panic_generation.load(Ordering::Acquire);
         if generation != self.applied_generation {
@@ -587,9 +646,14 @@ impl AudioEngineKernel {
             &mut self.hardware,
             callback_monotonic_us,
             generation,
-            |event| {
-                self.scheduler
-                    .push_hardware_event(event, &velocity_curve, &mut self.event_scratch);
+            &self.telemetry,
+            |event, cc88| {
+                self.scheduler.push_hardware_event(
+                    event,
+                    cc88,
+                    &velocity_curve,
+                    &mut self.event_scratch,
+                );
             },
         );
         for _ in 0..live_events {
@@ -599,6 +663,11 @@ impl AudioEngineKernel {
                 self.scheduler
                     .push_live_event(event, &velocity_curve, &mut self.event_scratch);
             }
+        }
+
+        if ui_release_mask != 0 {
+            self.scheduler
+                .release_ui_channels(ui_release_mask, &mut self.event_scratch);
         }
 
         // 4. Advance sample-accurate SMF timeline across the entire host block.
@@ -753,7 +822,8 @@ impl AudioEngineKernel {
             };
             let required = match next {
                 AudioCommand::HardwareMidi(_) => usize::from(self.hardware[0].rx.is_some()),
-                AudioCommand::HardwareMidiAt(slot, _) => {
+                AudioCommand::HardwareMidiAt(slot, _)
+                | AudioCommand::ManagedHardwareMidi(slot, ..) => {
                     usize::from(self.hardware[*slot].rx.is_some())
                 }
                 AudioCommand::LoadSmf(_) => self.scheduler.load_retirements(),
@@ -780,10 +850,13 @@ impl AudioEngineKernel {
             let mut retired = [None, None];
             match cmd {
                 AudioCommand::HardwareMidi(rx) => {
-                    retired[0] = self.hardware[0].replace(rx);
+                    retired[0] = self.hardware[0].replace(rx, None);
                 }
                 AudioCommand::HardwareMidiAt(slot, rx) => {
-                    retired[0] = self.hardware[slot].replace(rx);
+                    retired[0] = self.hardware[slot].replace(rx, None);
+                }
+                AudioCommand::ManagedHardwareMidi(slot, rx, flag) => {
+                    retired[0] = self.hardware[slot].replace(rx, Some(flag));
                 }
                 AudioCommand::InsertSlot {
                     slot_id,
@@ -885,11 +958,13 @@ pub fn create_audio_engine(
         config.buffer_frames,
     ));
 
+    let ui_release_mask = Arc::new(AtomicU16::new(0));
     let panic_generation = Arc::new(AtomicU64::new(0));
     let handle = AudioEngineHandle {
         submitted_commands: 0,
         command_tx,
         ui_midi_tx,
+        ui_release_mask: Arc::clone(&ui_release_mask),
         hardware_capacity: config.live_midi_capacity.max(64),
         garbage_rx: Some(garbage_rx),
         panic_generation: Arc::clone(&panic_generation),
@@ -907,6 +982,7 @@ pub fn create_audio_engine(
         processed_commands: 0,
         command_rx,
         ui_midi_rx,
+        ui_release_mask,
         hardware: std::array::from_fn(|_| HardwareInput::default()),
         garbage_tx,
         panic_generation,
@@ -1473,6 +1549,119 @@ mod tests {
         Ok(())
     }
 
+    fn hardware_cc(channel: u8, cc: u8, value: u8) -> SampleAccurateEvent {
+        SampleAccurateEvent {
+            hardware_input: true,
+            ..SampleAccurateEvent::control_change(0, channel, cc, value)
+        }
+    }
+
+    #[test]
+    fn hardware_overflow_releases_only_the_failed_connection() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig {
+            live_midi_capacity: 64,
+            ..AudioEngineConfig::default()
+        })?;
+        handle.load_smf(Arc::new(generate_expressive_piano_demo()?))?;
+        handle.set_playing(true)?;
+        let mut first = handle.connect_hardware_midi()?;
+        let mut other = handle.connect_hardware_midi_at(1)?;
+        first(TimestampedMidiEvent::note_on(1, 0, 60, 100, 1, 0));
+        for cc in [64, 66, 67] {
+            first(TimestampedMidiEvent::control_change(1, 0, cc, 31, 1, 0));
+        }
+        first(TimestampedMidiEvent::pitch_bend(1, 0, 9000, 1, 0));
+        first(TimestampedMidiEvent::control_change(1, 0, 88, 17, 1, 0));
+        other(TimestampedMidiEvent::note_on(1, 1, 62, 100, 2, 0));
+        handle.push_live_midi(TimestampedMidiEvent::note_on(1, 2, 64, 100, 0, 0))?;
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 2);
+        let playing = kernel.scheduler.smf_active_voices().active_count();
+        assert!(playing > 0);
+        for _ in 0..64 {
+            first(TimestampedMidiEvent::note_on(3, 0, 70, 100, 1, 0));
+        }
+        first(TimestampedMidiEvent::note_off(3, 0, 60, 0, 1, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 4);
+        assert_eq!(handle.telemetry_snapshot().event_drop_count, 65);
+        assert_eq!(kernel.scheduler.smf_active_voices().active_count(), playing);
+        assert!(handle.telemetry_snapshot().is_playing);
+        assert_eq!(kernel.hardware[0].cc88.pending_lsb(0), None);
+        let active = kernel.scheduler.live_active_voices();
+        assert!(active.is_active(1, 62) && active.is_active(2, 64));
+        assert_eq!(active.active_count(), 2);
+        for cc in [64, 66, 67] {
+            assert!(kernel.event_scratch.contains(&hardware_cc(0, cc, 0)));
+        }
+        assert!(kernel.event_scratch.contains(&SampleAccurateEvent {
+            hardware_input: true,
+            ..SampleAccurateEvent::pitch_bend(0, 0, 8192)
+        }));
+        first(TimestampedMidiEvent::note_on(5, 0, 61, 100, 1, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 6);
+        assert!(kernel.scheduler.live_active_voices().is_active(0, 61));
+        let mut replacement = handle.connect_hardware_midi()?;
+        replacement(TimestampedMidiEvent::note_on(7, 0, 63, 100, 1, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 8);
+        for _ in 0..65 {
+            first(TimestampedMidiEvent::note_off(9, 0, 63, 0, 1, 0));
+        }
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 10);
+        assert!(kernel.scheduler.live_active_voices().is_active(0, 63));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_block_overflow_preserves_other_parts_and_the_pc_keyboard() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let mut burst = handle.connect_hardware_midi_at(0)?;
+        let mut other = handle.connect_hardware_midi_at(1)?;
+        handle.push_live_midi(TimestampedMidiEvent::note_on(0, 0, 60, 90, 0, 0))?;
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 1);
+        other(TimestampedMidiEvent::note_on(2, 1, 60, 90, 2, 0));
+        for _ in 1..BLOCK_EVENT_SCRATCH_CAPACITY {
+            burst(TimestampedMidiEvent::note_on(3, 0, 60, 90, 1, 0));
+        }
+        other(TimestampedMidiEvent::note_on(4, 1, 61, 90, 2, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 5);
+        let active = kernel.scheduler.live_active_voices();
+        assert_eq!(active.active_count(), 3);
+        assert!(active.is_active(0, 60));
+        assert!(active.is_active(1, 60) && active.is_active(1, 61));
+        assert!(kernel.event_scratch.contains(&hardware_cc(0, 120, 0)));
+        assert!(!kernel.event_scratch.contains(&hardware_cc(1, 120, 0)));
+        assert_eq!(
+            handle.telemetry_snapshot().event_drop_count,
+            BLOCK_EVENT_SCRATCH_CAPACITY as u64 - 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_prefix_is_local_to_one_connection() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let mut first = handle.connect_hardware_midi()?;
+        let mut other = handle.connect_hardware_midi_at(1)?;
+        let prefix = TimestampedMidiEvent::control_change(1, 0, 88, 17, 1, 0);
+        first(prefix);
+        other(TimestampedMidiEvent::note_on(2, 0, 62, 100, 2, 0));
+        handle.push_live_midi(TimestampedMidiEvent::note_on(2, 0, 64, 100, 0, 0))?;
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
+        assert_eq!(kernel.hardware[0].cc88.pending_lsb(0), Some(17));
+        let mut replacement = handle.connect_hardware_midi()?;
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 4);
+        assert_eq!(kernel.hardware[0].cc88.pending_lsb(0), None);
+        replacement(prefix);
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 5);
+        handle.panic()?;
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 6);
+        assert_eq!(kernel.hardware[0].cc88.pending_lsb(0), None);
+        replacement(prefix);
+        drop(replacement);
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 7);
+        assert_eq!(kernel.hardware[0].cc88.pending_lsb(0), None);
+        Ok(())
+    }
+
     #[test]
     fn hardware_merges_pedal_and_keys_by_time_then_slot_then_fifo() -> Result<(), AudioError> {
         let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
@@ -1485,10 +1674,7 @@ mod tests {
         kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
         let events = &kernel.event_scratch;
         assert_eq!(events.len(), 4);
-        assert_eq!(
-            events[0],
-            SampleAccurateEvent::control_change(0, 0, 66, 127)
-        );
+        assert_eq!(events[0], hardware_cc(0, 66, 127));
         assert!(matches!(
             events[1].kind,
             msk_plugin::PluginEventKind::NoteOn { pitch: 60, .. }
@@ -1497,7 +1683,7 @@ mod tests {
             events[2].kind,
             msk_plugin::PluginEventKind::NoteOn { pitch: 62, .. }
         ));
-        assert_eq!(events[3], SampleAccurateEvent::control_change(0, 0, 66, 0));
+        assert_eq!(events[3], hardware_cc(0, 66, 0));
         Ok(())
     }
 
@@ -1517,11 +1703,12 @@ mod tests {
         drop(pedal);
         kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 2);
         assert_eq!(kernel.scheduler.live_active_voices().active_count(), 2);
-        assert!(kernel.event_scratch.windows(2).any(|pair| pair
-            == [
-                SampleAccurateEvent::control_change(0, 1, 64, 127),
-                SampleAccurateEvent::control_change(0, 1, 64, 0),
-            ]));
+        assert!(
+            kernel
+                .event_scratch
+                .windows(2)
+                .any(|pair| pair == [hardware_cc(1, 64, 127), hardware_cc(1, 64, 0),])
+        );
         let _replacement = handle.connect_hardware_midi_at(15)?;
         first(TimestampedMidiEvent::note_on(3, 1, 60, 100, 1, 0));
         kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
@@ -1550,19 +1737,11 @@ mod tests {
         let active = kernel.scheduler.live_active_voices();
         assert!(active.is_active(0, 48) && active.is_active(3, 70));
         assert_eq!(active.active_count(), 2);
-        assert!(
-            kernel
-                .event_scratch
-                .contains(&SampleAccurateEvent::control_change(0, 4, 64, 0))
-        );
-        assert!(
-            kernel
-                .event_scratch
-                .contains(&SampleAccurateEvent {
-                    hardware_note: true,
-                    ..SampleAccurateEvent::note_off(0, 4, 60, 0.0)
-                })
-        );
+        assert!(kernel.event_scratch.contains(&hardware_cc(4, 64, 0)));
+        assert!(kernel.event_scratch.contains(&SampleAccurateEvent {
+            hardware_input: true,
+            ..SampleAccurateEvent::note_off(0, 4, 60, 0.0)
+        }));
         assert_eq!(handle.collect_garbage(), 1);
 
         second(TimestampedMidiEvent::note_on(7, 3, 71, 100, 2, 0));
@@ -1647,11 +1826,16 @@ mod tests {
     }
 
     #[test]
-    fn rejected_input_release_requests_emergency_silence() -> Result<(), AudioError> {
+    fn rejected_ui_release_does_not_silence_hardware_on_the_same_channel() -> Result<(), AudioError>
+    {
         let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig {
             live_midi_capacity: 64,
             ..Default::default()
         })?;
+        handle.set_slot_bypass(1, true)?;
+        handle.set_hardware_mix([[0., 1.]; 16]);
+        let mut other = handle.connect_hardware_midi()?;
+        other(TimestampedMidiEvent::note_on(0, 0, 60, 100, 1, 0));
         handle.push_live_midi(TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0))?;
         kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 0);
         for _ in 0..64 {
@@ -1663,6 +1847,8 @@ mod tests {
             Err(AudioError::LiveMidiQueueFull)
         ));
         kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 1_000);
+        assert!(handle.telemetry_snapshot().peak_right > 0.0);
+        assert_eq!(kernel.scheduler.live_active_voices().active_count(), 1);
         assert_eq!(handle.telemetry_snapshot().peak_left, 0.0);
         assert_eq!(handle.telemetry_snapshot().event_drop_count, 1);
         Ok(())

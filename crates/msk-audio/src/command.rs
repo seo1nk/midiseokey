@@ -14,6 +14,12 @@ pub enum AudioCommand {
     HardwareMidi(rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
     /// Replaces only the specified hardware input (0..16).
     HardwareMidiAt(usize, rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
+    /// Hardware FIFO with a connection-local overflow handshake.
+    ManagedHardwareMidi(
+        usize,
+        rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
     /// Non-destructively inserts or replaces a single prepared slot (`0..MAX_SLOTS`).
     InsertSlot {
         /// Target slot index (`0..MAX_SLOTS`).
@@ -74,6 +80,11 @@ pub enum AudioCommand {
 /// Retired heap objects sent from the real-time audio thread to a background collector thread
 /// via `rtrb` so `Drop` / `free()` NEVER executes on the audio thread.
 pub enum AudioGarbage {
+    /// Retire the overflow flag together with its receiver off the audio thread.
+    ManagedHardwareMidi(
+        rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
     /// Old hardware receiver, including any stale queued notes.
     HardwareMidi(rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
     /// Retired plugin slot (and its underlying VST3 / AU / SoundFont / DSP instance).

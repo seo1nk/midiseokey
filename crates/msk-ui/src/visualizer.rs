@@ -4,9 +4,11 @@
 //! Renders a [`msk_scene::VisualizerScene`] including:
 //! - Dark Oklch pedal-responsive background gradient, OBS Transparent 88px horizon glow,
 //!   or ChromaKey spill-suppressed solid backdrop
-//! - Rounded note bars with velocity-linked vertical gradient & analytical box-shadow glow
+//! - Light strings with per-channel envelopes or classic key-width note bars
 //! - Accurate 88-key (`A0`..=`C8`) white & black piano keyboard with active hit highlights
 //! - Window-local projection buffers fed by the shared controller timeline.
+
+mod strings;
 
 use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO, VisualFrame};
 use gpui::{
@@ -43,12 +45,13 @@ impl WindowProjection {
         if surface.projector.config() != frame.config {
             surface.projector.set_config(frame.config.clone())?;
         }
-        surface.projector.project_layered_into(
+        surface.projector.project_with_controls(
             frame.song_notes.iter().copied().map(ProjectableNote::from),
             frame.song_time,
             frame.live_notes.iter().copied().map(ProjectableNote::from),
             frame.live_time,
             frame.pedal,
+            frame.timing,
             &mut surface.scene,
         );
         Ok(())
@@ -188,7 +191,10 @@ pub fn paint_visualizer_scene(
     // 2. Note Bars — Analytical Outer Glow Pass (disabled in ChromaKey mode to eliminate color spill)
     if !spill_suppressed {
         for bar in &scene.note_bars {
-            if bar.outer_glow_radius_px <= 0.1 || bar.outer_glow_rgba.a <= 0.002 {
+            if bar.trace.is_some()
+                || bar.outer_glow_radius_px <= 0.1
+                || bar.outer_glow_rgba.a <= 0.002
+            {
                 continue;
             }
             let bar_bounds = local_rect_to_bounds(origin_x, origin_y, bar.rect);
@@ -212,40 +218,60 @@ pub fn paint_visualizer_scene(
         }
     }
 
-    // 3. Note Bars — Rounded Body with Velocity-Linked Gradient & Inner Specular Edge
-    for bar in &scene.note_bars {
-        let bar_bounds = local_rect_to_bounds(origin_x, origin_y, bar.rect);
-        let radii = Corners::all(px(bar.corner_radius_px));
-        let fill_hsla = rgba_to_hsla(bar.fill_rgba);
-        let highlight_hsla = rgba_to_hsla(bar.inner_highlight_rgba);
+    if scene
+        .note_bars
+        .first()
+        .is_some_and(|bar| bar.trace.is_some())
+    {
+        let mask = gpui::ContentMask {
+            bounds: Bounds::new(
+                bounds.origin,
+                size(bounds.size.width, px(scene.viewport.keyboard_top_y())),
+            ),
+        };
+        window.with_content_mask(Some(mask), |window| {
+            for bar in &scene.note_bars {
+                if let Some(trace) = &bar.trace {
+                    strings::paint_string(window, origin_x, origin_y, bar, trace, spill_suppressed);
+                }
+            }
+        });
+    } else {
+        // 3. Note Bars — Rounded Body with Velocity-Linked Gradient & Inner Specular Edge
+        for bar in &scene.note_bars {
+            let bar_bounds = local_rect_to_bounds(origin_x, origin_y, bar.rect);
+            let radii = Corners::all(px(bar.corner_radius_px));
+            let fill_hsla = rgba_to_hsla(bar.fill_rgba);
+            let highlight_hsla = rgba_to_hsla(bar.inner_highlight_rgba);
 
-        let bar_bg = linear_gradient(
-            180.0,
-            linear_color_stop(highlight_hsla, 0.0),
-            linear_color_stop(fill_hsla, 0.35),
-        )
-        .color_space(ColorSpace::Oklab);
+            let bar_bg = linear_gradient(
+                180.0,
+                linear_color_stop(highlight_hsla, 0.0),
+                linear_color_stop(fill_hsla, 0.35),
+            )
+            .color_space(ColorSpace::Oklab);
 
-        window.paint_quad(quad(
-            bar_bounds,
-            radii,
-            bar_bg,
-            Edges::all(px(0.0)),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
+            window.paint_quad(quad(
+                bar_bounds,
+                radii,
+                bar_bg,
+                Edges::all(px(0.0)),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
 
-        // In ChromaKey spill-suppression mode (or active hit), add crisp inner luminance
-        // without translucent outer halo bleeding into the green/blue key background.
-        if (spill_suppressed || bar.is_active_hit) && bar.rect.height >= 4.0 {
-            let inset_shadow = BoxShadow {
-                color: highlight_hsla.opacity(if spill_suppressed { 0.65 } else { 0.38 }),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(3.0),
-                spread_radius: px(0.5),
-                inset: true,
-            };
-            window.paint_inset_shadows(bar_bounds, radii, &[inset_shadow]);
+            // In ChromaKey spill-suppression mode (or active hit), add crisp inner luminance
+            // without translucent outer halo bleeding into the green/blue key background.
+            if (spill_suppressed || bar.is_active_hit) && bar.rect.height >= 4.0 {
+                let inset_shadow = BoxShadow {
+                    color: highlight_hsla.opacity(if spill_suppressed { 0.65 } else { 0.38 }),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(3.0),
+                    spread_radius: px(0.5),
+                    inset: true,
+                };
+                window.paint_inset_shadows(bar_bounds, radii, &[inset_shadow]);
+            }
         }
     }
 
@@ -395,6 +421,7 @@ pub fn paint_visualizer_scene(
             BorderStyle::Solid,
         ));
     }
+    strings::paint_contacts(window, origin_x, origin_y, scene);
 }
 
 #[inline]
@@ -465,6 +492,7 @@ mod tests {
             live_notes: &live,
             live_time: 500_100,
             pedal: 0.6,
+            timing: Default::default(),
         };
         let wide = Viewport::new(1920.0, 360.0, 0.2)?;
         let tall = Viewport::new(960.0, 720.0, 0.2)?;

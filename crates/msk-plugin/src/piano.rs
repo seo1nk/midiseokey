@@ -16,6 +16,7 @@ use crate::processor::{
     RealtimeAudioProcessor, SampleAccurateEvent, validate_prepare_params,
 };
 use core::f32::consts::TAU;
+use msk_core::piano_envelope::{damper_lift, decay_times, strike_gain};
 use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN};
 
 /// Parameter ID for the normalized master gain.
@@ -163,14 +164,13 @@ impl PianoVoice {
         self.brightness = (0.18 + 0.82 * vel_bright) * una_corda_mellow;
 
         // Soft pedal also gently attenuates strike gain (~-2.8 dB at full una corda).
-        let gain_scale = (0.12 + 0.88 * vel.powf(1.35)) * (1.0 - 0.28 * soft);
+        let gain_scale = strike_gain(vel) * (1.0 - 0.28 * soft);
 
         // Register-dependent free string decay time: bass ~6.5s, middle C ~3.2s, top treble ~0.75s.
-        let base_tau_sec = 6.5 * (0.115_f32).powf(key_pos);
+        let (base_tau_sec, damp_tau_sec) = decay_times(pitch);
         self.free_decay_mult = (-1.0 / (base_tau_sec * sample_rate)).exp();
 
         // Natural felt damper release decay (~65ms treble to ~145ms bass).
-        let damp_tau_sec = 0.145 - 0.080 * key_pos;
         self.fast_damp_mult = (-1.0 / (damp_tau_sec * sample_rate)).exp();
 
         // Hammer attack speed: sharper at forte (~1.8 ms), gentler at pianissimo / una corda (~6 ms).
@@ -257,8 +257,7 @@ impl PianoVoice {
             self.fast_damp_mult
         } else {
             // Half-pedal continuous zone (0.15..0.75): smooth log-domain blend between damped and free decay!
-            let t = (sustain_norm - 0.15) / 0.60;
-            let shaped = t * t * (3.0 - 2.0 * t); // smoothstep
+            let shaped = damper_lift(sustain_norm);
             self.fast_damp_mult + (self.free_decay_mult - self.fast_damp_mult) * shaped
         };
 

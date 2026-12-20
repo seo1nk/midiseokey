@@ -277,6 +277,7 @@ struct IndexedSong {
     playback: PreparedSmfPlayback,
     notes: SmfNoteIndex,
     minimap: NoteDensityMinimap,
+    controls: msk_scene::StringControls,
 }
 
 impl IndexedSong {
@@ -290,7 +291,12 @@ impl IndexedSong {
     }
 
     fn new(smf: LoadedSmf) -> Result<Self, UiError> {
+        let mut controls = msk_scene::StringControls::default();
+        for event in &smf.events {
+            controls.push(event.time_us, event.event);
+        }
         Ok(Self {
+            controls,
             notes: smf.build_note_index(),
             minimap: compute_note_density_minimap(
                 &smf.notes,
@@ -310,6 +316,7 @@ pub(crate) struct VisualFrame<'a> {
     pub live_notes: &'a [msk_scene::LiveNoteSpan],
     pub live_time: u64,
     pub pedal: f32,
+    pub timing: msk_scene::StringTiming<'a>,
 }
 
 /// Central `gpui` application entity coordinating audio, MIDI, recording, visualization, and windows.
@@ -660,7 +667,12 @@ impl AppController {
         }
 
         let span_us = (f64::from(self.visualizer_config.time_span_sec) * 1_000_000.0) as u64;
-        let prune_cutoff = now_us.saturating_sub(span_us.saturating_add(50_000));
+        let tail_us = if self.visualizer_config.note_style == msk_scene::NoteStyle::LightStrings {
+            msk_scene::TAIL_US
+        } else {
+            0
+        };
+        let prune_cutoff = now_us.saturating_sub(span_us.max(tail_us).saturating_add(50_000));
         self.live_tracker.prune_before(prune_cutoff);
 
         let mut cc64 = self.live_tracker.sustain_cc64();
@@ -683,8 +695,11 @@ impl AppController {
                     FlowMode::Rising => (t.saturating_sub(span_us), t),
                     FlowMode::Falling => (t, t.saturating_add(span_us)),
                 };
+                // The horizon light outlives the physical bar, including in falling mode.
+                let release_lo =
+                    t.saturating_sub((tail_us as f64 * telemetry.playback_speed) as u64);
                 song.notes
-                    .query_overlapping_into(lo, hi, &mut self.visible_notes);
+                    .query_overlapping_into(lo.min(release_lo), hi, &mut self.visible_notes);
                 cc64 = cc64.max(song.playback.chase_index.sustain_cc64_at(t));
             }
         }
@@ -701,6 +716,11 @@ impl AppController {
             live_notes: self.live_tracker.spans(),
             live_time: self.last_frame_us,
             pedal: self.pedal_smoother.value(),
+            timing: msk_scene::StringTiming {
+                song: self.song.as_ref().map(|song| &song.controls),
+                live: Some(self.live_tracker.controls()),
+                speed: self.cached_telemetry.playback_speed,
+            },
         }
     }
 
@@ -1746,7 +1766,28 @@ impl AppController {
         cx.notify();
     }
 
-    /// Switches note coloring mode (`Velocity` / `Track`).
+    pub(crate) fn set_note_style(&mut self, style: msk_scene::NoteStyle, cx: &mut Context<Self>) {
+        self.visualizer_config.note_style = style;
+        cx.notify();
+    }
+
+    pub(crate) fn set_response(
+        &mut self,
+        channel: Option<usize>,
+        response: msk_scene::Response,
+        cx: &mut Context<Self>,
+    ) {
+        let responses = &mut self.visualizer_config.responses;
+        if let Some(ch) = channel {
+            responses[ch] = response;
+        } else {
+            responses.fill(response);
+        }
+        self.status_message = format!("Visual envelope · {response:?}");
+        cx.notify();
+    }
+
+    /// Switches note coloring mode by velocity, track, or MIDI channel.
     pub fn set_coloring_mode(&mut self, mode: ColoringMode, cx: &mut Context<Self>) {
         self.visualizer_config.coloring_mode = mode;
         self.status_message = format!("Coloring: {mode:?}");

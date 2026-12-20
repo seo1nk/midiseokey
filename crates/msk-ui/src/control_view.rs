@@ -96,6 +96,7 @@ pub struct ControlWindowView {
     focus_handle: FocusHandle,
     seekbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     tab: Tab,
+    response_channel: Option<usize>,
     show_keys: Option<bool>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
     #[cfg(target_os = "macos")]
@@ -138,6 +139,7 @@ impl ControlWindowView {
             focus_handle,
             seekbar_bounds: Rc::new(Cell::new(Bounds::default())),
             tab: Tab::Sound,
+            response_channel: None,
             show_keys: None,
             dragging: None,
             #[cfg(target_os = "macos")]

@@ -67,9 +67,17 @@ cargo run --release -- path/to/performance.mid
 The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
 
 - In **MIDI input**, use **Refresh** and **Connect** to connect a keyboard. **Next device** cycles through the remaining inputs. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
-- In **Display**, choose a theme, color notes by velocity or track, and adjust the visual response and audio/visual offset.
+- In **Display**, choose a theme, color notes by velocity, track or channel, and adjust the visual response and audio/visual offset.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
 - **Record** starts live MIDI capture. **Stop recording** saves it. **Save last take** exports recent playing even if you forgot to press Record. Both write to `./recordings/`.
+
+### Read light strings
+
+**Display → Light strings** is the default for both the control window and ViewOnly. A filled point marks the strike and a hollow point marks physical release. A thin core stays visible throughout the hold. The changing width and brightness show the visual envelope, including MIDI expression (CC11). The keyboard edge glows separately for up to three seconds after release. **Bars** restores the previous key-width view.
+
+- Choose **Color by → Track** for separate tracks or **Channel** for multiple parts in a single track. Circles, squares and diamonds repeat in track or channel order. Overlapping parts on one pitch share the key width in separate lanes.
+- Under **Envelope**, use the arrows to select **All channels** or one MIDI channel. **Piano** uses the built-in piano's register-dependent decay and continuous damper pedal (CC64). **Organ** holds, **Strings** swells and **Bass** decays quickly.
+- These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. Live and file inputs keep separate pedal and expression histories.
 
 ### Choose an audio output
 

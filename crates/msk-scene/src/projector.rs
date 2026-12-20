@@ -11,6 +11,9 @@
 use crate::delay_queue::LiveNoteSpan;
 use crate::error::SceneError;
 use crate::keyboard::{KeyGeometry, KeyboardLayout, Rect};
+use crate::strings::{
+    Envelope, NoteStyle, Response, StringTiming, StringTrace, TAIL_US, separate_parts,
+};
 use msk_core::{
     ColorTheme, ColorThemeId, PIANO_KEY_COUNT, PIANO_MAX_PITCH, PIANO_MIN_PITCH, Rgba, SmfNoteSpan,
     VelocityCurvePair,
@@ -40,6 +43,8 @@ pub enum ColoringMode {
     Velocity,
     /// Per-track palette with velocity-modulated lightness.
     Track,
+    /// Per MIDI channel, including format-0 files and live controllers.
+    Channel,
 }
 
 /// Background rendering and OBS capture compositing mode.
@@ -135,9 +140,13 @@ impl Viewport {
 pub struct VisualizerConfig {
     /// `Falling` or `Rising` note flow mode.
     pub flow_mode: FlowMode,
+    /// Light strings or original full-width bars.
+    pub note_style: NoteStyle,
+    /// Visual response for each of the 16 MIDI channels.
+    pub responses: [Response; 16],
     /// Visible vertical time span in seconds (default `2.4s`).
     pub time_span_sec: f32,
-    /// `Velocity` or `Track` coloring mode.
+    /// Color by velocity, track or MIDI channel.
     pub coloring_mode: ColoringMode,
     /// Active preset color theme.
     pub theme_id: ColorThemeId,
@@ -153,6 +162,8 @@ impl Default for VisualizerConfig {
     fn default() -> Self {
         Self {
             flow_mode: FlowMode::Rising,
+            note_style: NoteStyle::default(),
+            responses: [Response::Piano; 16],
             time_span_sec: DEFAULT_TIME_SPAN_SEC,
             coloring_mode: ColoringMode::Velocity,
             theme_id: ColorThemeId::ObsidianGold,
@@ -270,6 +281,8 @@ pub struct ProjectedNoteBar {
     pub outer_glow_radius_px: f32,
     /// `true` if this note is actively depressed at `visual_time_us`.
     pub is_active_hit: bool,
+    /// Envelope and endpoint markers, absent for classic bars.
+    pub trace: Option<StringTrace>,
 }
 
 /// Single projected piano key state for rendering.
@@ -285,6 +298,8 @@ pub struct ProjectedKey {
     pub fill_rgba: Rgba,
     /// Outer key hit glow color (`alpha == 0.0` when unpressed or in ChromaKey spill-suppression mode).
     pub glow_rgba: Rgba,
+    /// Current string or tail at the keyboard horizon, independent of physical key state.
+    pub resonance: Rgba,
 }
 
 /// Complete resolution-independent frame scene ready for `gpui` or Phase 2 offscreen rendering.
@@ -508,12 +523,43 @@ impl VisualizerProjector {
         ISmf: IntoIterator<Item = ProjectableNote>,
         ILive: IntoIterator<Item = ProjectableNote>,
     {
+        self.project_with_controls(
+            smf_notes,
+            smf_visual_time_us,
+            live_notes,
+            live_now_us,
+            pedal_smoothed,
+            StringTiming::default(),
+            out,
+        );
+    }
+
+    /// Projects both layers with independent controller histories and playback rate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_with_controls<ISmf, ILive>(
+        &self,
+        smf_notes: ISmf,
+        smf_visual_time_us: Option<u64>,
+        live_notes: ILive,
+        live_now_us: u64,
+        pedal_smoothed: f32,
+        timing: StringTiming<'_>,
+        out: &mut VisualizerScene,
+    ) where
+        ISmf: IntoIterator<Item = ProjectableNote>,
+        ILive: IntoIterator<Item = ProjectableNote>,
+    {
+        let strings = self.config.note_style == NoteStyle::LightStrings;
+        let mut resonance = [Rgba::TRANSPARENT; PIANO_KEY_COUNT];
         let theme = ColorTheme::from_id(self.config.theme_id);
         let pedal = pedal_smoothed.clamp(0.0, 1.0);
         let y_key = self.layout.keyboard_top_y();
         let time_span_us = (f64::from(self.config.time_span_sec) * 1_000_000.0).max(1.0);
         let px_per_us = f64::from(y_key) / time_span_us;
-        let spill_suppressed = matches!(self.config.background_mode, BackgroundMode::ChromaKey { .. });
+        let spill_suppressed = matches!(
+            self.config.background_mode,
+            BackgroundMode::ChromaKey { .. }
+        );
 
         out.viewport = self.viewport;
         out.visual_time_us = smf_visual_time_us.unwrap_or(live_now_us);
@@ -530,14 +576,14 @@ impl VisualizerProjector {
             .map(|time| {
                 smf_notes
                     .into_iter()
-                    .map(move |note| (note, self.config.flow_mode, time))
+                    .map(move |note| (note, self.config.flow_mode, time, false))
             })
             .into_iter()
             .flatten();
         let live = live_notes
             .into_iter()
-            .map(|note| (note, FlowMode::Rising, live_now_us));
-        for (note, flow_mode, visual_time_us) in song.chain(live) {
+            .map(|note| (note, FlowMode::Rising, live_now_us, true));
+        for (note, flow_mode, visual_time_us, is_live) in song.chain(live) {
             let t_vis_f = visual_time_us as f64;
             let window_start_f = match flow_mode {
                 FlowMode::Falling => t_vis_f,
@@ -579,16 +625,54 @@ impl VisualizerProjector {
                 }
             };
 
-            if !overlaps && !is_active_hit {
+            let speed = if is_live { 1. } else { timing.speed };
+            let tail = strings
+                && note.end_us.is_some_and(|end| {
+                    end <= visual_time_us && visual_time_us - end < (TAIL_US as f64 * speed) as u64
+                });
+            if !overlaps && !is_active_hit && !tail {
                 continue;
             }
 
-            let visual_vel = self.config.velocity_curves.evaluate_visual(note.velocity_norm);
+            let visual_vel = self
+                .config
+                .velocity_curves
+                .evaluate_visual(note.velocity_norm);
+            let envelope = strings.then(|| {
+                Envelope::new(
+                    note,
+                    self.config.responses[usize::from(note.channel & 15)],
+                    if is_live { timing.live } else { timing.song },
+                    speed,
+                    pedal,
+                    visual_vel,
+                )
+            });
+            let light = if is_active_hit || tail {
+                envelope.as_ref().map_or(0., |e| e.light(visual_time_us))
+            } else {
+                0.
+            };
+            if !overlaps && !is_active_hit && light < 0.01 {
+                continue;
+            }
             let base_oklch = match self.config.coloring_mode {
                 ColoringMode::Velocity => theme.note_oklch_for_velocity(visual_vel),
                 ColoringMode::Track => theme.note_oklch_for_track(note.track_index, visual_vel),
+                ColoringMode::Channel => {
+                    theme.note_oklch_for_track(u16::from(note.channel), visual_vel)
+                }
             };
             let fill_rgba = base_oklch.to_rgba(1.0);
+            if light >= 0.01 {
+                let entry = &mut resonance[(note.pitch - PIANO_MIN_PITCH) as usize];
+                if light > entry.a {
+                    *entry = fill_rgba.with_alpha(light);
+                }
+            }
+            if !overlaps && !is_active_hit {
+                continue;
+            }
             let inner_highlight_rgba = msk_core::Oklch::new(
                 (base_oklch.l + 0.14).min(0.98),
                 base_oklch.c * 0.85,
@@ -665,7 +749,21 @@ impl VisualizerProjector {
                 outer_glow_rgba,
                 outer_glow_radius_px,
                 is_active_hit,
+                trace: envelope.map(|e| {
+                    e.trace(
+                        flow_mode,
+                        self.config.coloring_mode,
+                        is_live,
+                        visual_time_us,
+                        time_span_us as u64,
+                        bar_height,
+                    )
+                }),
             });
+        }
+
+        if strings {
+            separate_parts(&mut out.note_bars);
         }
 
         // Only the white/black layering matters. Partition in place in linear time.
@@ -691,7 +789,11 @@ impl VisualizerProjector {
             let glow_rgba = if !pressed || spill_suppressed {
                 Rgba::TRANSPARENT
             } else {
-                let alpha = (0.18 + 0.30 * visual_vel).clamp(0.0, 0.50);
+                let alpha = if strings {
+                    resonance[idx].a * 0.48
+                } else {
+                    (0.18 + 0.30 * visual_vel).clamp(0.0, 0.50)
+                };
                 let raw = active_color.with_alpha(alpha);
                 if matches!(self.config.background_mode, BackgroundMode::Transparent) {
                     raw.to_premultiplied()
@@ -705,6 +807,7 @@ impl VisualizerProjector {
                 visual_velocity: visual_vel,
                 fill_rgba,
                 glow_rgba,
+                resonance: resonance[idx],
             });
         }
     }

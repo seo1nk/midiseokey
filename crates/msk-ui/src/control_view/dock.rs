@@ -321,6 +321,7 @@ impl ControlWindowView {
         for (name, mode) in [
             ("Velocity", ColoringMode::Velocity),
             ("Track", ColoringMode::Track),
+            ("Channel", ColoringMode::Channel),
         ] {
             colors = colors.child(
                 pill_btn(name, name, config.coloring_mode == mode, ACCENT_GOLD).on_click(
@@ -331,7 +332,7 @@ impl ControlWindowView {
                 ),
             );
         }
-        row()
+        let settings = row()
             .gap_6()
             .child(column().gap_2().child(themes).child(colors))
             .child(divider().h(px(60.)))
@@ -353,7 +354,71 @@ impl ControlWindowView {
                         AppController::adjust_manual_av_offset_ms,
                         AppController::reset_manual_av_offset_ms,
                     )),
+            );
+        column()
+            .gap_2()
+            .child(self.string_settings(cx))
+            .child(settings)
+    }
+
+    fn string_settings(&self, cx: &Context<Self>) -> Div {
+        use msk_scene::{NoteStyle, Response};
+        let config = self.controller.read(cx).visualizer_config();
+        let mut settings = row().gap_1().child(caption("Notes").mr_2());
+        for (label, style) in [
+            ("Light strings", NoteStyle::LightStrings),
+            ("Bars", NoteStyle::Bars),
+        ] {
+            settings = settings.child(
+                pill_btn(label, label, config.note_style == style, ACCENT_GOLD).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        v.controller.update(cx, |c, cx| c.set_note_style(style, cx))
+                    }),
+                ),
+            );
+        }
+        if config.note_style == NoteStyle::Bars {
+            return settings;
+        }
+        let ch = self.response_channel;
+        let pick = |label: &'static str, direction: usize| {
+            pill_btn(label, label, false, TEXT_MUTED).on_click(cx.listener(move |v, _, _, cx| {
+                let index = (v.response_channel.map_or(0, |n| n + 1) + direction) % 17;
+                v.response_channel = index.checked_sub(1);
+                cx.notify();
+            }))
+        };
+        settings = settings
+            .child(divider().mx_3())
+            .child(caption("Envelope").mr_2())
+            .child(pick("‹", 16))
+            .child(
+                div()
+                    .w(px(84.))
+                    .text_center()
+                    .text_xs()
+                    .child(ch.map_or_else(
+                        || "All channels".to_owned(),
+                        |n| format!("Channel {}", n + 1),
+                    )),
             )
+            .child(pick("›", 1))
+            .child(divider());
+        for (label, response) in [
+            ("Piano", Response::Piano),
+            ("Organ", Response::Organ),
+            ("Strings", Response::Strings),
+            ("Bass", Response::Bass),
+        ] {
+            let selected = ch.map_or_else(
+                || config.responses.iter().all(|&p| p == response),
+                |n| config.responses[n] == response,
+            );
+            settings=settings.child(pill_btn(label,label,selected,ACCENT_GOLD)
+                .tooltip(hint("Changes the visual envelope only. Use the arrows to select a MIDI channel."))
+                .on_click(cx.listener(move |v,_,_,cx|v.controller.update(cx,|c,cx|c.set_response(ch,response,cx)))));
+        }
+        settings
     }
 
     fn broadcast_panel(&self, cx: &Context<Self>) -> Div {

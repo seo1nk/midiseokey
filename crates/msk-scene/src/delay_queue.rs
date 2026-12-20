@@ -7,9 +7,7 @@
 //!   where `L_audio_live = (buffer_frames + driver_out_frames + pdc_frames) / sample_rate`.
 
 use crate::error::SceneError;
-use msk_core::{
-    CC_SUSTAIN, Cc88StateMachine, ParsedMidiMessage, ResolvedMidiEvent, TimestampedMidiEvent,
-};
+use msk_core::{Cc88StateMachine, ParsedMidiMessage, ResolvedMidiEvent, TimestampedMidiEvent};
 use serde::{Deserialize, Serialize};
 
 /// Default fixed capacity of [`LiveVisualDelayQueue`] (power of two, zero-alloc push/drain).
@@ -256,7 +254,7 @@ pub struct LiveNoteSpan {
 pub struct LiveNoteStateTracker {
     cc88: Cc88StateMachine,
     spans: Vec<LiveNoteSpan>,
-    sustain_cc64: u8,
+    controls: crate::StringControls,
 }
 
 impl LiveNoteStateTracker {
@@ -269,6 +267,7 @@ impl LiveNoteStateTracker {
     /// Feeds a ready visual [`TimestampedMidiEvent`] into the tracker.
     pub fn apply_event(&mut self, ready: impl Into<ScheduledVisualEvent>) {
         let ScheduledVisualEvent { emit_us, event } = ready.into();
+        self.controls.push(emit_us, event);
         match self.cc88.process_event(event) {
             ResolvedMidiEvent::NoteOn {
                 monotonic_us,
@@ -298,24 +297,14 @@ impl LiveNoteStateTracker {
                 // Physical key release closes the bar immediately regardless of CC64 sustain pedal!
                 self.close_oldest_open(channel, pitch, monotonic_us);
             }
-            ResolvedMidiEvent::PassThrough {
-                message:
-                    ParsedMidiMessage::ControlChange {
-                        controller: CC_SUSTAIN,
-                        value,
-                        ..
-                    },
-                ..
-            } => {
-                self.sustain_cc64 = value;
+            ResolvedMidiEvent::Cc88PrefixLatched { .. } | ResolvedMidiEvent::PassThrough { .. } => {
             }
-            ResolvedMidiEvent::Cc88PrefixLatched { .. }
-            | ResolvedMidiEvent::PassThrough { .. } => {}
         }
     }
 
     /// Prunes released spans that have completely scrolled off the rising window (`end_us < cutoff_us`).
     pub fn prune_before(&mut self, cutoff_us: u64) {
+        self.controls.prune(cutoff_us);
         self.spans
             .retain(|s| s.end_us.is_none_or(|end| end >= cutoff_us));
     }
@@ -327,18 +316,23 @@ impl LiveNoteStateTracker {
         &self.spans
     }
 
-    /// Returns the latest raw `CC64` sustain pedal value (`0..=127`).
+    /// Per-channel pedal and expression history for light strings.
+    pub fn controls(&self) -> &crate::StringControls {
+        &self.controls
+    }
+
+    /// Returns the maximum current sustain depth across live channels.
     #[inline]
     #[must_use]
-    pub const fn sustain_cc64(&self) -> u8 {
-        self.sustain_cc64
+    pub fn sustain_cc64(&self) -> u8 {
+        self.controls.max_pedal()
     }
 
     /// Clears all tracked notes and resets `CC88` and pedal state.
     pub fn clear(&mut self) {
         self.cc88.reset();
         self.spans.clear();
-        self.sustain_cc64 = 0;
+        self.controls = crate::StringControls::default();
     }
 
     fn close_oldest_open(&mut self, channel: u8, pitch: u8, end_us: u64) {
@@ -405,7 +399,12 @@ mod tests {
     fn live_note_tracker_ends_span_on_physical_note_off_even_with_pedal_down() {
         let mut tracker = LiveNoteStateTracker::new();
         tracker.apply_event(TimestampedMidiEvent::control_change(
-            1_000, 0, CC_SUSTAIN, 127, 0, 0,
+            1_000,
+            0,
+            msk_core::CC_SUSTAIN,
+            127,
+            0,
+            0,
         ));
         tracker.apply_event(TimestampedMidiEvent::note_on(2_000, 0, 60, 90, 0, 0));
         assert_eq!(tracker.spans().len(), 1);

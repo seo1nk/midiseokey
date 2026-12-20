@@ -10,6 +10,9 @@ pub mod delay_queue;
 pub mod error;
 pub mod keyboard;
 pub mod projector;
+pub mod strings;
+
+pub use strings::{NoteStyle, Response, StringControls, StringTiming, StringTrace, TAIL_US};
 
 pub use delay_queue::{
     DEFAULT_DELAY_QUEUE_CAPACITY, LiveNoteSpan, LiveNoteStateTracker, LiveSyncTiming,

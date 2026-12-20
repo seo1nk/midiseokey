@@ -2,12 +2,14 @@
 //! The callback publishes only fixed-size events. Control requests carry a
 //! producer position so a delayed worker still cuts takes at the right event.
 
+mod export;
 use crate::session::{self, Candidate, Journal};
 use crate::{
     DEFAULT_TAKE_SILENCE_GAP_US, HeldMidi, MidiError, RetrospectiveMidiBuffer, WalRecoveryReport,
     write_smf_960_from_events,
 };
 use async_channel::{Receiver, Sender};
+use export::{Exporter, Take};
 use msk_core::{DEFAULT_TEMPO_US_PER_QUARTER, TimestampedMidiEvent};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::fs;
@@ -75,7 +77,7 @@ enum Command {
     Pc(TimestampedMidiEvent),
     Start,
     Stop,
-    Retrospective,
+    Retrospective(Option<u64>),
     Resolve(PathBuf, bool),
     Shutdown(u64),
 }
@@ -100,13 +102,14 @@ impl RecordingWorker {
         let (updates, events) = async_channel::unbounded();
         let (finish, done) = async_channel::bounded(1);
         let count = Arc::new(AtomicUsize::new(0));
+        let exporter = Exporter::start(recordings.clone(), updates.clone())?;
         let worker_count = count.clone();
         std::thread::Builder::new()
             .name("msk-recording".into())
             .spawn(move || {
                 let dir = recovery
                     .or_else(|| dirs::data_local_dir().map(|p| p.join("midiseokey/recovery")));
-                let mut worker = Recorder::new(dir, recordings, updates, worker_count);
+                let mut worker = Recorder::new(dir, recordings, updates, worker_count, exporter);
                 worker.run(rx);
                 drop(worker);
                 let _ = finish.try_send(());
@@ -172,7 +175,13 @@ impl RecordingWorker {
 
     /// Exports the latest retrospective take.
     pub fn save_retrospective(&self) -> Result<(), MidiError> {
-        self.send(Command::Retrospective)
+        self.send(Command::Retrospective(None))
+    }
+
+    /// Saves up to two minutes of live input ending at the supplied MIDI clock time.
+    /// An explicit recording, if any, continues uninterrupted.
+    pub fn save_recent(&self, now_us: u64) -> Result<(), MidiError> {
+        self.send(Command::Retrospective(Some(now_us)))
     }
 
     /// Exports the indicated candidate. A failed save leaves it available.
@@ -209,11 +218,11 @@ struct Recorder {
     source: Option<Source>,
     held: HeldMidi,
     retrospective: RetrospectiveMidiBuffer,
-    explicit: Option<Vec<TimestampedMidiEvent>>,
+    explicit: Option<Take>,
+    exporter: Option<Exporter>,
     journal: Journal,
     candidates: Vec<Candidate>,
     scanned: bool,
-    save_failed: bool,
 }
 
 impl Recorder {
@@ -222,6 +231,7 @@ impl Recorder {
         recordings: PathBuf,
         updates: Sender<RecordingUpdate>,
         count: Arc<AtomicUsize>,
+        exporter: Exporter,
     ) -> Self {
         Self {
             recovery,
@@ -235,7 +245,7 @@ impl Recorder {
             journal: Journal::default(),
             candidates: Vec::new(),
             scanned: false,
-            save_failed: false,
+            exporter: Some(exporter),
         }
     }
 
@@ -298,6 +308,7 @@ impl Recorder {
                     if let Err(err) = self.checkpoint() {
                         self.status(format!("Last WAL checkpoint failed: {err}"));
                     }
+                    self.finish_exports();
                     break;
                 }
             };
@@ -359,20 +370,14 @@ impl Recorder {
             }
             Command::Pc(event) => self.capture(event),
             Command::Start => {
-                self.explicit.get_or_insert_with(Vec::new);
+                self.explicit.get_or_insert_default();
             }
             Command::Stop => self.stop()?,
-            Command::Retrospective => {
-                if let Some(bytes) = self
-                    .retrospective
-                    .export_latest_take_smf_960(DEFAULT_TAKE_SILENCE_GAP_US)?
-                {
-                    let path = session::save(&self.recordings, "retro_take", &bytes)?;
-                    self.notify(RecordingUpdate::Saved(path));
-                } else {
-                    self.status("No retrospective MIDI events captured");
-                }
-            }
+            Command::Retrospective(now) => self
+                .exporter
+                .as_ref()
+                .ok_or(MidiError::RecorderOffline)?
+                .snapshot(&self.retrospective, now)?,
             Command::Resolve(path, export) => self.resolve(&path, export)?,
             Command::Shutdown(_) => {}
         }
@@ -389,14 +394,10 @@ impl Recorder {
             if take.is_empty() {
                 self.status("Recording stopped (no events)");
             } else {
-                match self.export("rec", &take) {
-                    Ok(path) => self.notify(RecordingUpdate::Saved(path)),
-                    Err(err) => {
-                        // Keep this session recoverable even after a normal quit.
-                        self.save_failed = true;
-                        return Err(err);
-                    }
-                }
+                self.exporter
+                    .as_ref()
+                    .ok_or(MidiError::RecorderOffline)?
+                    .explicit(take)?;
             }
         }
         Ok(())
@@ -420,12 +421,18 @@ impl Recorder {
         Ok(())
     }
 
+    fn finish_exports(&mut self) -> bool {
+        self.exporter.take().is_some_and(Exporter::finish)
+    }
+
     fn finish(&mut self) -> Result<(), MidiError> {
         let checkpoint = self.checkpoint();
         // A broken recovery directory must not prevent exporting a live take.
-        self.stop()?;
+        let stop = self.stop();
+        let saved = self.finish_exports();
+        stop?;
         checkpoint?;
-        if !self.save_failed {
+        if saved {
             std::mem::take(&mut self.journal).clean()?;
         }
         Ok(())
@@ -555,6 +562,93 @@ mod tests {
         assert!(bytes[2..].contains(&OFF.bytes));
         assert!(bytes[2..].contains(&[0xb3, 64, 0]));
         assert!(load_smf_file(&saved[1])?.notes.len() >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn recent_save_during_long_recording_is_a_separate_file_and_capture_continues() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("wal");
+        let (mut worker, updates) =
+            RecordingWorker::start(Some(dir.clone()), root.path().join("mid"))?;
+        let mut input = worker.connect(5, 0)?;
+        worker.set_recording(true)?;
+        input.push(ON);
+        input.push(OFF);
+        // More than two minutes of earlier input and several recording chunks.
+        for i in 1..=12_000 {
+            input.push(TimestampedMidiEvent::control_change(
+                i * 20_000 + 200_000,
+                3,
+                11,
+                70,
+                5,
+                1,
+            ));
+        }
+        input.push(TimestampedMidiEvent::note_on(250_000_000, 3, 65, 90, 5, 1));
+        input.push(TimestampedMidiEvent::note_off(251_000_000, 3, 65, 0, 5, 1));
+        worker.push_pc(TimestampedMidiEvent::note_on(359_000_000, 0, 71, 80, 0, 1))?;
+        worker.save_recent(360_000_000)?;
+        worker.push_pc(TimestampedMidiEvent::note_off(361_000_000, 0, 71, 0, 0, 1))?;
+        input.push(TimestampedMidiEvent::note_on(362_000_000, 3, 76, 75, 5, 1));
+        input.push(TimestampedMidiEvent::note_off(363_000_000, 3, 76, 0, 5, 1));
+        worker.set_recording(false)?;
+        worker.shutdown(364_000_000)?;
+        worker.completion().recv_blocking()?;
+        let mut saved = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            match update {
+                RecordingUpdate::Saved(path) => saved.push(path),
+                RecordingUpdate::Status(message) => return Err(message.into()),
+                _ => {}
+            }
+        }
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved[0]
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("last_2min_"))
+        );
+        let clip = load_smf_file(&saved[0])?;
+        let full = load_smf_file(&saved[1])?;
+        assert_eq!(
+            clip.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+            [65, 71]
+        );
+        assert_eq!(clip.notes[1].end_us - clip.notes[1].start_us, 1_000_000);
+        assert_eq!(
+            full.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+            [62, 65, 71, 76]
+        );
+        assert_eq!(full.notes[2].end_us - full.notes[2].start_us, 2_000_000);
+        assert_eq!(full.events.len(), 12_008);
+        assert_eq!(fs::read_dir(dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_background_save_retains_session_after_clean_quit() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("wal");
+        let out = root.path().join("out");
+        fs::write(&out, b"not a directory")?;
+        let (worker, updates) = RecordingWorker::start(Some(dir.clone()), out)?;
+        worker.set_recording(true)?;
+        worker.push_pc(ON)?;
+        worker.push_pc(OFF)?;
+        worker.save_recent(250_000)?;
+        worker.shutdown(300_000)?;
+        worker.completion().recv_blocking()?;
+        let mut failures = 0;
+        while let Ok(update) = updates.try_recv() {
+            if matches!(update,RecordingUpdate::Status(s) if s.contains("failed")) {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 2);
+        let path = fs::read_dir(dir)?.next().ok_or("missing WAL")??.path();
+        assert_eq!(recover_wal_file(path)?.events, [ON, OFF]);
         Ok(())
     }
 }

@@ -31,6 +31,14 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+pub(crate) fn is_save_recent(event: &KeyDownEvent, cx: &App) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    !event.is_held
+        && event.keystroke.key.eq_ignore_ascii_case("s")
+        && modifiers.secondary(cx)
+        && modifiers.number_of_modifiers() == 1
+}
+
 const BG_APP: u32 = 0x0B0D12;
 const BG_BAR: u32 = 0x121620;
 const BG_CARD: u32 = 0x171C28;
@@ -202,6 +210,10 @@ impl ControlWindowView {
             return;
         }
         let modifiers = event.keystroke.modifiers;
+        if is_save_recent(event, cx) {
+            self.controller.update(cx, AppController::save_recent);
+            return;
+        }
         if key == "o" && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
             if !event.is_held {
                 self.prompt_for_midi(cx);
@@ -584,24 +596,53 @@ impl Render for ControlWindowView {
                         .child(piano_visualizer_element(self.controller.clone())),
                 )
                 .child(
-                    div().absolute().top_2().right_2().child(
-                        div()
-                            .id("hud-restore-pill")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(0x121620BB))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF22))
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_BTN_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(move |_, _, cx| {
-                                c_show.update(cx, |c, cx| c.toggle_hud_hidden(cx));
-                            })
-                            .child("Show controls  ·  Esc"),
-                    ),
+                    row()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .gap_2()
+                        .text_xs()
+                        .when_some(
+                            self.controller.read(cx).recording_notice(),
+                            |row, message| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(BG_BAR))
+                                        .max_w(px(440.))
+                                        .truncate()
+                                        .child(message.to_owned()),
+                                )
+                            },
+                        )
+                        .child(
+                            self.recent_button(cx)
+                                .h(px(28.))
+                                .px_2()
+                                .bg(rgba(0x121620BB))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF22)),
+                        )
+                        .child(
+                            div()
+                                .id("hud-restore-pill")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(0x121620BB))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF22))
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(BG_BTN_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                                .on_click(move |_, _, cx| {
+                                    c_show.update(cx, |c, cx| c.toggle_hud_hidden(cx));
+                                })
+                                .child("Show controls  ·  Esc"),
+                        ),
                 );
             return root;
         }

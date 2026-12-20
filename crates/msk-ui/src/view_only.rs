@@ -5,11 +5,14 @@
 
 use crate::controller::{AppController, ViewOnlyPreset};
 use crate::visualizer::piano_visualizer_element;
-use gpui::{Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*};
+use gpui::{
+    Context, Entity, FocusHandle, IntoElement, Render, Subscription, Window, div, prelude::*,
+};
 
 /// Pure OBS capture-only window root view containing zero UI controls.
 pub struct ViewOnlyWindowView {
     controller: Entity<AppController>,
+    focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     size_request: Option<(ViewOnlyPreset, f32)>,
 }
@@ -21,6 +24,8 @@ impl ViewOnlyWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let sub = cx.observe(&controller, |_, _, cx| cx.notify());
         let bounds = cx.observe_window_bounds(window, Self::update_geometry);
         let display = cx.observe_window_display(window, Self::update_geometry);
@@ -31,6 +36,7 @@ impl ViewOnlyWindowView {
         });
         Self {
             controller,
+            focus_handle,
             _subscriptions: vec![sub, bounds, display],
             size_request: None,
         }
@@ -63,8 +69,14 @@ impl ViewOnlyWindowView {
 }
 
 impl Render for ViewOnlyWindowView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|view, event, window, cx| {
+                if window.is_window_active() && crate::control_view::is_save_recent(event, cx) {
+                    view.controller.update(cx, AppController::save_recent);
+                }
+            }))
             .size_full()
             .child(piano_visualizer_element(self.controller.clone()))
     }

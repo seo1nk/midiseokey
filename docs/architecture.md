@@ -126,7 +126,7 @@ flowchart LR
     end
 
     subgraph IoThread["5. Background I/O & Export Worker"]
-        RETRO["30-min Retrospective Buffer\n& Crash-Safe WAL Journal"]
+        RETRO["Retrospective Buffer (4 MiB)\n& Crash-Safe WAL Journal"]
         WAVW["Checkpointed WAV Writer"]
         GC["Retired Slot Garbage Collector"]
         EXP["Phase 2: Exclusive Graph Owner\n1x MOV(PCM) / MP4(AAC) Exporter"]
@@ -292,10 +292,13 @@ Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベ
 
 ## 8. 録音・常時遡りバッファ・クラッシュ保護設計
 
-1. **常時遡り MIDI リングバッファ（固定 4.0 MB）**:
-   - `262,144` イベント（16B × $2^{18}$ = `4.0 MB`）の固定リングバッファで直近30分以上の高密度演奏を常時記録。「全鍵盤離鍵 かつ `CC64 < 10` が `5.0秒` 以上続いた無音ギャップ」から直前テイクを自動区切り検出し、区間先頭のペダル初期値注入と末尾の未離鍵 `NoteOff` 補完を行って破綻のない `960 PPQN` SMF を出力する。
+1. **常時遡り MIDI リングバッファ（固定 4 MiB）**:
+   - 録音ワーカーはライブ MIDI を `262,144` イベント（16 B × $2^{18}$ = `4 MiB`）の固定リングバッファに保持する。保持時間はイベント密度に依存する。上書き時には押鍵とコントローラーの状態を引き継ぐ。
+   - **Save last 2 min** は保存要求時の単調時計を基準に直前 120 秒を切り出す。区間内の無音を保ち、開始時点の押鍵を復元し、末尾で鍵とペダルを離す。容量超過で区間の一部が失われた場合は画面で知らせる。
+   - **Save last take** は「全鍵盤離鍵 かつ `CC64 < 10` が `5.0秒` 以上続いた無音ギャップ」から直前テイクを自動区切り検出し、区間先頭のペダル初期値注入と末尾の未離鍵 `NoteOff` 補完を行って破綻のない `960 PPQN` SMF を出力する。
+   - 録音ワーカーは遡り保存要求時にのみ履歴をコピーする。書き出し待ちの履歴は 1 件までとする。通常録音は 4,096 イベント単位で領域を追加し、停止時に所有権を移す。専用スレッドが SMF 変換とファイルの同期・公開を順次処理する。保存失敗時には終了後も当該セッションの WAL を残す。
 2. **クラッシュセーフ MIDI WAL ジャーナル & WAV 定期チェックポイント**:
-   - 録音専用ワーカーが MIDI 入力を `{app_data_dir}/midiseokey/recovery/session_<unix_ms>_<pid>.wal` へ 1 秒間隔で追記・同期する。正常終了時は当該セッションの WAL を削除し、過去の復旧候補は `.mid` の排他的な保存に成功するかユーザーが明示的に破棄するまで保持する。
+   - 録音専用ワーカーが MIDI 入力を `{app_data_dir}/midiseokey/recovery/session_<unix_ms>_<pid>.wal` へ 1 秒間隔で追記・同期する。正常終了時は保存の成功を確認して当該セッションの WAL を削除し、過去の復旧候補は `.mid` の排他的な保存に成功するかユーザーが明示的に破棄するまで保持する。
    - Phase 2 のリアルタイム同時 `.wav` 録音では、万が一録音途中にプラグインがクラッシュしても `0 byte` の壊れた WAV ファイルにならないよう、2秒おきに RIFF `data` チャンクサイズヘッダを更新（4GB超時は RF64 自動遷移）し、次回起動時の実ファイル長からのヘッダ自動修復も備える。
 
 ---

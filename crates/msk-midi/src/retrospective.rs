@@ -5,12 +5,15 @@
 //! for at least 5.0 seconds), leading controller state completion, and trailing `NoteOff`
 //! completion for broken-take safety.
 
+mod recent;
+pub use recent::RECENT_WINDOW_US;
+
 use crate::chase::{ActiveVoiceBitset, PITCH_BEND_CENTER};
 use crate::error::MidiError;
 use crate::smf::write_smf_960_from_events;
 use msk_core::{
-    CC_HIGH_RES_VELOCITY, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SYNTHETIC,
-    ParsedMidiMessage, TimestampedMidiEvent,
+    CC_HIGH_RES_VELOCITY, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, DEFAULT_TEMPO_US_PER_QUARTER,
+    EVENT_FLAG_SYNTHETIC, ParsedMidiMessage, TimestampedMidiEvent,
 };
 
 /// Fixed capacity of [`RetrospectiveMidiBuffer`]: `2^18 = 262,144` events (`4.0 MiB`).
@@ -48,9 +51,9 @@ pub struct ExtractedTake {
 /// Fixed-capacity `262,144`-element (`4.0 MiB`) always-on retrospective MIDI ring buffer.
 #[derive(Debug, Clone)]
 pub struct RetrospectiveMidiBuffer {
-    storage: Box<[TimestampedMidiEvent]>,
+    storage: Vec<TimestampedMidiEvent>,
+    before_oldest: Box<recent::CutState>,
     write_pos: usize,
-    len: usize,
     total_pushed: u64,
 }
 
@@ -64,11 +67,10 @@ impl RetrospectiveMidiBuffer {
     /// Allocates a new fixed `262,144`-element (`4.0 MiB`) ring buffer on the heap.
     #[must_use]
     pub fn new() -> Self {
-        let storage = vec![TimestampedMidiEvent::default(); RETROSPECTIVE_CAPACITY].into_boxed_slice();
         Self {
-            storage,
+            storage: Vec::with_capacity(RETROSPECTIVE_CAPACITY),
+            before_oldest: Box::default(),
             write_pos: 0,
-            len: 0,
             total_pushed: 0,
         }
     }
@@ -83,15 +85,15 @@ impl RetrospectiveMidiBuffer {
     /// Returns the number of events currently retained (`0..=262_144`).
     #[inline]
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
+    pub fn len(&self) -> usize {
+        self.storage.len()
     }
 
     /// Returns `true` when no events are stored.
     #[inline]
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
+    pub fn is_empty(&self) -> bool {
+        self.storage.is_empty()
     }
 
     /// Returns the cumulative number of events pushed since creation or last [`Self::clear`].
@@ -104,11 +106,13 @@ impl RetrospectiveMidiBuffer {
     /// Pushes an event in O(1) time with zero allocations, overwriting the oldest entry when full.
     #[inline]
     pub fn push(&mut self, event: TimestampedMidiEvent) {
-        self.storage[self.write_pos] = event;
-        self.write_pos = (self.write_pos + 1) & (RETROSPECTIVE_CAPACITY - 1);
-        if self.len < RETROSPECTIVE_CAPACITY {
-            self.len += 1;
+        if self.storage.len() < RETROSPECTIVE_CAPACITY {
+            self.storage.push(event);
+        } else {
+            self.before_oldest.apply(self.storage[self.write_pos]);
+            self.storage[self.write_pos] = event;
         }
+        self.write_pos = (self.write_pos + 1) & (RETROSPECTIVE_CAPACITY - 1);
         self.total_pushed = self.total_pushed.saturating_add(1);
     }
 
@@ -116,7 +120,8 @@ impl RetrospectiveMidiBuffer {
     #[inline]
     pub fn clear(&mut self) {
         self.write_pos = 0;
-        self.len = 0;
+        self.storage.clear();
+        *self.before_oldest = recent::CutState::default();
         self.total_pushed = 0;
     }
 
@@ -124,7 +129,7 @@ impl RetrospectiveMidiBuffer {
     #[inline]
     #[must_use]
     pub fn get(&self, index: usize) -> Option<TimestampedMidiEvent> {
-        if index >= self.len {
+        if index >= self.storage.len() {
             return None;
         }
         let start = self.oldest_physical_index();
@@ -135,7 +140,7 @@ impl RetrospectiveMidiBuffer {
     /// Iterates over all buffered events from oldest to newest without allocating.
     pub fn iter_chronological(&self) -> impl Iterator<Item = TimestampedMidiEvent> + '_ {
         let start = self.oldest_physical_index();
-        (0..self.len).map(move |offset| {
+        (0..self.storage.len()).map(move |offset| {
             let phys = (start + offset) & (RETROSPECTIVE_CAPACITY - 1);
             self.storage[phys]
         })
@@ -184,7 +189,7 @@ impl RetrospectiveMidiBuffer {
     /// sustain pedal `CC64 < 10` for at least `silence_gap_us` microseconds.
     #[must_use]
     pub fn detect_takes(&self, silence_gap_us: u64) -> Vec<RetrospectiveTakeRange> {
-        if self.len == 0 {
+        if self.storage.is_empty() {
             return Vec::new();
         }
 
@@ -294,11 +299,11 @@ impl RetrospectiveMidiBuffer {
     #[must_use]
     pub fn extract_take(&self, range: RetrospectiveTakeRange) -> ExtractedTake {
         let start_idx = self.include_velocity_prefix(
-            range.start_index.min(self.len),
+            range.start_index.min(self.storage.len()),
             0,
             DEFAULT_TAKE_SILENCE_GAP_US,
         );
-        let end_idx = range.end_index.min(self.len);
+        let end_idx = range.end_index.min(self.storage.len());
         if start_idx >= end_idx {
             return ExtractedTake {
                 events: Vec::new(),
@@ -397,61 +402,14 @@ impl RetrospectiveMidiBuffer {
         }
         let leading_cc_count = events.len();
 
-        // Copy raw take events while tracking active voices and pedal state.
-        let mut voices = ActiveVoiceBitset::new();
-        let mut end_sustain = pre_sustain;
-        let mut end_sostenuto = pre_sostenuto;
-        let mut end_soft = pre_soft;
         let mut last_us = take_start_us;
-
-        for idx in start_idx..end_idx {
-            if let Some(ev) = self.get(idx) {
-                last_us = last_us.max(ev.monotonic_us);
-                voices.apply_event(ev);
-                if let ParsedMidiMessage::ControlChange {
-                    channel,
-                    controller,
-                    value,
-                } = ev.parse()
-                {
-                    let ch = (channel & 0x0F) as usize;
-                    match controller {
-                        CC_SUSTAIN => end_sustain[ch] = value,
-                        CC_SOSTENUTO => end_sostenuto[ch] = value,
-                        CC_SOFT => end_soft[ch] = value,
-                        _ => {}
-                    }
-                }
-                events.push(ev);
-            }
+        for event in self.iter_chronological().take(end_idx).skip(start_idx) {
+            last_us = last_us.max(event.monotonic_us);
+            events.push(event);
         }
-
-        // Trailing NoteOff and held-pedal completion so the exported take never has hanging notes.
-        let completion_us = last_us.saturating_add(1_000);
-        let note_offs = voices.drain_note_offs(completion_us);
-        let mut trailing_completion_count = note_offs.len();
-        events.extend(note_offs);
-
-        for ch in 0..16_u8 {
-            let idx = ch as usize;
-            for (cc, held_val) in [
-                (CC_SUSTAIN, end_sustain[idx]),
-                (CC_SOSTENUTO, end_sostenuto[idx]),
-                (CC_SOFT, end_soft[idx]),
-            ] {
-                if held_val > 0 {
-                    events.push(TimestampedMidiEvent::control_change(
-                        completion_us,
-                        ch,
-                        cc,
-                        0,
-                        0,
-                        EVENT_FLAG_SYNTHETIC,
-                    ));
-                    trailing_completion_count += 1;
-                }
-            }
-        }
+        let original_len = events.len();
+        complete_release(&mut events, last_us.saturating_add(1_000));
+        let trailing_completion_count = events.len() - original_len;
 
         ExtractedTake {
             events,
@@ -483,10 +441,49 @@ impl RetrospectiveMidiBuffer {
 
     #[inline]
     fn oldest_physical_index(&self) -> usize {
-        if self.len < RETROSPECTIVE_CAPACITY {
+        if self.storage.len() < RETROSPECTIVE_CAPACITY {
             0
         } else {
             self.write_pos
+        }
+    }
+}
+
+/// Close all keys and pedals in the exported copy only.
+fn complete_release(events: &mut Vec<TimestampedMidiEvent>, now: u64) {
+    let mut active = ActiveVoiceBitset::new();
+    let mut pedals = [[0; 3]; 16];
+    for &event in events.iter() {
+        active.apply_event(event);
+        if let ParsedMidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } = event.parse()
+        {
+            let pedal = &mut pedals[channel as usize];
+            match controller {
+                CC_SUSTAIN => pedal[0] = value,
+                CC_SOSTENUTO => pedal[1] = value,
+                CC_SOFT => pedal[2] = value,
+                121 => *pedal = [0; 3],
+                _ => {}
+            }
+        }
+    }
+    events.extend(active.drain_note_offs(now));
+    for (ch, values) in pedals.into_iter().enumerate() {
+        for (id, value) in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT].into_iter().zip(values) {
+            if value > 0 {
+                events.push(TimestampedMidiEvent::control_change(
+                    now,
+                    ch as u8,
+                    id,
+                    0,
+                    0,
+                    EVENT_FLAG_SYNTHETIC,
+                ));
+            }
         }
     }
 }

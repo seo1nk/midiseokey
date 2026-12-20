@@ -12,6 +12,21 @@ fn speed_step(speed: f64, faster: bool) -> Option<f64> {
 }
 
 impl ControlWindowView {
+    pub(super) fn recent_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        action("save-last-two")
+            .tooltip(hint(if cfg!(target_os = "macos") {
+                "Save up to two minutes of live MIDI · Cmd+S"
+            } else {
+                "Save up to two minutes of live MIDI · Ctrl+S"
+            }))
+            .gap_2()
+            .child(icon(HISTORY, 16.))
+            .child("Save last 2 min")
+            .on_click(
+                cx.listener(|v, _, _, cx| v.controller.update(cx, AppController::save_recent)),
+            )
+    }
+
     pub(super) fn render_top_bar(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let name = ctrl.loaded_smf_name();
@@ -119,16 +134,6 @@ impl ControlWindowView {
                     ),
             );
         let recording = ctrl.is_recording();
-        let can_save = ctrl.retrospective_event_count() > 0;
-        let save = action("retro")
-            .tooltip(hint(if can_save {
-                "Save your most recent playing as a MIDI file"
-            } else {
-                "Play a few notes to enable saving without recording"
-            }))
-            .gap_2()
-            .child(icon(HISTORY, 16.))
-            .child("Save last take");
         let record = row()
             .flex_1()
             .justify_end()
@@ -153,14 +158,7 @@ impl ControlWindowView {
                         v.controller.update(cx, AppController::toggle_recording)
                     })),
             )
-            .child(if can_save {
-                save.on_click(cx.listener(|v, _, _, cx| {
-                    v.controller
-                        .update(cx, AppController::save_retrospective_take)
-                }))
-            } else {
-                save.cursor_default().text_color(rgb(0x80899a))
-            });
+            .child(self.recent_button(cx));
         div()
             .flex_none()
             .bg(rgb(BG_BAR))

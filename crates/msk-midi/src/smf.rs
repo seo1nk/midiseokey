@@ -453,11 +453,20 @@ pub fn write_smf_960_from_events(
     events: &[TimestampedMidiEvent],
     tempo_us_per_quarter: u32,
 ) -> Result<Vec<u8>, MidiError> {
-    let tempo_map = TempoMap::constant(EXPORT_PPQN, tempo_us_per_quarter)?;
-    let origin_us = events.first().map_or(0, |e| e.monotonic_us);
+    write_recorded_events(events.iter().copied(), events.len(), tempo_us_per_quarter)
+}
 
-    let mut write_events = Vec::with_capacity(events.len());
-    for &ev in events {
+pub(crate) fn write_recorded_events(
+    events: impl Iterator<Item = TimestampedMidiEvent>,
+    len: usize,
+    tempo_us_per_quarter: u32,
+) -> Result<Vec<u8>, MidiError> {
+    let tempo_map = TempoMap::constant(EXPORT_PPQN, tempo_us_per_quarter)?;
+    let mut events = events.peekable();
+    let origin_us = events.peek().map_or(0, |e| e.monotonic_us);
+
+    let mut write_events = Vec::with_capacity(len);
+    for ev in events {
         let rel_us = ev.monotonic_us.saturating_sub(origin_us);
         let tick = tempo_map.us_to_tick(rel_us);
         write_events.push(SmfWriteEvent { tick, event: ev });

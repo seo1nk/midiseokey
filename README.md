@@ -69,7 +69,16 @@ The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume**
 - In **MIDI input**, use **Refresh** and **Connect** to connect a keyboard. **Next device** cycles through the remaining inputs. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
 - In **Display**, choose a theme, color notes by velocity, track or channel, and adjust the visual response and audio/visual offset.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
-- **Record** starts live MIDI capture. **Stop recording** saves it. **Save last take** exports recent playing even if you forgot to press Record. Both write to `./recordings/`.
+- **Record** starts a full MIDI take. **Stop recording** saves it to `./recordings/`.
+
+### Save the last two minutes
+
+Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctrl+S** on Windows. The shortcut also works when ViewOnly has keyboard focus. Confirmation stays in Control or Focus so it does not appear in OBS.
+
+- The file contains live MIDI and computer keyboard input from the 120 seconds before the request. Pauses between phrases are preserved. The clip starts at the first event, with any notes held across the cut restored at its start. Held keys and pedals are released at the end of the clip.
+- Each save creates a new `./recordings/last_2min_*.mid`. Saving a clip leaves a running **Record** session untouched. Playback of a loaded song and audio output are excluded. No file is created if the window contains no live notes.
+- **MIDI input → Save last take** still selects the most recent take using a five-second silence gap.
+- The live history holds 262,144 events (4 MiB). If an unusually dense stream fills it in under two minutes, the app warns that only part of the window was saved. The full recording uses separate storage.
 
 ### Read light strings
 
@@ -147,6 +156,7 @@ The CLI runs plugin code in its own process. The host-side `QuarantineScanner` e
 | Key | Action |
 | :--- | :--- |
 | `⌘O` (macOS) / `Ctrl+O` (Windows) | Open a MIDI file |
+| `⌘S` (macOS) / `Ctrl+S` (Windows) | Save the last two minutes of live MIDI, also in Focus and ViewOnly |
 | `Space` | Play / Pause SMF playback |
 | `Esc` | Toggle Focus mode |
 | `Z` `S` `X` `D` `C` `V` `G` `B` `H` `N` `J` `M` | Play lower octave (`C3`–`B3`) |

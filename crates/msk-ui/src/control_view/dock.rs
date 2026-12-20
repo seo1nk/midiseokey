@@ -194,6 +194,11 @@ impl ControlWindowView {
                 .child(row().gap_3().child("Z–M   C3–B3      Q–P   C4–E5      Shift   Sustain")
                     .child(pill_btn("key-guide","Show keys",self.key_guide_enabled(cx),ACCENT_GOLD)
                         .on_click(cx.listener(|v,_,_,cx|{v.show_keys=Some(!v.key_guide_enabled(cx));cx.notify();})))))
+            .child(divider().h(px(56.)))
+            .child(column().gap_2().child(caption("Split at 5 s of silence"))
+                .child(pill_btn("retro", "Save last take",false,ACCENT_GOLD)
+                    .tooltip(hint("Save the latest continuous take from live MIDI input"))
+                    .on_click(cx.listener(|v,_,_,cx|v.controller.update(cx,AppController::save_retrospective_take)))))
     }
 
     fn instruments_panel(&self, cx: &Context<Self>) -> Div {

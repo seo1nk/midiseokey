@@ -340,6 +340,7 @@ pub struct AppController {
     recorder: RecordingWorker,
     crash_recovery: Option<CrashRecoveryInfo>,
     is_recording: bool,
+    recording_notice: Option<(String, Task<()>)>,
 
     // SMF playback, minimap, speed & A-B loop
     song: Option<IndexedSong>,
@@ -447,6 +448,7 @@ impl AppController {
             recorder,
             crash_recovery: None,
             is_recording: false,
+            recording_notice: None,
             song: None,
             loaded_smf_name: String::from("No MIDI Loaded"),
             smf_load: None,
@@ -1196,6 +1198,34 @@ impl AppController {
             Err(err) => self.status_message = err.to_string(),
         }
         cx.notify();
+    }
+
+    /// Cut by the live input clock, independent of transport and playback speed.
+    pub(crate) fn save_recent(&mut self, cx: &mut Context<Self>) {
+        let message = match self.recorder.save_recent(self.clock.now_us()) {
+            Ok(()) => "Saving last 2 minutes…".into(),
+            Err(err) => err.to_string(),
+        };
+        self.recording_status(message, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn recording_notice(&self) -> Option<&str> {
+        self.recording_notice.as_ref().map(|(msg, _)| msg.as_str())
+    }
+
+    fn recording_status(&mut self, message: String, cx: &mut Context<Self>) {
+        self.status_message = message;
+        if self.hud_hidden {
+            let clear = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |ctrl, cx| {
+                    ctrl.recording_notice = None;
+                    cx.notify();
+                });
+            });
+            self.recording_notice = Some((self.status_message.clone(), clear));
+        }
     }
 
     /// Exports the most recent take without blocking the main thread.
@@ -2234,11 +2264,12 @@ fn spawn_recording_task(
             if this
                 .update(cx, |controller, cx| {
                     match update {
-                        RecordingUpdate::Status(message) => controller.status_message = message,
-                        RecordingUpdate::Recovery(info) => controller.crash_recovery = info,
-                        RecordingUpdate::Saved(path) => {
-                            controller.status_message = format!("Saved MIDI → {}", path.display())
+                        RecordingUpdate::Status(message) => {
+                            controller.recording_status(message, cx)
                         }
+                        RecordingUpdate::Recovery(info) => controller.crash_recovery = info,
+                        RecordingUpdate::Saved(path) => controller
+                            .recording_status(format!("Saved MIDI → {}", path.display()), cx),
                     }
                     cx.notify();
                 })

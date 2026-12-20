@@ -97,11 +97,19 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 
 ### Play multiple keyboards and assign pedals
 
-1. Open **MIDI input → Set up inputs…**. The app initially opens the first available input. Choose **Refresh** after connecting new devices.
+1. Open **MIDI input → Set up inputs…**. Without saved assignments, the app opens the first input with a unique endpoint ID. Choose **Refresh** after connecting new devices.
 2. Select **Keyboard** for each independent keyboard, including ones that transmit on the same channel. **Apply** connects the selected inputs. Reopen the panel and play a key to identify matching device names by the **Playing** indicator.
 3. Set **Channel** to **All** or 1–16. **Low** and **High** include both endpoints. Click a note, type 0–127 and press Enter. **Split** divides a range at middle C (60) when possible. The numbered keyboard buttons reassign a part to a device.
 4. Choose **Pedal only** for a separate pedal controller. Under **Pedal to**, select one or more parts. Each part has one pedal source for sustain, sostenuto and soft pedal. Choosing a new source replaces the previous one.
-5. Choose **Apply** between takes. Changed routes release held keys and pedals. **Cancel** discards edits. **Off** removes a device's assignments. Unplugging keeps its assignments in memory. Reconnect, refresh and apply to resume. Settings last until you quit.
+5. Choose **Apply** between takes. Changed routes release held keys and pedals. **Cancel** discards edits. **Off** removes a device's assignments. Applying with all devices off keeps hardware input disabled on the next launch.
+
+### Remembered inputs
+
+The app saves applied assignments and changes made in **Parts** to `midiseokey/midi-inputs.json` under the OS configuration directory. This includes part names, splits, layers, pedal destinations, monitor settings, visibility and MIDI recording choices. Simply opening the app leaves the file untouched.
+
+- A device with the same unique OS endpoint ID resumes automatically, even if the order changes or you plug it in after launch. A matching name alone never reconnects it.
+- For a replacement keyboard or pedal, go to **Offline devices**, choose **Move to** for an unused input and click **Apply**. All of the old device's parts move together. **Cancel** keeps the previous setup. **Remove** deletes the offline assignment when applied.
+- An unreadable or unsupported settings file stays intact. The app shows a warning and accepts temporary assignments. To start over, quit, move the file aside and reopen the app.
 
 The current limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels. External instruments may merge them. Both regular and recent recordings still use a single Format 0 track.
 

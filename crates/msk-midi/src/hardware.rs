@@ -109,9 +109,21 @@ pub fn stamp_raw_midi_message(
 
 /// Enumerates all currently available MIDI input ports on the system.
 pub fn list_input_ports() -> Result<Vec<MidiPortInfo>, MidiError> {
-    let mut midi_in = MidiInput::new("midiseokey-enum")
-        .map_err(|e| MidiError::MidiInit(e.to_string()))?;
-    midi_in.ignore(Ignore::SysexAndTime);
+    let open = || MidiInput::new("midiseokey-enum").map_err(|e| MidiError::MidiInit(e.to_string()));
+    // CoreMIDI retains client objects until process exit. Reuse one for
+    // discovery, including when polling for a saved but unplugged device.
+    // This lock is never accessed by a MIDI or audio callback.
+    #[cfg(target_os = "macos")]
+    static ENUMERATOR: std::sync::Mutex<Option<MidiInput>> = std::sync::Mutex::new(None);
+    #[cfg(target_os = "macos")]
+    let mut client = ENUMERATOR.lock().unwrap_or_else(|err| err.into_inner());
+    #[cfg(target_os = "macos")]
+    let midi_in = match &*client {
+        Some(input) => input,
+        None => client.insert(open()?),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let midi_in = open()?;
 
     let ports = midi_in.ports();
     let mut out = Vec::with_capacity(ports.len());

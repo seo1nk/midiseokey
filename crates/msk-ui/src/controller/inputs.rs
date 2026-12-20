@@ -77,6 +77,23 @@ fn devices(layout: &InputLayout) -> Vec<&str> {
     ids
 }
 
+/// Only one exact endpoint may resume a route. CoreMIDI reports zero
+/// when it cannot supply a unique ID.
+pub(crate) fn unique_port<'a>(ports: &'a [MidiPortInfo], id: &str) -> Option<&'a MidiPortInfo> {
+    if id.trim().is_empty() || (cfg!(target_os = "macos") && id == "0") {
+        return None;
+    }
+    let mut matches = ports.iter().filter(|port| port.id == id);
+    let port = matches.next()?;
+    matches.next().is_none().then_some(port)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Restore,
+    Apply,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PartChange {
     Volume(u8),
@@ -101,6 +118,7 @@ impl AppController {
             PartChange::Solo => part.solo = !part.solo,
             PartChange::Visible => {
                 part.visible = !part.visible;
+                self.save_inputs();
                 self.advance_timeline();
                 cx.notify();
                 return;
@@ -115,6 +133,8 @@ impl AppController {
                     let part = &mut self.input_layout.parts[index];
                     part.record_midi = !part.record_midi;
                     self.status_message = err.to_string();
+                } else {
+                    self.save_inputs();
                 }
                 cx.notify();
                 return;
@@ -123,6 +143,7 @@ impl AppController {
         if let Some((handle, _)) = &mut self.audio {
             handle.set_hardware_mix(self.input_layout.hardware_mix());
         }
+        self.save_inputs();
         cx.notify();
     }
 
@@ -217,10 +238,13 @@ impl AppController {
         ports: Vec<MidiPortInfo>,
         cx: &mut Context<Self>,
     ) -> Result<(), UiError> {
+        let returned = devices(&self.input_layout).into_iter().any(|id| {
+            unique_port(&self.midi_ports, id).is_none() && unique_port(&ports, id).is_some()
+        });
         self.midi_ports = ports;
         let mut changed = false;
         for i in (0..self.inputs.len()).rev() {
-            if !self.midi_ports.iter().any(|p| p.id == self.inputs[i].id()) {
+            if unique_port(&self.midi_ports, self.inputs[i].id()).is_none() {
                 let mut input = self.inputs.remove(i);
                 self.status_message = format!("Disconnected {}", input.endpoint.device.port_name());
                 let port = input.endpoint.device.port_id();
@@ -231,6 +255,9 @@ impl AppController {
         }
         if changed {
             self.watch_inputs(cx);
+        }
+        if returned && let Err(error) = self.reconnect_inputs(self.input_layout.clone(), cx) {
+            self.status_message = error;
         }
         Ok(())
     }
@@ -266,11 +293,32 @@ impl AppController {
         layout: InputLayout,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.activate_inputs(layout, Activation::Apply, cx)?;
+        self.save_inputs();
+        Ok(())
+    }
+
+    pub(super) fn reconnect_inputs(
+        &mut self,
+        layout: InputLayout,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.activate_inputs(layout, Activation::Restore, cx)
+    }
+
+    fn activate_inputs(
+        &mut self,
+        layout: InputLayout,
+        mode: Activation,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.is_recording && layout != self.input_layout {
             return Err("Stop recording before changing MIDI assignments.".into());
         }
-        layout.validate()?;
+        layout.validate_saved()?;
         let wanted = devices(&layout);
+        let device_count = wanted.len();
+        let mut open_warning = None;
         let previous = devices(&self.input_layout);
         let mut pending = Vec::new();
         let mut unchanged = Vec::new();
@@ -291,10 +339,10 @@ impl AppController {
                     pending.push((id, old.slot, router, None));
                 }
             } else {
-                let Some(port) = self.midi_ports.iter().find(|p| p.id == id) else {
+                let Some(port) = unique_port(&self.midi_ports, id) else {
                     // An unplugged assignment retains its channel and settings.
                     // It must not block edits or audio recovery on other inputs.
-                    if previous.contains(&id) {
+                    if mode == Activation::Restore || previous.contains(&id) {
                         continue;
                     }
                     return Err("An input went offline. Refresh and try again.".into());
@@ -303,8 +351,15 @@ impl AppController {
                     .iter()
                     .position(|used| !used)
                     .ok_or("Too many inputs")?;
+                let endpoint = match Endpoint::open(port, slot, self.clock) {
+                    Ok(endpoint) => endpoint,
+                    Err(error) if mode == Activation::Restore => {
+                        open_warning = Some(format!("Cannot open {} ({error})", port.name));
+                        continue;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
                 reserved[slot] = true;
-                let endpoint = Endpoint::open(port, slot, self.clock).map_err(|e| e.to_string())?;
                 pending.push((id, slot, router, Some(endpoint)));
             }
         }
@@ -388,7 +443,14 @@ impl AppController {
         }
         self.inputs.sort_unstable_by_key(|input| input.slot);
         self.input_layout = layout;
-        self.status_message = self.active_midi_port_label();
+        let offline = device_count.saturating_sub(self.inputs.len());
+        self.status_message = open_warning.unwrap_or_else(|| {
+            if offline > 0 {
+                format!("{offline} offline · Open MIDI inputs to reassign")
+            } else {
+                self.active_midi_port_label()
+            }
+        });
         self.watch_inputs(cx);
         cx.notify();
         Ok(())

@@ -15,6 +15,7 @@ mod capture;
 pub mod control_view;
 pub mod controller;
 pub mod error;
+mod input_preferences;
 pub mod macos_window;
 pub mod view_only;
 pub mod visualizer;

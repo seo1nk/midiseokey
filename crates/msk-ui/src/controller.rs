@@ -29,9 +29,10 @@ use msk_audio::{
     OutputSettings, PluginSlot, PreparedSmfPlayback,
 };
 mod inputs;
-pub(crate) use inputs::PartChange;
+mod input_session;
+use input_session::InputWriter;
+pub(crate) use inputs::{PartChange, unique_port};
 use inputs::LiveInput;
-use msk_core::part::ensure_keyboard;
 use msk_core::routing::InputLayout;
 use msk_core::{
     CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, SmfNoteSpan,
@@ -335,6 +336,8 @@ pub struct AppController {
 
     // Hardware MIDI & PC keyboard test input
     pub(crate) input_layout: InputLayout,
+    input_writer: Option<InputWriter>,
+    pub(crate) input_warning: Option<String>,
     midi_ports: Vec<MidiPortInfo>,
     inputs: Vec<LiveInput>,
     input_revision: u64,
@@ -444,6 +447,8 @@ impl AppController {
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             input_layout: InputLayout::default(),
+            input_writer: None,
+            input_warning: None,
             midi_ports,
             inputs: Vec::new(),
             input_revision: 0,
@@ -527,13 +532,7 @@ impl AppController {
             if let Some(path) = initial_midi_path {
                 controller.load_smf_from_path(path, cx);
             }
-            if let Some(port) = controller.midi_ports.first() {
-                let mut layout = InputLayout::default();
-                ensure_keyboard(&mut layout.parts, &port.id, &port.name);
-                if let Err(err) = controller.apply_inputs(layout, cx) {
-                    controller.status_message = err;
-                }
-            }
+            controller.restore_inputs(cx);
             cx.notify();
             controller
         });
@@ -542,7 +541,7 @@ impl AppController {
         // completion asynchronously; the main thread never joins the disk worker.
         let owner = entity.clone();
         cx.on_app_quit(move |cx| {
-            let (done, collector) = owner.update(cx, |controller, cx| {
+            let (done, collector, settings) = owner.update(cx, |controller, cx| {
                 controller.inputs.clear();
                 controller.release_pc_keys(cx);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -557,7 +556,8 @@ impl AppController {
                 if let Err(err) = controller.recorder.shutdown(controller.clock.now_us()) {
                     controller.status_message = err.to_string();
                 }
-                (controller.recorder.completion(), collector)
+                let settings = controller.input_writer.take().map(InputWriter::finish);
+                (controller.recorder.completion(), collector, settings)
             });
             async move {
                 if let Some(worker) = collector {
@@ -566,6 +566,9 @@ impl AppController {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 msk_plugin::service_vst3_instances();
                 let _ = done.recv().await;
+                if let Some(writer) = settings {
+                    writer.await;
+                }
             }
         })
         .detach();
@@ -1331,7 +1334,7 @@ impl AppController {
             self.reverb_enabled = true;
             // An input opened while offline had no audio destination.
             if !self.inputs.is_empty()
-                && let Err(err) = self.apply_inputs(self.input_layout.clone(), cx)
+                && let Err(err) = self.reconnect_inputs(self.input_layout.clone(), cx)
             {
                 warning = Some(format!("Output active. Reconnect MIDI input ({err})"));
             }
@@ -2150,7 +2153,7 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let connected = this.update(cx, |controller, _| {
-                (!controller.inputs.is_empty()).then_some(controller.input_revision)
+                (!controller.input_layout.parts.is_empty()).then_some(controller.input_revision)
             });
             let ports = if let Ok(Some(revision)) = connected {
                 cx.background_spawn(async move { list_input_ports().ok().map(|ports| (revision, ports)) })

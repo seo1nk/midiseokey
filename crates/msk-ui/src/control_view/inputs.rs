@@ -1,6 +1,8 @@
 //! Draft keyboard and pedal assignments. The live setup changes only on Apply.
 use super::part_name::PartName;
+use super::reassign::replace_device;
 use super::*;
+use crate::controller::unique_port;
 use msk_core::{
     part::{PartId, ensure_keyboard},
     routing::{InputLayout, PedalInput},
@@ -418,7 +420,13 @@ impl ControlWindowView {
     pub(super) fn render_assignments(&self, panel: &Assignments, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let layout = &panel.layout;
-        let mut ports = ctrl.midi_ports().to_vec();
+        let mut ports: Vec<_> = ctrl
+            .midi_ports()
+            .iter()
+            .filter(|p| unique_port(ctrl.midi_ports(), &p.id).is_some())
+            .cloned()
+            .collect();
+        let available = ports.len();
         for (id, name) in layout
             .parts
             .iter()
@@ -480,11 +488,13 @@ impl ControlWindowView {
                     .text_color(rgb(ACCENT_AMBER))
                     .child(error.clone()),
             );
+        } else if let Some(warning) = &ctrl.input_warning {
+            header = header.child(caption(warning.clone()).text_color(rgb(ACCENT_AMBER)));
         } else if ctrl.is_recording() {
             header = header.child(caption("Stop recording before changing assignments."));
         } else {
             header = header.child(caption(
-                "Choose one role per device. Apply connects your selection for this session.",
+                "Apply saves assignments for next time. Changes in Parts are saved automatically.",
             ));
         }
         let heading =
@@ -506,17 +516,22 @@ impl ControlWindowView {
                     ),
                 ),
         );
+        if available != ctrl.midi_ports().len() {
+            devices = devices.child(
+                caption("Some ports have no unique ID. Reconnect them and refresh.")
+                    .text_color(rgb(ACCENT_AMBER)),
+            );
+        }
         if ports.is_empty() {
             devices = devices.child(caption(
                 "Connect a MIDI keyboard or pedal, then choose Refresh.",
             ));
         }
-        for (i, port) in ports.iter().enumerate() {
+        for (i, port) in ports.iter().enumerate().take(available) {
             let active = role(layout, &port.id);
             let (status, color) = match ctrl.input_activity(&port.id) {
                 Some(true) => ("Playing", ACCENT_GOLD),
                 Some(false) => ("Connected", ACCENT_GREEN),
-                None if port.index == usize::MAX => ("Offline", ACCENT_AMBER),
                 None => ("Available", TEXT_MUTED),
             };
             let info = row()
@@ -526,6 +541,8 @@ impl ControlWindowView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .id(("input-port", i))
+                        .tooltip(hint(format!("{}  ·  {}", port.name, port.id)))
                         .child(port_name(&port.id)),
                 )
                 .child(caption(status).text_color(rgb(color)));
@@ -557,6 +574,98 @@ impl ControlWindowView {
                     .child(info)
                     .child(line),
             );
+        }
+        if ports.len() > available {
+            devices = devices
+                .child(heading("Offline devices").pt_2())
+                .child(caption(
+                    "Reconnect to resume, or move all assignments to an unused input.",
+                ));
+            for (i, port) in ports.iter().enumerate().skip(available) {
+                let original = port.clone();
+                let detail = if role(layout, &port.id) == Role::Pedal {
+                    "Separate pedal".to_string()
+                } else {
+                    let parts = layout
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.input.device_id == port.id)
+                        .map(|(n, _)| (n + 1).to_string())
+                        .collect::<Vec<_>>();
+                    format!(
+                        "{} {}",
+                        if parts.len() == 1 { "Part" } else { "Parts" },
+                        parts.join(", ")
+                    )
+                };
+                let mut card = column()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(BG_CARD))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .id(("missing-port", i))
+                                    .tooltip(hint(format!("{}  ·  {}", port.name, port.id)))
+                                    .child(port_name(&port.id)),
+                            )
+                            .child(caption("Offline").text_color(rgb(ACCENT_AMBER))),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap_2()
+                            .child(caption(detail).flex_1().min_w_0().truncate())
+                            .child(
+                                pill_btn(("forget", i), "Remove", false, ACCENT_AMBER)
+                                    .tooltip(hint(
+                                        "Remove this device and its assignments after Apply",
+                                    ))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.edit_assignment(cx, |l| set_role(l, &original, Role::Off))
+                                    })),
+                            ),
+                    );
+                for (n, candidate) in ports[..available]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| role(layout, &p.id) == Role::Off)
+                {
+                    let old = port.id.clone();
+                    let new = candidate.clone();
+                    card = card.child(
+                        pill_btn(
+                            format!("move-{i}-{n}"),
+                            format!("Move to {}  ·  {}", n + 1, candidate.name),
+                            true,
+                            ACCENT_CYAN,
+                        )
+                        .truncate()
+                        .tooltip(hint(format!("{}  ·  {}", candidate.name, candidate.id)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(panel) = &mut v.assignments {
+                                if panel.renaming.is_some() {
+                                    panel.error =
+                                        Some("Finish editing the part name first.".into());
+                                } else {
+                                    panel.editing = None;
+                                    panel.error =
+                                        replace_device(&mut panel.layout, &old, &new).err();
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    );
+                }
+                devices = devices.child(card);
+            }
         }
         let mut body = column().gap_2().child(
             row()
@@ -683,8 +792,16 @@ impl ControlWindowView {
                         })),
                     );
                 }
-                card =
-                    card.child(choices.child(caption(part.input.device_name.clone()).truncate()));
+                let offline = !ports[..available]
+                    .iter()
+                    .any(|p| p.id == part.input.device_id);
+                let source = if offline {
+                    caption(format!("{}  ·  Offline", port_name(&part.input.device_id)))
+                        .text_color(rgb(ACCENT_AMBER))
+                } else {
+                    caption(part.input.device_name.clone())
+                };
+                card = card.child(choices.child(source.truncate()));
             }
             card = card
                 .child(

@@ -9,6 +9,7 @@ mod icons;
 mod inputs;
 mod part_name;
 mod mixer;
+mod reassign;
 mod sound;
 mod transport;
 
@@ -137,6 +138,12 @@ impl ControlWindowView {
                 .update(cx, |ctrl, cx| ctrl.observe_control_display(window, cx));
         });
         let sub = cx.observe(&controller, |_, _, cx| cx.notify());
+        // Input assignments may reconnect while GPUI suspends this window.
+        let visibility = window.observe_window_visibility(|state, window, _| {
+            if state == gpui::WindowVisibility::Visible {
+                window.refresh();
+            }
+        });
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.capture_edit = None;
@@ -165,7 +172,7 @@ impl ControlWindowView {
             picking_midi: false,
             audio_panel: None,
             assignments: None,
-            _subscriptions: vec![sub, display, activation, blur],
+            _subscriptions: vec![sub, display, visibility, activation, blur],
         }
     }
 

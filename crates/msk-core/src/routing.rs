@@ -4,10 +4,11 @@ use crate::{
     TimestampedMidiEvent,
     part::{Part, PartId},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Additional pedal source independent of keyboard assignments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PedalInput {
     /// Stable endpoint identifier.
     pub device_id: String,
@@ -20,7 +21,7 @@ pub struct PedalInput {
 }
 
 /// All assignments in one performance.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputLayout {
     /// Ordered parts. Index selects the output channel in multi-input mode.
     pub parts: Vec<Part>,
@@ -69,6 +70,31 @@ impl InputLayout {
                 if !ids.contains(id) || !seen.insert(id) {
                     return Err(format!("Unknown or duplicate pedal target: {}", id.0));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check completed assignments. Drafts may still have unassigned pedals.
+    pub fn validate_saved(&self) -> Result<(), String> {
+        self.validate()?;
+        let mut devices = HashSet::new();
+        let mut targets = HashSet::new();
+        for part in &self.parts {
+            devices.insert(&part.input.device_id);
+            if part.pedal_targets.iter().any(|id| !targets.insert(id)) {
+                return Err("Choose only one pedal source per part.".into());
+            }
+        }
+        for pedal in &self.pedals {
+            if !devices.insert(&pedal.device_id) {
+                return Err(format!("Duplicate pedal device: {}", pedal.device_id));
+            }
+            if pedal.targets.is_empty() {
+                return Err("Choose a destination for each separate pedal.".into());
+            }
+            if pedal.targets.iter().any(|id| !targets.insert(id)) {
+                return Err("Choose only one pedal source per part.".into());
             }
         }
         Ok(())

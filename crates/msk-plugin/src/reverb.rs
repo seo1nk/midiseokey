@@ -10,6 +10,9 @@ use crate::processor::{
     RealtimeAudioProcessor, SampleAccurateEvent, validate_prepare_params,
 };
 
+/// Initial reverb level in percent, shared with the control surface.
+pub const DEFAULT_WET_PERCENT: u8 = 22;
+
 /// Parameter ID: Wet/Dry mix (`0.0` = dry, `1.0` = 100% wet).
 pub const REVERB_PARAM_WET: u32 = 0;
 /// Parameter ID: Room size / decay time (`0.0..=1.0`).
@@ -123,7 +126,7 @@ impl BuiltInReverbProcessor {
     pub fn new() -> Self {
         let mut r = Self {
             sample_rate: 48_000.0,
-            wet: 0.22,
+            wet: DEFAULT_WET_PERCENT as f32 / 100.0,
             room_size: 0.78,
             damping: 0.45,
             width: 0.85,

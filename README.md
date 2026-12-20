@@ -12,7 +12,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
   - `ScopedDenormalGuard` (`FPCR.FZ` on Apple Silicon / `FTZ + DAZ` on x86_64) prevents denormal CPU spikes.
   - `SubBlockSlicer` splits arbitrary host buffer sizes cleanly into `<= 512`-frame plugin sub-blocks with exact `sample_offset` rebasing.
   - Non-destructive 16-slot `SlotArena`: add, bypass, remove, or reorder FX without disturbing Slot 0 (instrument).
-  - High-PDC warning badge (`> 10 ms`) + 1-click **Live Low-Latency Bypass** (drops effective PDC to `0 ms` for acoustic feel while zero-latency FX like Reverb keep running).
+  - **Low-latency bypass** skips high-latency effects while leaving the instrument and built-in reverb active. Instrument latency still counts toward the displayed total.
   - Ships ready-to-play with a built-in zero-allocation physical-modeling **Grand Piano** (`Slot 0`) and **Concert Reverb** (`Slot 1`), plus macOS AudioUnit v2 (`aumu` / `aufx`) hosting & out-of-process quarantine scanning.
 - **Asymmetric A/V Sync & Precision MIDI (`msk-core`, `msk-midi`, `msk-scene`)**
   - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while `LiveVisualDelayQueue` aligns the visual keyboard & rising bars to `buffer + driver_out + effective_pdc - gpu + obs_offset`.
@@ -20,7 +20,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
   - **Always-on 30-minute Retrospective MIDI Capture** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `./recordings/`.
   - Hardware MIDI feeds audio, recording and drawing through independent SPSC rings. Audio and recording continue while the UI is busy.
   - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `./recordings/` or **Discard WAL** to delete that session. Unresolved sessions survive subsequent launches.
-- **Broadcast-First `gpui` 0.3 UI & Zero-UI OBS ViewOnly Window (`msk-ui`)**
+- **Piano controls and separate OBS ViewOnly window in `gpui` 0.3 (`msk-ui`)**
   - **Falling & Rising modes** for SMF playback. Live keys always produce rising bars, including when playing over a falling SMF. Pause and Stop hide the SMF layer. Both windows share a timeline and keep independent projection buffers.
   - **Anti-flicker Sustain Pedal Ambient** (`PedalSmoother`: `180 ms` attack / `520 ms` release):
     - `Dark` mode: subtle Oklch background gradient shift (`ΔL <= 0.035`).
@@ -62,9 +62,18 @@ cargo run --release
 cargo run --release -- path/to/performance.mid
 ```
 
+### Play the built-in Grand Piano
+
+The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
+
+- In **MIDI input**, use **Refresh** and **Connect** to connect a keyboard. **Next device** cycles through the remaining inputs. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
+- In **Display**, choose a theme, color notes by velocity or track, and adjust the visual response and audio/visual offset.
+- Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
+- **Record** starts live MIDI capture. **Stop recording** saves it. **Save last take** exports recent playing even if you forgot to press Record. Both write to `./recordings/`.
+
 ### Choose an audio output
 
-Open **Audio…** in **FX RACK & AUDIO TELEMETRY**. Select a device, stream sample rate and buffer size, then choose **Apply**. **Refresh** rescans the connected devices. **Back** or **Esc** closes the panel without applying pending edits.
+Open **Audio settings…** above the sound controls. Select a device, stream sample rate and buffer size, then choose **Apply**. **Refresh** rescans the connected devices. **Back** or **Esc** closes the panel without applying pending edits.
 
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
 - Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
@@ -74,7 +83,7 @@ Open **Audio…** in **FX RACK & AUDIO TELEMETRY**. Select a device, stream samp
 
 Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `./recordings/`. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
 
-The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Demo SMF** returns to the built-in demo.
+The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Load demo song** returns to the built-in demo.
 
 ### CLI Modes & Verification
 
@@ -100,12 +109,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ---
 
-### Play a VST3 instrument
+### Optional instruments
 
-1. In **MIDI IN & INSTRUMENT**, choose **Scan VST3**. The app checks standard installation folders in the background and runs new or changed plug-ins in a separate scanner process. **Retry failed VST3** repeats failed scans after you resolve authorization or installation issues.
+Open **Sound → Change instrument** to switch sounds. On macOS, choose **Scan Audio Units** to list installed Audio Unit instruments. No scan is needed for the built-in piano.
+
+#### Play a VST3 instrument
+
+1. Open **Sound → Change instrument** and choose **Scan VST3**. The app checks standard installation folders in the background and runs new or changed plug-ins in a separate scanner process. **Retry failed VST3** repeats failed scans after you resolve authorization or installation issues.
 2. Click a **VST3** instrument name to load its default sound into slot 0. Use **Next VST3** to browse additional instruments. Use only trusted plug-ins, since the selected instrument runs inside the app.
 3. Choose **Open Editor** to browse presets and adjust the instrument in its own window. If the plug-in starts with an empty rack, load a sound there first. Use **Close Editor** or close the native window to keep playing with the same settings. Switching instruments or quitting discards the current instance.
-4. Return focus to the control window for computer keyboard shortcuts. Play a MIDI keyboard, use the computer keys, or press **Space** to play the current song. Choose **Built-in Piano** to switch back. The FX chain stays in place.
+4. Return focus to the control window for computer keyboard shortcuts. Play a MIDI keyboard, use the computer keys, or press **Space** to play the current song. Choose **Built-in Grand Piano** to switch back. The FX chain stays in place.
 
 The host uses 32-bit floating-point audio, routes the first main output to stereo, and sends sample-offset notes and mapped MIDI controllers. The scanner’s editor check is advisory. Some editors only become available after the instrument is running. The picker currently supports one audio class per bundle. It does not yet host VST3 effects.
 
@@ -127,7 +140,7 @@ The CLI runs plugin code in its own process. The host-side `QuarantineScanner` e
 | :--- | :--- |
 | `⌘O` (macOS) / `Ctrl+O` (Windows) | Open a MIDI file |
 | `Space` | Play / Pause SMF playback |
-| `Esc` | Toggle single-window HUD visibility |
+| `Esc` | Toggle Focus mode |
 | `Z` `S` `X` `D` `C` `V` `G` `B` `H` `N` `J` `M` | Play lower octave (`C3`–`B3`) |
 | `Q` `2` `W` `3` `E` `R` `5` `T` `6` `Y` `7` `U` `I` `9` `O` `0` `P` | Play upper octave (`C4`–`E5`) |
 | `Shift` (hold) | Sustain Pedal (`CC64 = 127` while held, `0` on release) |
@@ -136,9 +149,9 @@ The CLI runs plugin code in its own process. The host-side `QuarantineScanner` e
 
 ## OBS Capture Guide
 
-1. Click **Open ViewOnly**. Under **OBS Capture & ViewOnly**, choose `1280×720`, `1920×1080`, or `1920×360`. For a custom size, click **W** or **H**, type a pixel count and press **Enter**. **Esc** cancels the edit.
+1. In **Broadcast**, click **Open ViewOnly** and choose `1280×720`, `1920×1080`, or `1920×360`. For a custom size, click **W** or **H**, type a pixel count and press **Enter**. **Esc** cancels the edit.
 2. On macOS, drag the window or enter **X** and **Y** in logical points relative to the display's top-left corner. **Lock** prevents accidental dragging. The app restores the size, display, position and lock state from `~/Library/Application Support/midiseokey/view-only.json`.
-3. Choose **Transparent** for alpha or **Chroma G / Chroma B** for keying. Select the **midiseokey — ViewOnly** window in OBS. Keep it on the active desktop. Other windows may cover it.
+3. Choose **Transparent** for alpha or **Green** or **Blue** for keying. Select the **midiseokey — ViewOnly** window in OBS. Keep it on the active desktop. Other windows may cover it.
 4. Check the measured size and shadow status in Control, then verify the source in OBS. On a 2× Mac, an odd pixel dimension may leave one extra pixel at the right or bottom of the outer window. If the displayed `window` dimensions exceed the Metal content size, crop the padding or use even dimensions.
 
 See the [macOS capture checks](docs/wave4-validation.md) for results and remaining hardware checks.

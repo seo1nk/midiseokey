@@ -1,0 +1,492 @@
+//! Task-oriented controls below the keyboard.
+use super::icons::*;
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    Sound,
+    Instruments,
+    Input,
+    Display,
+    Broadcast,
+}
+
+impl ControlWindowView {
+    pub(super) fn key_guide_enabled(&self, cx: &App) -> bool {
+        self.show_keys
+            .unwrap_or_else(|| !self.controller.read(cx).hardware_midi_connected())
+    }
+
+    pub(super) fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.capture_edit = None;
+        self.dragging = None;
+        self.tab = tab;
+        cx.notify();
+    }
+
+    pub(super) fn render_studio_dock(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let mut nav = row()
+            .px_4()
+            .gap_2()
+            .h(px(46.))
+            .bg(rgb(BG_BAR))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE));
+        for (tab, label, mark) in [
+            (Tab::Sound, "Sound", SOUND),
+            (Tab::Input, "MIDI input", KEYS),
+            (Tab::Display, "Display", DISPLAY),
+            (Tab::Broadcast, "Broadcast", BROADCAST),
+        ] {
+            let active = self.tab == tab || (tab == Tab::Sound && self.tab == Tab::Instruments);
+            nav = nav.child(
+                action(label)
+                    .h_full()
+                    .rounded_none()
+                    .gap_2()
+                    .when(active, |d| d.border_b_2().border_color(rgb(ACCENT_GOLD)))
+                    .text_color(rgb(if active { ACCENT_GOLD } else { TEXT_MUTED }))
+                    .child(icon(mark, 17.).text_color(rgb(if active {
+                        ACCENT_GOLD
+                    } else {
+                        TEXT_MUTED
+                    })))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _, _, cx| v.select_tab(tab, cx))),
+            );
+        }
+        nav = nav
+            .child(div().flex_1())
+            .child(
+                action("panic")
+                    .tooltip(hint("Stop playback and silence all notes"))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("All notes off")
+                    .on_click(
+                        cx.listener(|v, _, _, cx| v.controller.update(cx, AppController::panic)),
+                    ),
+            )
+            .child(divider())
+            .child(
+                action("output")
+                    .gap_2()
+                    .child(icon(AUDIO, 17.))
+                    .child("Audio settings…")
+                    .on_click(cx.listener(|v, _, _, cx| v.open_audio(cx))),
+            );
+        let body = match self.tab {
+            Tab::Sound => self.sound_panel(cx),
+            Tab::Input => self.input_panel(cx),
+            Tab::Display => self.display_panel(cx),
+            Tab::Broadcast => self.broadcast_panel(cx),
+            Tab::Instruments => self.instruments_panel(cx),
+        };
+        let mut dock = column()
+            .flex_none()
+            .text_size(px(13.))
+            .bg(rgb(BG_CARD))
+            .child(nav)
+            .child(
+                div()
+                    .id("dock-body")
+                    .max_h(px(164.))
+                    .overflow_y_scroll()
+                    .child(row().min_h(px(108.)).px_6().py_3().child(body)),
+            );
+        let t = ctrl.telemetry();
+        if t.pdc_warning_active || ctrl.high_pdc_fx_added() || ctrl.live_bypass_high_pdc() {
+            dock = dock.child(
+                row()
+                    .px_5()
+                    .py_1()
+                    .gap_3()
+                    .bg(rgb(0x342817))
+                    .child(format!(
+                        "Plug-in latency   {:.1} ms   ·   Effective   {:.1} ms",
+                        t.raw_pdc_ms(),
+                        t.effective_pdc_ms()
+                    ))
+                    .child(
+                        pill_btn(
+                            "bypass",
+                            "Low-latency bypass",
+                            ctrl.live_bypass_high_pdc(),
+                            ACCENT_GREEN,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.controller
+                                .update(cx, AppController::toggle_live_bypass_high_pdc)
+                        })),
+                    ),
+            );
+        }
+        let sustain = ctrl.pc_sustain_held();
+        let input = if ctrl.hardware_midi_connected() {
+            ctrl.active_midi_port_label()
+        } else {
+            "Computer keyboard".into()
+        };
+        dock.child(
+            row()
+                .gap_3()
+                .px_5()
+                .h(px(36.))
+                .bg(rgb(BG_BAR))
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child(icon(KEYS, 16.))
+                .child(div().truncate().max_w(px(180.)).child(input))
+                .child(
+                    action("sustain")
+                        .text_xs()
+                        .h(px(23.))
+                        .bg(rgb(BG_BTN))
+                        .when(sustain, |d| d.text_color(rgb(ACCENT_GOLD)))
+                        .child(if sustain {
+                            "Sustain on  ·  Shift"
+                        } else {
+                            "Sustain  ·  Shift"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.controller
+                                .update(cx, |c, cx| c.pc_set_sustain(!sustain, cx))
+                        })),
+                )
+                .child(divider())
+                .child(
+                    div()
+                        .id("status")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .tooltip(hint(ctrl.status_message().to_owned()))
+                        .child(ctrl.status_message().to_owned()),
+                )
+                .child(render_stereo_meter(t.peak_left, t.peak_right))
+                .child(divider())
+                .child(
+                    div()
+                        .max_w(px(210.))
+                        .truncate()
+                        .child(ctrl.audio_device_name().to_owned()),
+                )
+                .child(format!(
+                    "{:.1} ms",
+                    t.total_output_latency_us() as f32 / 1000.
+                )),
+        )
+    }
+
+    fn input_panel(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        row().gap_6().child(column().gap_2().flex_1().min_w_0()
+            .child(caption("MIDI device")).child(row().gap_2()
+                .child(div().min_w_0().truncate().child(ctrl.active_midi_port_label()))
+                .when(!ctrl.midi_ports().is_empty(), |d| d.child(pill_btn("cycle",if ctrl.hardware_midi_connected() {"Next device"} else {"Connect"},false,ACCENT_GOLD)
+                    .tooltip(hint("Cycle through inputs. After the last device, disconnect MIDI."))
+                    .on_click(cx.listener(|v,_,_,cx|v.controller.update(cx,AppController::cycle_midi_port)))))
+                .child(pill_btn("refresh","Refresh",false,ACCENT_GOLD)
+                    .on_click(cx.listener(|v,_,_,cx|v.controller.update(cx,AppController::refresh_midi_ports))))))
+            .child(divider().h(px(56.)))
+            .child(column().gap_2().child(caption("Computer keyboard"))
+                .child(row().gap_3().child("Z–M   C3–B3      Q–P   C4–E5      Shift   Sustain")
+                    .child(pill_btn("key-guide","Show keys",self.key_guide_enabled(cx),ACCENT_GOLD)
+                        .on_click(cx.listener(|v,_,_,cx|{v.show_keys=Some(!v.key_guide_enabled(cx));cx.notify();})))))
+    }
+
+    fn instruments_panel(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let panel = column().w_full().gap_2().child(
+            row()
+                .gap_3()
+                .child(
+                    action("back")
+                        .child("‹  Sound")
+                        .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Sound, cx))),
+                )
+                .child(
+                    pill_btn(
+                        "builtin",
+                        "Built-in Grand Piano",
+                        matches!(
+                            ctrl.selected_instrument(),
+                            InstrumentSelection::BuiltInPiano
+                        ),
+                        ACCENT_GOLD,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if !matches!(
+                            v.controller.read(cx).selected_instrument(),
+                            InstrumentSelection::BuiltInPiano
+                        ) {
+                            v.controller.update(cx, AppController::select_builtin_piano);
+                        }
+                        if matches!(
+                            v.controller.read(cx).selected_instrument(),
+                            InstrumentSelection::BuiltInPiano
+                        ) {
+                            v.select_tab(Tab::Sound, cx);
+                        }
+                    })),
+                )
+                .child(divider())
+                .child(caption("Optional plug-ins"))
+                .when(
+                    !matches!(
+                        ctrl.selected_instrument(),
+                        InstrumentSelection::BuiltInPiano
+                    ),
+                    |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .child(ctrl.selected_instrument().display_name()),
+                        )
+                    },
+                ),
+        );
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let panel = panel.child(self.render_vst3_picker(cx));
+        #[cfg(target_os = "macos")]
+        let panel = panel.child(self.au_picker(cx));
+        panel
+    }
+
+    #[cfg(target_os = "macos")]
+    fn au_picker(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let list = ctrl.available_au_instruments();
+        let mut choices = row().gap_1().flex_wrap().child(
+            pill_btn("scan-au", "Scan Audio Units", false, ACCENT_GOLD).on_click(cx.listener(
+                |v, _, _, cx| {
+                    v.au_page = 0;
+                    v.controller.update(cx, AppController::scan_au_instruments);
+                },
+            )),
+        );
+        let pages = list.len().div_ceil(3);
+        let page = self.au_page.min(pages.saturating_sub(1));
+        for (index, desc) in list.iter().enumerate().skip(page * 3).take(3) {
+            let active = matches!(ctrl.selected_instrument(),InstrumentSelection::AudioUnit{uid,..} if *uid==desc.uid);
+            let instruments = list.clone();
+            choices = choices.child(
+                pill_btn(
+                    ("au", index),
+                    desc.name.chars().take(24).collect::<String>(),
+                    active,
+                    ACCENT_GOLD,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.select_au_instrument(&instruments[index], cx))
+                })),
+            );
+        }
+        if pages > 1 {
+            choices = choices.child(
+                pill_btn(
+                    "next-au",
+                    format!("Next  {}/{}", page + 1, pages),
+                    false,
+                    ACCENT_GOLD,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.au_page = (page + 1) % pages;
+                    cx.notify();
+                })),
+            );
+        }
+        choices
+    }
+
+    fn display_panel(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let config = ctrl.visualizer_config();
+        let mut themes = row().gap_1().child(caption("Theme").mr_2());
+        for (name, theme, color) in [
+            ("Gold", ColorThemeId::ObsidianGold, ACCENT_GOLD),
+            ("Cyan", ColorThemeId::IceCyan, ACCENT_CYAN),
+            ("Rose", ColorThemeId::AmberRose, 0xff9da4),
+            ("Mono", ColorThemeId::Monochrome, TEXT_PRIMARY),
+        ] {
+            themes = themes.child(
+                pill_btn(name, name, config.theme_id == theme, color).on_click(cx.listener(
+                    move |v, _, _, cx| v.controller.update(cx, |c, cx| c.set_theme(theme, cx)),
+                )),
+            );
+        }
+        let mut colors = row().gap_1().child(caption("Color by").mr_2());
+        for (name, mode) in [
+            ("Velocity", ColoringMode::Velocity),
+            ("Track", ColoringMode::Track),
+        ] {
+            colors = colors.child(
+                pill_btn(name, name, config.coloring_mode == mode, ACCENT_GOLD).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        v.controller
+                            .update(cx, |c, cx| c.set_coloring_mode(mode, cx))
+                    }),
+                ),
+            );
+        }
+        row()
+            .gap_6()
+            .child(column().gap_2().child(themes).child(colors))
+            .child(divider().h(px(60.)))
+            .child(
+                column()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_3()
+                            .child(caption("Visual response"))
+                            .child(self.curve_buttons(true, cx)),
+                    )
+                    .child(render_offset_stepper(
+                        "av-offset",
+                        "Audio / visual offset",
+                        ctrl.manual_av_offset_ms(),
+                        ACCENT_GOLD,
+                        &self.controller,
+                        AppController::adjust_manual_av_offset_ms,
+                        AppController::reset_manual_av_offset_ms,
+                    )),
+            )
+    }
+
+    fn broadcast_panel(&self, cx: &Context<Self>) -> Div {
+        let ctrl_ref = self.controller.read(cx);
+        let ctrl = self.controller.clone();
+        let vo_preset = ctrl_ref.view_only_preset();
+        let open = ctrl_ref.is_view_only_open();
+        let mut bg_row = row().gap_1().child(caption("Background").mr_2());
+        for (label, mode) in [
+            ("Dark", BackgroundMode::Dark),
+            ("Transparent", BackgroundMode::Transparent),
+            ("Green", BackgroundMode::chroma_green()),
+            ("Blue", BackgroundMode::chroma_blue()),
+        ] {
+            bg_row = bg_row.child(
+                pill_btn(
+                    label,
+                    label,
+                    mode == ctrl_ref.visualizer_config().background_mode,
+                    ACCENT_GOLD,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.set_background_mode(mode, cx))
+                })),
+            );
+        }
+        let mut res_row = div().flex().flex_wrap().items_center().gap_1();
+        for (id_s, preset) in [
+            ("vo-720", ViewOnlyPreset::Hd720),
+            ("vo-1080", ViewOnlyPreset::Fhd1080),
+            ("vo-strip", ViewOnlyPreset::Banner1920x360),
+        ] {
+            let c_vo = ctrl.clone();
+            res_row = res_row.child(
+                pill_btn(id_s, preset.label(), vo_preset == preset, ACCENT_GOLD).on_click(
+                    move |_, _, cx| {
+                        c_vo.update(cx, |c, cx| c.set_view_only_preset(preset, cx));
+                    },
+                ),
+            );
+        }
+
+        let (width, height) = vo_preset.dimensions_px();
+        let [x, y] = ctrl_ref.capture_origin();
+        let capture_status = ctrl_ref.capture_status();
+        let mut geometry = div().flex().flex_wrap().items_center().gap_1();
+        for (field, label, value) in [
+            (CaptureField::Width, "W", width),
+            (CaptureField::Height, "H", height),
+            (CaptureField::X, "X", x),
+            (CaptureField::Y, "Y", y),
+        ] {
+            if !cfg!(target_os = "macos") && matches!(field, CaptureField::X | CaptureField::Y) {
+                continue;
+            }
+            let edit = self.capture_edit.as_ref().filter(|(f, _)| *f == field);
+            let text = edit.map_or_else(
+                || format!("{label} {value:.0}"),
+                |(_, input)| format!("{label} {input}▏"),
+            );
+            geometry = geometry.child(pill_btn(label, text, edit.is_some(), ACCENT_CYAN).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.controller.update(cx, AppController::release_pc_keys);
+                    window.focus(&this.focus_handle, cx);
+                    this.capture_edit = Some((field, String::new()));
+                    cx.notify();
+                }),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let locked = ctrl_ref.capture_locked();
+            let c_lock = ctrl.clone();
+            geometry = geometry.child(
+                pill_btn(
+                    "vo-lock",
+                    if locked { "Locked" } else { "Lock" },
+                    locked,
+                    ACCENT_GOLD,
+                )
+                .on_click(move |_, _, cx| c_lock.update(cx, AppController::toggle_capture_lock)),
+            );
+        }
+        let geometry_help = self
+            .capture_edit
+            .as_ref()
+            .map(|(field, _)| {
+                let range = field.range();
+                format!(
+                    "{}…{}   Enter to apply · Esc to cancel",
+                    range.start(),
+                    range.end()
+                )
+            })
+            .or(capture_status);
+
+        let obs_offset_row = render_offset_stepper(
+            "obs-offset",
+            "OBS offset",
+            ctrl_ref.obs_visual_offset_ms(),
+            ACCENT_GREEN,
+            &ctrl,
+            AppController::adjust_obs_visual_offset_ms,
+            AppController::reset_obs_visual_offset_ms,
+        );
+
+        column()
+            .gap_2()
+            .child(
+                row()
+                    .gap_4()
+                    .child(
+                        pill_btn(
+                            "view-only",
+                            if open {
+                                "Close ViewOnly"
+                            } else {
+                                "Open ViewOnly"
+                            },
+                            open,
+                            ACCENT_GREEN,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.controller
+                                .update(cx, AppController::toggle_view_only_window)
+                        })),
+                    )
+                    .child(caption("Resolution"))
+                    .child(res_row)
+                    .child(geometry),
+            )
+            .child(row().gap_6().child(bg_row).child(obs_offset_row))
+            .children(geometry_help.map(caption))
+    }
+}

@@ -151,7 +151,7 @@ impl ControlWindowView {
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Audio Output"),
+                            .child("Audio output"),
                     )
                     .child(
                         pill_btn("close-audio", "Back  ·  Esc", false, ACCENT_CYAN).on_click(
@@ -176,7 +176,7 @@ impl ControlWindowView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(label("OUTPUT DEVICE"))
+                    .child(label("Output device"))
                     .child(
                         pill_btn("refresh-output", "Refresh", false, ACCENT_CYAN)
                             .on_click(cx.listener(|view, _, _, cx| view.open_audio(cx))),
@@ -247,9 +247,9 @@ impl ControlWindowView {
                     }
                 }
                 card = card
-                    .child(label("STREAM SAMPLE RATE"))
+                    .child(label("Sample rate"))
                     .child(rates)
-                    .child(label("REQUESTED BUFFER  ·  FRAMES"))
+                    .child(label("Buffer size (frames)"))
                     .child(buffers);
             }
             let change_rate = active.as_ref().is_some_and(|a| a.sample_rate != rate);
@@ -304,6 +304,33 @@ impl ControlWindowView {
                             "Applied settings are remembered on this computer."
                         })),
                 );
+        }
+        if active.is_some() {
+            let testing = ctrl.high_pdc_fx_added();
+            card = card.child(
+                row()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .pt_3()
+                    .child(label("Diagnostics"))
+                    .child(
+                        pill_btn(
+                            "latency-test",
+                            if testing {
+                                "Stop latency test"
+                            } else {
+                                "Simulate 2048 frames of latency"
+                            },
+                            testing,
+                            ACCENT_AMBER,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.controller
+                                .update(cx, AppController::toggle_simulated_high_pdc_fx)
+                        })),
+                    ),
+            );
         }
         for message in [panel.error.as_ref(), ctrl.audio_warning.as_ref()]
             .into_iter()

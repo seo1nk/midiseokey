@@ -216,43 +216,48 @@ impl InstrumentSelection {
     }
 }
 
-/// Maps a lowercase keyboard key label to a 2-octave piano MIDI pitch (`C3=48` .. `C5=72`)
-/// for instant hardware-free auditioning on a laptop keyboard.
+pub(crate) const DEMO_NAME: &str = "Demo: Nocturne in F";
+
+pub(crate) const PC_KEY_START: u8 = 48;
+pub(crate) const PC_KEYS: [&str; 29] = [
+    "Z", "S", "X", "D", "C", "V", "G", "B", "H", "N", "J", "M", "Q", "2", "W", "3", "E", "R", "5",
+    "T", "6", "Y", "7", "U", "I", "9", "O", "0", "P",
+];
+
+/// Maps a computer keyboard key to a MIDI pitch from C3 through E5.
 #[must_use]
 pub fn pc_key_to_midi_pitch(key: &str) -> Option<u8> {
-    match key {
-        // Lower octave: C3 (48) .. B3 (59)
-        "z" => Some(48),
-        "s" => Some(49),
-        "x" => Some(50),
-        "d" => Some(51),
-        "c" => Some(52),
-        "v" => Some(53),
-        "g" => Some(54),
-        "b" => Some(55),
-        "h" => Some(56),
-        "n" => Some(57),
-        "j" => Some(58),
-        "m" => Some(59),
-        // Upper octave: C4 (60) .. E5 (76)
-        "q" => Some(60),
-        "2" => Some(61),
-        "w" => Some(62),
-        "3" => Some(63),
-        "e" => Some(64),
-        "r" => Some(65),
-        "5" => Some(66),
-        "t" => Some(67),
-        "6" => Some(68),
-        "y" => Some(69),
-        "7" => Some(70),
-        "u" => Some(71),
-        "i" => Some(72),
-        "9" => Some(73),
-        "o" => Some(74),
-        "0" => Some(75),
-        "p" => Some(76),
-        _ => None,
+    PC_KEYS
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(key))
+        .map(|i| PC_KEY_START + i as u8)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundLevel {
+    Piano,
+    Reverb,
+}
+
+impl SoundLevel {
+    fn command(self, instrument: &InstrumentSelection, percent: u8) -> Option<msk_audio::AudioCommand> {
+        // Parameter zero belongs to the instrument and may mean anything in a plug-in.
+        if self == Self::Piano && !matches!(instrument, InstrumentSelection::BuiltInPiano) {
+            return None;
+        }
+        let (slot_id, param_id) = self.target();
+        Some(msk_audio::AudioCommand::SetSlotParameter {
+            slot_id,
+            param_id,
+            normalized_value: f64::from(percent) / 100.0,
+        })
+    }
+
+    fn target(self) -> (usize, u32) {
+        match self {
+            Self::Piano => (0, msk_plugin::piano::PIANO_PARAM_VOLUME),
+            Self::Reverb => (1, msk_plugin::REVERB_PARAM_WET),
+        }
     }
 }
 
@@ -370,6 +375,8 @@ pub struct AppController {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     editor_poll: Option<Task<()>>,
     selected_instrument: InstrumentSelection,
+    piano_volume: u8,
+    reverb_mix: u8,
     reverb_enabled: bool,
     high_pdc_fx_added: bool,
     live_bypass_high_pdc: bool,
@@ -413,9 +420,6 @@ impl AppController {
         // Enumerate MIDI input ports without failing startup if none exist.
         let midi_ports = list_input_ports().unwrap_or_default();
         let (recorder, updates) = RecordingWorker::start(None, RECORDINGS_DIR.into())?;
-
-        // Scan macOS AUv2 instruments (fast component metadata query, no DSP instantiation).
-        let available_au_instruments = scan_au_instruments_metadata();
 
         let (capture, capture_writer) = CaptureSettings::load(cx);
         let now_us = clock.now_us();
@@ -464,7 +468,7 @@ impl AppController {
             visible_notes: Vec::with_capacity(512),
             last_frame_us: now_us,
             cached_telemetry,
-            available_au_instruments: available_au_instruments.into(),
+            available_au_instruments: Arc::from([]),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_catalog: Vst3Catalog::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -472,6 +476,8 @@ impl AppController {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             editor_poll: None,
             selected_instrument: InstrumentSelection::BuiltInPiano,
+            piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
+            reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
             reverb_enabled: online,
             high_pdc_fx_added: false,
             live_bypass_high_pdc: false,
@@ -493,7 +499,7 @@ impl AppController {
         controller.status_message = if let Some(warning) = &controller.audio_warning {
             warning.clone()
         } else if online {
-            String::from("Ready — Built-in Piano + Reverb active")
+            String::from("Ready to play")
         } else {
             controller.audio_device_name.clone()
         };
@@ -839,8 +845,7 @@ impl AppController {
         self.smf_open_error = None;
         match self.load_demo_song_internal() {
             Ok(()) => {
-                self.status_message =
-                    String::from("Loaded built-in demo: Nocturne in F (960 PPQN)");
+                self.status_message = String::from("Demo song loaded");
             }
             Err(err) => {
                 self.status_message = format!("Demo load error: {err}");
@@ -851,7 +856,7 @@ impl AppController {
 
     fn load_demo_song_internal(&mut self) -> Result<(), UiError> {
         let smf = generate_expressive_piano_demo()?;
-        self.install_loaded_smf(IndexedSong::new(smf)?, "Demo: Nocturne in F".to_owned())
+        self.install_loaded_smf(IndexedSong::new(smf)?, DEMO_NAME.to_owned())
     }
 
     pub(crate) fn smf_loading(&self) -> bool {
@@ -898,7 +903,7 @@ impl AppController {
             let _ = this.update(cx, |controller, cx| {
                 controller.smf_load = None;
                 match result.and_then(|song| controller.install_loaded_smf(song, label.clone())) {
-                    Ok(()) => controller.status_message = format!("Loaded SMF: {label}"),
+                    Ok(()) => controller.status_message = format!("Loaded MIDI · {label}"),
                     Err(err) => {
                         let mut message = format!("Cannot open {label} — {err}");
                         // Only a failed launch without any song needs a fallback.
@@ -959,7 +964,7 @@ impl AppController {
                 self.loaded_smf_name, self.playback_speed
             )
         } else {
-            String::from("Paused (0% GPU idle when settled)")
+            String::from("Paused")
         };
         cx.notify();
     }
@@ -972,7 +977,7 @@ impl AppController {
         self.requested_playing = Some(false);
         self.last_song_us = 0;
         self.refresh_app_nap_guard();
-        self.status_message = String::from("Stopped — Playhead reset to 0:00");
+        self.status_message = String::from("Stopped at the beginning");
         cx.notify();
     }
 
@@ -990,7 +995,7 @@ impl AppController {
         self.last_pedal_target = 0.0;
         self.requested_playing = Some(false);
         self.refresh_app_nap_guard();
-        self.status_message = String::from("PANIC — All voices silenced");
+        self.status_message = String::from("All notes silenced");
         cx.notify();
     }
 
@@ -1162,7 +1167,7 @@ impl AppController {
                 self.is_recording = next;
                 self.refresh_app_nap_guard();
                 self.status_message = if next {
-                    "Recording live MIDI (960 PPQN)..."
+                    "Recording live MIDI…"
                 } else {
                     "Saving recording..."
                 }
@@ -1319,6 +1324,39 @@ impl AppController {
     // Audio output, instrument & FX rack
     // -------------------------------------------------------------------------
 
+    pub(crate) fn hardware_midi_connected(&self) -> bool {
+        self.midi_input.is_some()
+    }
+
+    pub(crate) fn sound_level(&self, level: SoundLevel) -> u8 {
+        match level {
+            SoundLevel::Piano => self.piano_volume,
+            SoundLevel::Reverb => self.reverb_mix,
+        }
+    }
+
+    pub(crate) fn set_sound_level(
+        &mut self,
+        level: SoundLevel,
+        percent: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let percent = percent.min(100);
+        if percent == self.sound_level(level) {
+            return;
+        }
+        let Some(command) = level.command(&self.selected_instrument, percent) else {
+            return;
+        };
+        if self.send_audio(cx, |handle| handle.send_command(command)) {
+            match level {
+                SoundLevel::Piano => self.piano_volume = percent,
+                SoundLevel::Reverb => self.reverb_mix = percent,
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
         self.audio.as_ref().map(|(_, stream)| stream.settings())
     }
@@ -1332,6 +1370,14 @@ impl AppController {
         let mut warning = None;
         if let Some((handle, stream)) = &mut self.audio {
             stream.switch_output(settings, self.clock, |arena| {
+                // This callback configures a freshly built default instrument rack.
+                for (level, percent) in [
+                    (SoundLevel::Piano, self.piano_volume),
+                    (SoundLevel::Reverb, self.reverb_mix),
+                ] {
+                    let (slot, param) = level.target();
+                    arena.set_slot_parameter(slot, param, f64::from(percent) / 100.0);
+                }
                 arena.set_slot_bypass(1, !self.reverb_enabled);
                 if self.high_pdc_fx_added {
                     let mut fx = Box::new(SimulatedHighPdcFxProcessor::new(
@@ -1536,13 +1582,17 @@ impl AppController {
             cx.notify();
             return;
         }
+        piano.set_parameter(
+            msk_plugin::piano::PIANO_PARAM_VOLUME,
+            f64::from(self.piano_volume) / 100.0,
+        );
         if let Err(err) = handle.insert_processor(0, piano, None) {
             self.status_message = format!("Instrument switch failed: {err}");
         } else {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             self.clear_vst3_editor();
             self.selected_instrument = InstrumentSelection::BuiltInPiano;
-            self.status_message = String::from("Slot 0: Built-in Grand Piano");
+            self.status_message = String::from("Built-in Grand Piano selected");
         }
         cx.notify();
     }
@@ -1594,9 +1644,9 @@ impl AppController {
         }
         self.reverb_enabled = !bypass;
         self.status_message = if self.reverb_enabled {
-            String::from("FX Slot 1: Built-in Reverb ON")
+            String::from("Reverb on")
         } else {
-            String::from("FX Slot 1: Built-in Reverb BYPASSED")
+            String::from("Reverb off")
         };
         cx.notify();
     }
@@ -1664,7 +1714,7 @@ impl AppController {
         }
         self.audio_curve_preset = preset;
         self.visualizer_config.velocity_curves.audio = curve;
-        self.status_message = format!("Audio Velocity Curve: {preset:?}");
+        self.status_message = format!("Touch response · {preset:?}");
         cx.notify();
     }
 
@@ -1673,7 +1723,7 @@ impl AppController {
         self.visual_curve_preset = preset;
         self.visualizer_config.velocity_curves.visual = VelocityCurve::from_preset(preset);
         self.visualizer_config.velocity_curves.link_visual_to_audio = false;
-        self.status_message = format!("Visual Velocity Curve: {preset:?}");
+        self.status_message = format!("Visual response · {preset:?}");
         cx.notify();
     }
 
@@ -2031,13 +2081,13 @@ impl AppController {
         &self.midi_ports
     }
 
-    /// Returns the active MIDI port display name (or `"PC Keys Only"`).
+    /// Returns the active MIDI port display name or connection status.
     #[must_use]
     pub fn active_midi_port_label(&self) -> String {
         if let Some(ref input) = self.midi_input {
             input.port_name().to_owned()
         } else if self.midi_ports.is_empty() {
-            String::from("None (PC Keys)")
+            String::from("No device found")
         } else {
             String::from("Disconnected")
         }
@@ -2241,6 +2291,41 @@ pub fn init_controller(
 mod tests {
     use msk_audio::AudioEngineConfig;
     use super::*;
+
+    #[test]
+    fn piano_volume_never_changes_a_plugin_parameter_but_reverb_still_works() {
+        let vst = InstrumentSelection::Vst3 {
+            uid: "test".into(),
+            name: "Test".into(),
+            vendor: String::new(),
+        };
+        assert!(SoundLevel::Piano.command(&vst, 75).is_none());
+        assert!(matches!(
+            SoundLevel::Piano.command(&InstrumentSelection::BuiltInPiano, 75),
+            Some(msk_audio::AudioCommand::SetSlotParameter {
+                slot_id: 0,
+                param_id: msk_plugin::piano::PIANO_PARAM_VOLUME,
+                normalized_value: 0.75,
+            })
+        ));
+        assert!(matches!(
+            SoundLevel::Reverb.command(&vst, 25),
+            Some(msk_audio::AudioCommand::SetSlotParameter {
+                slot_id: 1,
+                param_id: msk_plugin::REVERB_PARAM_WET,
+                normalized_value: 0.25,
+            })
+        ));
+    }
+
+    #[test]
+    fn every_key_guide_label_plays_the_pitch_it_marks() {
+        for (index, label) in PC_KEYS.iter().enumerate() {
+            let pitch = Some(PC_KEY_START + index as u8);
+            assert_eq!(pc_key_to_midi_pitch(label), pitch);
+            assert_eq!(pc_key_to_midi_pitch(&label.to_lowercase()), pitch);
+        }
+    }
 
     #[test]
     fn recorded_take_reopens_with_matching_timeline_minimap_and_audio() -> Result<(), UiError> {

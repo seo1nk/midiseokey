@@ -57,6 +57,13 @@ impl WindowProjection {
 
 /// Creates a full-size GPU-batched piano visualizer element bound to `controller`.
 pub fn piano_visualizer_element(controller: Entity<AppController>) -> impl IntoElement {
+    studio_visualizer_element(controller, false)
+}
+
+pub(crate) fn studio_visualizer_element(
+    controller: Entity<AppController>,
+    show_keys: bool,
+) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let viewport = Viewport::new(
@@ -77,14 +84,57 @@ pub fn piano_visualizer_element(controller: Entity<AppController>) -> impl IntoE
             Some((projection, border))
         },
         move |bounds, state, window, cx| {
-            if let Some((projection, key_border)) = state
-                && let Some(surface) = projection.read(cx)
-            {
-                paint_visualizer_scene(bounds, &surface.scene, key_border, window);
+            if let Some((projection, key_border)) = state {
+                projection.update(cx, |slot, cx| {
+                    let Some(surface) = slot else {
+                        return;
+                    };
+                    paint_visualizer_scene(bounds, &surface.scene, key_border, window);
+                    if show_keys {
+                        paint_shortcuts(bounds, &surface.scene, window, cx);
+                    }
+                });
             }
         },
     )
     .size_full()
+}
+
+fn paint_shortcuts(
+    bounds: Bounds<Pixels>,
+    scene: &VisualizerScene,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use crate::controller::{PC_KEY_START, PC_KEYS};
+    for key in &scene.keys {
+        let g = &key.geometry;
+        let Some(&label) = g
+            .pitch
+            .checked_sub(PC_KEY_START)
+            .and_then(|i| PC_KEYS.get(usize::from(i)))
+        else {
+            continue;
+        };
+        let rect = g.rect;
+        if rect.height < 24. || rect.width < 9. {
+            continue;
+        }
+        let mut run = window.text_style().to_run(1);
+        run.color = gpui::rgb(if g.is_black { 0xd9deea } else { 0x474c5b }).into();
+        let line = window
+            .text_system()
+            .shape_line(label.into(), px(10.), &[run], None);
+        let origin = bounds.origin + point(px(rect.x), px(rect.y + rect.height - 16.));
+        let _ = line.paint(
+            origin,
+            px(13.),
+            gpui::TextAlign::Center,
+            Some(px(rect.width)),
+            window,
+            cx,
+        );
+    }
 }
 
 /// Paints a complete [`VisualizerScene`] into `window` within `bounds` using batched
@@ -154,7 +204,11 @@ pub fn paint_visualizer_scene(
                 spread_radius: px(1.0),
                 inset: false,
             };
-            window.paint_drop_shadows(bar_bounds, Corners::all(px(bar.corner_radius_px)), &[shadow]);
+            window.paint_drop_shadows(
+                bar_bounds,
+                Corners::all(px(bar.corner_radius_px)),
+                &[shadow],
+            );
         }
     }
 

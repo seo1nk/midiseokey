@@ -18,6 +18,12 @@ use crate::processor::{
 use core::f32::consts::TAU;
 use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN};
 
+/// Parameter ID for the normalized master gain.
+pub const PIANO_PARAM_VOLUME: u32 = 0;
+
+/// Initial piano level in percent, shared with the control surface.
+pub const DEFAULT_VOLUME_PERCENT: u8 = 48;
+
 /// Maximum simultaneous polyphonic voices in [`BuiltInPianoProcessor`].
 pub const PIANO_MAX_VOICES: usize = 64;
 
@@ -360,7 +366,7 @@ impl BuiltInPianoProcessor {
             sostenuto_cc66_down: [false; 16],
             soft_cc67: [0.0; 16],
             pitch_bend_mult: [1.0; 16],
-            master_gain: 0.48,
+            master_gain: DEFAULT_VOLUME_PERCENT as f32 / 100.0,
         }
     }
 
@@ -517,7 +523,7 @@ impl BuiltInPianoProcessor {
                 self.pitch_bend_mult[ch] = (semitones / 12.0).exp2();
             }
             PluginEventKind::ParameterChange {
-                param_id: 0,
+                param_id: PIANO_PARAM_VOLUME,
                 normalized_value,
             } => {
                 self.master_gain = (normalized_value as f32).clamp(0.0, 1.0);
@@ -627,7 +633,7 @@ impl RealtimeAudioProcessor for BuiltInPianoProcessor {
     }
 
     fn set_parameter(&mut self, param_id: u32, normalized_value: f64) {
-        if param_id == 0 {
+        if param_id == PIANO_PARAM_VOLUME {
             self.master_gain = (normalized_value as f32).clamp(0.0, 1.0);
         }
     }
@@ -653,6 +659,25 @@ mod tests {
         }
         let diff_sum: f32 = samples.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
         (diff_sum / (samples.len() - 1) as f32) / r
+    }
+
+    #[test]
+    fn master_volume_controls_an_already_sounding_note() -> Result<(), PluginError> {
+        let ctx = ProcessTransportContext::new(48_000.0);
+        let mut piano = BuiltInPianoProcessor::new();
+        piano.prepare(48_000.0, 512)?;
+        let mut left = [0.0; 512];
+        let mut right = [0.0; 512];
+        let note = SampleAccurateEvent::note_on(0, 0, 60, 0.8);
+        piano.process(&mut left, &mut right, &[note], &ctx);
+        assert!(rms(&left) > 0.0);
+        piano.set_parameter(PIANO_PARAM_VOLUME, 0.0);
+        piano.process(&mut left, &mut right, &[], &ctx);
+        assert_eq!(rms(&left) + rms(&right), 0.0);
+        piano.set_parameter(PIANO_PARAM_VOLUME, 0.5);
+        piano.process(&mut left, &mut right, &[], &ctx);
+        assert!(rms(&left) > 0.0);
+        Ok(())
     }
 
     #[test]

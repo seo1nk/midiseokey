@@ -1,23 +1,17 @@
-//! Zero-allocation 64-voice polyphonic built-in acoustic grand piano synthesizer.
-//!
-//! Designed so `midiseokey` plays immediately out of the box with a warm, expressive grand piano
-//! tone before loading any external VST3 / AudioUnit / SoundFont library:
-//! - 64-voice polyphony with fixed stack/inline voice pool (zero heap allocations in `process`)
-//! - Velocity-dependent harmonic brightness & hammer strike transient (preserves 14-bit velocity)
-//! - Acoustic string inharmonicity ($B$-coefficient) + gently detuned unison pair for natural warmth
-//! - Continuous `CC64` damper half-pedal (`0..=127` smooth interpolation between damped & sustained)
-//! - `CC66` sostenuto pedal (latches only notes physically held at the moment CC66 crosses >= 64)
-//! - `CC67` soft pedal / una corda (mellows upper partials, hammer attack, and gain)
-//! - Stereo keyboard-position panning (`A0` slightly left -> `C8` slightly right) & soft master limiter
+//! Compact sampled concert grand. The built-in SF2 is parsed once during preparation.
+//! Our own sample reader preserves sample-accurate events, 14-bit touch, continuous
+//! damping and sostenuto without a separate block renderer per event phase.
 
 use crate::error::PluginError;
 use crate::processor::{
-    PluginCategory, PluginEventKind, PluginFormat, ProcessTransportContext,
-    RealtimeAudioProcessor, SampleAccurateEvent, validate_prepare_params,
+    PluginCategory, PluginEventKind, PluginFormat, ProcessTransportContext, RealtimeAudioProcessor,
+    SampleAccurateEvent, validate_prepare_params,
 };
-use core::f32::consts::TAU;
+use core::f32::consts::{FRAC_PI_4, TAU};
 use msk_core::piano_envelope::{damper_lift, decay_times, strike_gain};
 use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN};
+use rustysynth::SoundFont;
+use std::sync::OnceLock;
 
 /// Parameter ID for the normalized master gain.
 pub const PIANO_PARAM_VOLUME: u32 = 0;
@@ -28,13 +22,32 @@ pub const DEFAULT_VOLUME_PERCENT: u8 = 48;
 /// Maximum simultaneous polyphonic voices in [`BuiltInPianoProcessor`].
 pub const PIANO_MAX_VOICES: usize = 64;
 
-/// Number of harmonic partials per voice (fundamental + 5 upper partials).
-const NUM_PARTIALS: usize = 6;
-
-/// Default pitch-bend range in semitones (`±2` semitones).
 const PITCH_BEND_SEMITONES: f32 = 2.0;
+// Alexander Holm, Salamander Grand Piano v3, CC BY 3.0. See assets/README.md.
+const SF2: &[u8] = include_bytes!("../../../assets/default_piano.sf2");
 
-#[derive(Debug, Clone, Copy)]
+fn piano_bank() -> Result<&'static SoundFont, PluginError> {
+    static BANK: OnceLock<Result<SoundFont, String>> = OnceLock::new();
+    BANK.get_or_init(|| {
+        let font = SoundFont::new(&mut &SF2[..]).map_err(|err| err.to_string())?;
+        let Some(instrument) = font.get_instruments().first() else {
+            return Err("Bundled piano has no instrument".into());
+        };
+        for r in instrument.get_regions() {
+            if r.get_sample_start_loop() <= r.get_sample_start()
+                || r.get_sample_end_loop() <= r.get_sample_start_loop()
+                || r.get_sample_end_loop() + 2 > r.get_sample_end()
+            {
+                return Err("Invalid loop in bundled piano".into());
+            }
+        }
+        Ok(font)
+    })
+    .as_ref()
+    .map_err(|err| PluginError::SoundFontLoad(err.clone()))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 struct PianoVoice {
     active: bool,
     channel: u8,
@@ -42,293 +55,118 @@ struct PianoVoice {
     age_counter: u64,
     key_held: bool,
     sostenuto_latched: bool,
-    base_freq_hz: f32,
-    inharmonicity_b: f32,
-    unison_detune_ratio: f32,
-    velocity_norm: f32,
-    brightness: f32,
-    soft_pedal_at_strike: f32,
+    restruck: bool,
+    samples: &'static [i16],
+    position: f64,
+    step: f64,
+    loop_start: f64,
+    loop_end: f64,
     pan_left: f32,
     pan_right: f32,
-
-    // Oscillator phases
-    partial_phases: [f32; NUM_PARTIALS],
-    partial_amps: [f32; NUM_PARTIALS],
-    partial_env: [f32; NUM_PARTIALS],
-    partial_decay_mult: [f32; NUM_PARTIALS],
-    unison_phase: f32,
-
-    // Master attack / body envelope
-    attack_env: f32,
-    attack_inc: f32,
     sustain_body_env: f32,
     free_decay_mult: f32,
     fast_damp_mult: f32,
-
-    // Hammer thump transient (short filtered burst)
-    hammer_env: f32,
-    hammer_decay_mult: f32,
-    hammer_lp: f32,
-    noise_state: u32,
-}
-
-impl Default for PianoVoice {
-    fn default() -> Self {
-        Self {
-            active: false,
-            channel: 0,
-            pitch: 60,
-            age_counter: 0,
-            key_held: false,
-            sostenuto_latched: false,
-            base_freq_hz: 261.6256,
-            inharmonicity_b: 0.0001,
-            unison_detune_ratio: 1.0004,
-            velocity_norm: 0.0,
-            brightness: 0.5,
-            soft_pedal_at_strike: 0.0,
-            pan_left: 0.707,
-            pan_right: 0.707,
-            partial_phases: [0.0; NUM_PARTIALS],
-            partial_amps: [0.0; NUM_PARTIALS],
-            partial_env: [0.0; NUM_PARTIALS],
-            partial_decay_mult: [0.9999; NUM_PARTIALS],
-            unison_phase: 0.0,
-            attack_env: 0.0,
-            attack_inc: 0.01,
-            sustain_body_env: 0.0,
-            free_decay_mult: 0.99995,
-            fast_damp_mult: 0.999,
-            hammer_env: 0.0,
-            hammer_decay_mult: 0.99,
-            hammer_lp: 0.0,
-            noise_state: 0x1234_5678,
-        }
-    }
+    tone: f32,
+    filtered: f32,
 }
 
 impl PianoVoice {
-    #[inline]
-    fn next_noise(&mut self) -> f32 {
-        // Fast xorshift32 PRNG (deterministic, zero allocation).
-        let mut x = self.noise_state;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.noise_state = x;
-        ((x as f32) / (u32::MAX as f32)) * 2.0 - 1.0
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn trigger(
         &mut self,
+        bank: &'static SoundFont,
         channel: u8,
         pitch: u8,
-        velocity_norm: f32,
-        soft_pedal_norm: f32,
+        velocity: f32,
+        soft: f32,
         sample_rate: f32,
-        age_counter: u64,
     ) {
-        let vel = velocity_norm.clamp(0.001, 1.0);
-        let soft = soft_pedal_norm.clamp(0.0, 1.0);
+        let vel = velocity.clamp(0.0, 1.0);
+        let touch = vel * (1.0 - 0.30 * soft);
+        // Only the recording choice is discrete. The complete velocity still
+        // controls gain and hammer brightness between the three layers.
+        let layer = (touch * 127.0).round() as i32;
+        let Some(region) = bank.get_instruments()[0]
+            .get_regions()
+            .iter()
+            .find(|r| r.contains(i32::from(pitch), layer))
+        else {
+            return;
+        };
+        let header = &bank.get_sample_headers()[region.get_sample_id()];
+        let start = region.get_sample_start();
+        self.samples = &bank.get_wave_data()[start as usize..region.get_sample_end() as usize];
+        self.loop_start = f64::from(region.get_sample_start_loop() - start);
+        self.loop_end = f64::from(region.get_sample_end_loop() - start);
+        self.position = 0.0;
+        let semitones = i32::from(pitch) - region.get_root_key();
+        self.step = f64::from(header.get_sample_rate()) / f64::from(sample_rate)
+            * (f64::from(semitones) / 12.0).exp2();
 
         self.active = true;
-        self.channel = channel & 0x0F;
-        self.pitch = pitch & 0x7F;
-        self.age_counter = age_counter;
+        self.channel = channel;
+        self.pitch = pitch;
         self.key_held = true;
         self.sostenuto_latched = false;
-        self.velocity_norm = vel;
-        self.soft_pedal_at_strike = soft;
+        self.restruck = false;
+        let key = ((f32::from(pitch) - 21.0) / 87.0).clamp(0.0, 1.0);
+        let pan = (key * 2.0 - 1.0) * 0.38;
+        (self.pan_right, self.pan_left) = ((1.0 + pan) * FRAC_PI_4).sin_cos();
+        let (free, damped) = decay_times(pitch);
+        self.free_decay_mult = (-1.0 / (free * sample_rate)).exp();
+        self.fast_damp_mult = (-1.0 / (damped * sample_rate)).exp();
+        self.sustain_body_env = strike_gain(vel) * (1.0 - 0.28 * soft);
 
-        // Equal temperament A4 = 440 Hz.
-        let semitones_from_a4 = (f32::from(self.pitch) - 69.0) / 12.0;
-        self.base_freq_hz = 440.0 * semitones_from_a4.exp2();
-
-        // Acoustic string stiffness inharmonicity B increases with pitch.
-        let key_pos = ((f32::from(self.pitch) - 21.0) / 87.0).clamp(0.0, 1.0);
-        self.inharmonicity_b = 0.00004 + 0.00075 * key_pos * key_pos;
-
-        // Subtle unison string beating (~0.4 to 1.4 cents across keyboard).
-        self.unison_detune_ratio = 1.0 + (0.00035 + 0.00045 * (1.0 - key_pos));
-
-        // Stereo grand piano perspective: bass slightly left (-0.38), treble slightly right (+0.38).
-        let pan = (key_pos * 2.0 - 1.0) * 0.38;
-        let angle = (pan + 1.0) * core::f32::consts::FRAC_PI_4;
-        self.pan_left = angle.cos();
-        self.pan_right = angle.sin();
-
-        // Velocity-dependent harmonic brightness, mellowed by Una Corda (CC67).
-        let vel_bright = vel.powf(0.85);
-        let una_corda_mellow = 1.0 - 0.42 * soft;
-        self.brightness = (0.18 + 0.82 * vel_bright) * una_corda_mellow;
-
-        // Soft pedal also gently attenuates strike gain (~-2.8 dB at full una corda).
-        let gain_scale = strike_gain(vel) * (1.0 - 0.28 * soft);
-
-        // Register-dependent free string decay time: bass ~6.5s, middle C ~3.2s, top treble ~0.75s.
-        let (base_tau_sec, damp_tau_sec) = decay_times(pitch);
-        self.free_decay_mult = (-1.0 / (base_tau_sec * sample_rate)).exp();
-
-        // Natural felt damper release decay (~65ms treble to ~145ms bass).
-        self.fast_damp_mult = (-1.0 / (damp_tau_sec * sample_rate)).exp();
-
-        // Hammer attack speed: sharper at forte (~1.8 ms), gentler at pianissimo / una corda (~6 ms).
-        let attack_sec = (0.0055 - 0.0037 * vel) * (1.0 + 0.45 * soft);
-        self.attack_env = 0.0;
-        self.attack_inc = 1.0 / (attack_sec * sample_rate).max(1.0);
-        self.sustain_body_env = gain_scale;
-
-        // Configure 6 harmonic partials with velocity-controlled spectral tilt.
-        // At pp: fundamental dominates; at ff: partials 2..6 bloom richly.
-        let nyquist_limit = sample_rate * 0.45;
-        let bright = self.brightness;
-        let base_weights: [f32; NUM_PARTIALS] = [
-            1.00,
-            0.34 + 0.38 * bright,
-            0.14 + 0.30 * bright * bright,
-            0.06 + 0.22 * bright * bright,
-            0.025 + 0.14 * bright.powi(3),
-            0.012 + 0.09 * bright.powi(3),
-        ];
-
-        // Normalize partial sum so loudness scales predictably with velocity.
-        let mut weight_sum = 0.0_f32;
-        for (i, &w) in base_weights.iter().enumerate() {
-            let n = (i + 1) as f32;
-            let partial_freq =
-                self.base_freq_hz * n * (1.0 + self.inharmonicity_b * n * n).sqrt();
-            if partial_freq < nyquist_limit {
-                self.partial_amps[i] = w;
-                weight_sum += w;
-            } else {
-                self.partial_amps[i] = 0.0;
-            }
-            self.partial_phases[i] = 0.0;
-            self.partial_env[i] = 1.0;
-
-            // Upper partials decay progressively faster than the fundamental (authentic string physics).
-            let partial_tau = (base_tau_sec / (1.0 + 0.65 * (n - 1.0).powf(1.35))).max(0.04);
-            self.partial_decay_mult[i] = (-1.0 / (partial_tau * sample_rate)).exp();
-        }
-        let inv_norm = if weight_sum > 0.0 {
-            1.0 / weight_sum
-        } else {
-            1.0
-        };
-        for amp in &mut self.partial_amps {
-            *amp *= inv_norm;
-        }
-        self.unison_phase = 0.17; // slight phase offset for natural width
-
-        // Percussive felt hammer strike transient (~12 ms decay).
-        self.hammer_env = (0.04 + 0.18 * vel * vel) * (1.0 - 0.55 * soft);
-        self.hammer_decay_mult = (-1.0 / (0.012 * sample_rate)).exp();
-        self.hammer_lp = 0.0;
-        self.noise_state = 0x9E37_79B9_u32
-            ^ (u32::from(self.pitch).wrapping_mul(2_654_435_761))
-            ^ (age_counter as u32);
+        let cutoff =
+            (1400.0 + 14500.0 * touch * touch + 3600.0 * key.powi(4)) * (1.0 - 0.45 * soft);
+        self.tone = 1.0 - (-TAU * cutoff / sample_rate).exp();
+        self.filtered = 0.0;
     }
 
+    // Sample positions are relative to one recording. The SF2 stores guard
+    // points after each loop, including the first two samples for interpolation.
     #[inline]
-    fn render_sample(
-        &mut self,
-        inv_sample_rate: f32,
-        pitch_bend_mult: f32,
-        sustain_norm: f32,
-    ) -> (f32, f32) {
-        if !self.active {
-            return (0.0, 0.0);
-        }
+    fn interpolate(&self) -> f32 {
+        let i = self.position as usize;
+        let t = (self.position - i as f64) as f32;
+        let y0 = f32::from(self.samples[i.saturating_sub(1)]);
+        let y1 = f32::from(self.samples[i]);
+        let y2 = f32::from(self.samples[i + 1]);
+        let y3 = f32::from(self.samples[i + 2]);
+        let a = 0.5 * (y2 - y0);
+        let b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        y1 + t * (a + t * (b + t * c))
+    }
 
-        // Update attack ramp.
-        if self.attack_env < 1.0 {
-            self.attack_env = (self.attack_env + self.attack_inc).min(1.0);
-        }
-
-        // Determine effective body decay multiplier based on physical key, sostenuto, and half-pedal CC64.
-        let body_decay = if self.key_held || self.sostenuto_latched {
-            self.free_decay_mult
-        } else if sustain_norm >= 0.75 {
-            // Full damper lift.
-            self.free_decay_mult
-        } else if sustain_norm <= 0.15 {
-            // Full felt damper engaged.
-            self.fast_damp_mult
-        } else {
-            // Half-pedal continuous zone (0.15..0.75): smooth log-domain blend between damped and free decay!
-            let shaped = damper_lift(sustain_norm);
-            self.fast_damp_mult + (self.free_decay_mult - self.fast_damp_mult) * shaped
-        };
-
-        self.sustain_body_env *= body_decay;
-
-        // Extra upper-partial damping when half-pedaling or releasing.
-        let extra_partial_damp = if self.key_held || self.sostenuto_latched || sustain_norm >= 0.75
-        {
+    fn mix(&mut self, left: &mut [f32], right: &mut [f32], bend: f32, pedal: f32) {
+        // The scheduler splits the range at every MIDI event, including CCs.
+        let lift = if self.restruck {
+            0.0
+        } else if self.key_held || self.sostenuto_latched {
             1.0
         } else {
-            // Felt touches the string lightly in half-pedal -> upper partials damp faster than fundamental.
-            0.9985 + 0.0014 * ((sustain_norm - 0.15).max(0.0) / 0.60).min(1.0)
+            damper_lift(pedal)
         };
-
-        let freq = self.base_freq_hz * pitch_bend_mult;
-        let base_phase_inc = freq * TAU * inv_sample_rate;
-
-        let mut sig = 0.0_f32;
-        for i in 0..NUM_PARTIALS {
-            let amp = self.partial_amps[i];
-            if amp <= 0.0 {
-                continue;
+        let decay = self.fast_damp_mult + (self.free_decay_mult - self.fast_damp_mult) * lift;
+        let tone = self.tone * (0.36 + 0.64 * lift);
+        let step = self.step * f64::from(bend);
+        for (l, r) in left.iter_mut().zip(right) {
+            let sample = self.interpolate();
+            self.filtered += tone * (sample - self.filtered);
+            let signal = self.filtered * self.sustain_body_env * (1.45 / 32768.0);
+            *l += signal * self.pan_left;
+            *r += signal * self.pan_right;
+            self.position += step;
+            if self.position >= self.loop_end {
+                self.position = self.loop_start
+                    + (self.position - self.loop_end) % (self.loop_end - self.loop_start);
             }
-            let n = (i + 1) as f32;
-            let stretch = (1.0 + self.inharmonicity_b * n * n).sqrt();
-            let inc = base_phase_inc * n * stretch;
-            let mut ph = self.partial_phases[i] + inc;
-            if ph >= TAU {
-                ph -= TAU;
+            self.sustain_body_env *= decay;
+            if self.sustain_body_env < 1.5e-5 {
+                self.active = false;
+                break;
             }
-            self.partial_phases[i] = ph;
-
-            let p_env = self.partial_env[i];
-            sig += ph.sin() * (amp * p_env);
-
-            // Fundamental (i == 0) decays only at its natural rate; upper partials also feel half-pedal damping.
-            let damp = if i == 0 {
-                self.partial_decay_mult[i]
-            } else {
-                self.partial_decay_mult[i] * extra_partial_damp
-            };
-            self.partial_env[i] = p_env * damp;
         }
-
-        // Add subtle coupled detuned unison fundamental for warm acoustic chorus.
-        let unison_inc = base_phase_inc * self.unison_detune_ratio;
-        self.unison_phase += unison_inc;
-        if self.unison_phase >= TAU {
-            self.unison_phase -= TAU;
-        }
-        sig = sig * 0.80 + self.unison_phase.sin() * (self.partial_amps[0] * self.partial_env[0] * 0.24);
-
-        // Add percussive felt hammer thump transient.
-        if self.hammer_env > 1e-5 {
-            let n_raw = self.next_noise();
-            // Simple 1-pole lowpass to shape woody felt strike.
-            let lp_alpha = 0.14 + 0.26 * self.brightness;
-            self.hammer_lp += lp_alpha * (n_raw - self.hammer_lp);
-            sig += self.hammer_lp * self.hammer_env;
-            self.hammer_env *= self.hammer_decay_mult;
-        }
-
-        let out = sig * self.attack_env * self.sustain_body_env;
-
-        // Auto-retire voice once decayed below -96 dBFS.
-        if self.sustain_body_env < 1.5e-5 && !self.key_held {
-            self.active = false;
-            self.sostenuto_latched = false;
-        }
-
-        (out * self.pan_left, out * self.pan_right)
     }
 }
 
@@ -336,7 +174,7 @@ impl PianoVoice {
 #[derive(Debug, Clone)]
 pub struct BuiltInPianoProcessor {
     sample_rate: f32,
-    inv_sample_rate: f32,
+    bank: Option<&'static SoundFont>,
     voices: [PianoVoice; PIANO_MAX_VOICES],
     voice_age_seq: u64,
     sustain_cc64: [f32; 16],
@@ -358,7 +196,7 @@ impl BuiltInPianoProcessor {
     pub fn new() -> Self {
         Self {
             sample_rate: 48_000.0,
-            inv_sample_rate: 1.0 / 48_000.0,
+            bank: None,
             voices: [PianoVoice::default(); PIANO_MAX_VOICES],
             voice_age_seq: 0,
             sustain_cc64: [0.0; 16],
@@ -447,16 +285,25 @@ impl BuiltInPianoProcessor {
                     self.release_note(ch, pitch & 0x7F);
                     return;
                 }
+                let Some(bank) = self.bank else { return };
+                // When striking the same string again under the sustain pedal,
+                // let the old tail recede instead of stacking identical loops.
+                for v in &mut self.voices {
+                    if v.active && !v.key_held && v.channel == ch && v.pitch == pitch & 0x7F {
+                        v.restruck = true;
+                    }
+                }
                 let slot = self.allocate_voice_slot(ch, pitch & 0x7F);
                 self.voice_age_seq = self.voice_age_seq.wrapping_add(1);
                 let soft = self.soft_cc67[ch as usize];
+                self.voices[slot].age_counter = self.voice_age_seq;
                 self.voices[slot].trigger(
+                    bank,
                     ch,
                     pitch & 0x7F,
                     velocity_norm,
                     soft,
                     self.sample_rate,
-                    self.voice_age_seq,
                 );
             }
             PluginEventKind::NoteOff { channel, pitch, .. } => {
@@ -544,26 +391,16 @@ impl BuiltInPianoProcessor {
     }
 
     fn render_range(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let inv_sr = self.inv_sample_rate;
-        let master = self.master_gain;
-        let frames = left.len().min(right.len());
-
-        for i in 0..frames {
-            let mut sum_l = 0.0_f32;
-            let mut sum_r = 0.0_f32;
-            for v in &mut self.voices {
-                if !v.active {
-                    continue;
-                }
-                let ch = v.channel as usize;
-                let (vl, vr) =
-                    v.render_sample(inv_sr, self.pitch_bend_mult[ch], self.sustain_cc64[ch]);
-                sum_l += vl;
-                sum_r += vr;
+        left.fill(0.0);
+        right.fill(0.0);
+        for voice in &mut self.voices {
+            if voice.active {
+                let ch = voice.channel as usize;
+                voice.mix(left, right, self.pitch_bend_mult[ch], self.sustain_cc64[ch]);
             }
-            // Gentle tanh soft-clipping protects against digital clipping on dense 10-finger chords.
-            left[i] = (sum_l * master).tanh();
-            right[i] = (sum_r * master).tanh();
+        }
+        for sample in left.iter_mut().chain(right) {
+            *sample = (*sample * self.master_gain).tanh();
         }
     }
 }
@@ -584,7 +421,7 @@ impl RealtimeAudioProcessor for BuiltInPianoProcessor {
     fn prepare(&mut self, sample_rate: f64, max_block_frames: usize) -> Result<(), PluginError> {
         validate_prepare_params(sample_rate, max_block_frames)?;
         self.sample_rate = sample_rate as f32;
-        self.inv_sample_rate = 1.0 / self.sample_rate;
+        self.bank = Some(piano_bank()?);
         self.reset();
         Ok(())
     }
@@ -661,6 +498,96 @@ mod tests {
     }
 
     #[test]
+    fn bundled_sf2_covers_every_key_and_velocity_with_seamless_guards() -> Result<(), PluginError> {
+        let bank = piano_bank()?;
+        assert_eq!(bank.get_presets().len(), 1);
+        assert_eq!(bank.get_sample_headers().len(), 90);
+        let regions = bank.get_instruments()[0].get_regions();
+        for pitch in 0..128 {
+            for velocity in 1..128 {
+                let mut matches = regions.iter().filter(|r| r.contains(pitch, velocity));
+                let Some(region) = matches.next() else {
+                    return Err(PluginError::SoundFontLoad(format!(
+                        "Missing key {pitch} at {velocity}"
+                    )));
+                };
+                assert!(matches.next().is_none());
+                if (21..=108).contains(&pitch) {
+                    assert!((region.get_root_key() - pitch).abs() <= 1);
+                }
+            }
+        }
+        for r in regions {
+            let start = r.get_sample_start_loop() as usize;
+            let end = r.get_sample_end_loop() as usize;
+            let pcm = bank.get_wave_data();
+            assert_eq!(&pcm[start - 8..start + 8], &pcm[end - 8..end + 8]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn touch_is_continuous_within_a_layer_and_selects_real_recordings() -> Result<(), PluginError> {
+        let mut piano = BuiltInPianoProcessor::new();
+        piano.prepare(48_000.0, 256)?;
+        let strike = |p: &mut BuiltInPianoProcessor, v: u16| {
+            p.reset();
+            p.apply_event(
+                SampleAccurateEvent::note_on_14bit(0, 0, 60, f32::from(v) / 16383.0, v).kind,
+            );
+            p.voices[0]
+        };
+        let soft = strike(&mut piano, 3000);
+        let mid = strike(&mut piano, 8192);
+        let next = strike(&mut piano, 8193);
+        let hard = strike(&mut piano, 15000);
+        assert_ne!(soft.samples.as_ptr(), mid.samples.as_ptr());
+        assert_ne!(hard.samples.as_ptr(), mid.samples.as_ptr());
+        assert_eq!(mid.samples.as_ptr(), next.samples.as_ptr());
+        assert!(next.sustain_body_env > mid.sustain_body_env);
+        assert!(next.tone > mid.tone);
+        Ok(())
+    }
+
+    #[test]
+    fn held_sample_loops_at_device_rate_and_restrike_releases_only_the_old_tail()
+    -> Result<(), PluginError> {
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let ctx = ProcessTransportContext::new(rate);
+            let mut piano = BuiltInPianoProcessor::new();
+            piano.prepare(rate, 512)?;
+            let mut l = [0.; 512];
+            let mut r = [0.; 512];
+            let on = SampleAccurateEvent::note_on(0, 0, 48, 0.65);
+            piano.process(
+                &mut l,
+                &mut r,
+                &[
+                    SampleAccurateEvent::control_change(0, 0, CC_SUSTAIN, 127),
+                    on,
+                    SampleAccurateEvent::note_on(0, 1, 48, 0.6),
+                    SampleAccurateEvent::note_off(100, 0, 48, 0.0),
+                ],
+                &ctx,
+            );
+            assert!((piano.voices[0].position * rate - 512.0 * 24_000.0).abs() < 0.01);
+            for _ in 0..(rate as usize * 5 / 512) {
+                piano.process(&mut l, &mut r, &[], &ctx);
+            }
+            assert!(rms(&l) > 0.001);
+            piano.process(&mut l, &mut r, &[on], &ctx);
+            assert!(piano.voices[0].restruck);
+            assert!(!piano.voices[1].restruck);
+            for _ in 0..(rate as usize * 2 / 512) {
+                piano.process(&mut l, &mut r, &[], &ctx);
+            }
+            assert_eq!(piano.active_voice_count(), 2);
+            assert!(!piano.voices[0].active);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn master_volume_controls_an_already_sounding_note() -> Result<(), PluginError> {
         let ctx = ProcessTransportContext::new(48_000.0);
         let mut piano = BuiltInPianoProcessor::new();
@@ -687,13 +614,23 @@ mod tests {
         soft_piano.prepare(48_000.0, 512)?;
         let mut soft_l = vec![0.0_f32; 512];
         let mut soft_r = vec![0.0_f32; 512];
-        soft_piano.process(&mut soft_l, &mut soft_r, &[SampleAccurateEvent::note_on(0, 0, 60, 0.15)], &ctx);
+        soft_piano.process(
+            &mut soft_l,
+            &mut soft_r,
+            &[SampleAccurateEvent::note_on(0, 0, 60, 0.15)],
+            &ctx,
+        );
 
         let mut loud_piano = BuiltInPianoProcessor::new();
         loud_piano.prepare(48_000.0, 512)?;
         let mut loud_l = vec![0.0_f32; 512];
         let mut loud_r = vec![0.0_f32; 512];
-        loud_piano.process(&mut loud_l, &mut loud_r, &[SampleAccurateEvent::note_on(0, 0, 60, 0.98)], &ctx);
+        loud_piano.process(
+            &mut loud_l,
+            &mut loud_r,
+            &[SampleAccurateEvent::note_on(0, 0, 60, 0.98)],
+            &ctx,
+        );
 
         assert!(rms(&loud_l) > rms(&soft_l) * 3.0);
         assert!(
@@ -772,7 +709,12 @@ mod tests {
         normal.prepare(48_000.0, 512)?;
         let mut nl = vec![0.0_f32; 512];
         let mut nr = vec![0.0_f32; 512];
-        normal.process(&mut nl, &mut nr, &[SampleAccurateEvent::note_on(0, 0, 60, 0.85)], &ctx);
+        normal.process(
+            &mut nl,
+            &mut nr,
+            &[SampleAccurateEvent::note_on(0, 0, 60, 0.85)],
+            &ctx,
+        );
 
         let mut soft = BuiltInPianoProcessor::new();
         soft.prepare(48_000.0, 512)?;
@@ -801,13 +743,23 @@ mod tests {
         let mut r = vec![0.0_f32; 512];
 
         // Trigger note at sample_offset = 100 -> frames 0..100 must be exact silence!
-        p.process(&mut l, &mut r, &[SampleAccurateEvent::note_on(100, 0, 69, 0.9)], &ctx);
+        p.process(
+            &mut l,
+            &mut r,
+            &[SampleAccurateEvent::note_on(100, 0, 69, 0.9)],
+            &ctx,
+        );
         assert!(l[..100].iter().all(|&s| s == 0.0));
         assert!(rms(&l[100..]) > 0.01);
 
         // Trigger 80 notes (> 64 voices) -> cleanly steals without panic or NaN.
         for pitch in 21..101_u8 {
-            p.process(&mut l, &mut r, &[SampleAccurateEvent::note_on(0, 0, pitch, 0.6)], &ctx);
+            p.process(
+                &mut l,
+                &mut r,
+                &[SampleAccurateEvent::note_on(0, 0, pitch, 0.6)],
+                &ctx,
+            );
         }
         assert!(p.active_voice_count() <= PIANO_MAX_VOICES);
         assert!(l.iter().all(|s| s.is_finite()));

@@ -177,7 +177,7 @@ impl ViewOnlyPreset {
 /// Active Instrument selection loaded in Slot 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstrumentSelection {
-    /// Built-in zero-allocation physical-modeling grand piano (`BuiltInPianoProcessor`).
+    /// Built-in sampled grand piano (`BuiltInPianoProcessor`).
     BuiltInPiano,
     /// macOS AudioUnit v2 MusicDevice (`aumu`) identified by FourCC UID.
     AudioUnit {

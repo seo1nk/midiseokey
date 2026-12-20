@@ -13,7 +13,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
   - `SubBlockSlicer` splits arbitrary host buffer sizes cleanly into `<= 512`-frame plugin sub-blocks with exact `sample_offset` rebasing.
   - Non-destructive 16-slot `SlotArena`: add, bypass, remove, or reorder FX without disturbing Slot 0 (instrument).
   - **Low-latency bypass** skips high-latency effects while leaving the instrument and built-in reverb active. Instrument latency still counts toward the displayed total.
-  - Ships ready-to-play with a built-in zero-allocation physical-modeling **Grand Piano** (`Slot 0`) and **Concert Reverb** (`Slot 1`), plus macOS AudioUnit v2 (`aumu` / `aufx`) hosting & out-of-process quarantine scanning.
+  - Ships ready-to-play with a built-in sampled **Grand Piano** (`Slot 0`) and **Concert Reverb** (`Slot 1`), plus macOS AudioUnit v2 (`aumu` / `aufx`) hosting & out-of-process quarantine scanning.
 - **Asymmetric A/V Sync & Precision MIDI (`msk-core`, `msk-midi`, `msk-scene`)**
   - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while `LiveVisualDelayQueue` aligns the visual keyboard & rising bars to `buffer + driver_out + effective_pdc - gpu + obs_offset`.
   - **SMF playback**: sample-accurate Format 0 / Format 1 playback with variable tempo maps, CA-031 14-bit `CC88` velocity support, `0.25x–2.00x` speed, click-free Seek & A-B Loop via O(log N) **MIDI State Chase**, and a 128-bucket **Note Density Minimap**.
@@ -63,6 +63,8 @@ cargo run --release -- path/to/performance.mid
 ```
 
 ### Play the built-in Grand Piano
+
+The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexander Holm’s Salamander Grand Piano v3. The player selects a soft, medium or strong recording and uses continuous velocity for level and brightness. It supports 64 voices, a continuous damper pedal (CC64), sostenuto (CC66) and soft pedal (CC67). Playback works offline.
 
 The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
 
@@ -178,4 +180,6 @@ See the [macOS capture checks](docs/wave4-validation.md) for results and remaini
 
 ## License
 
-Dual-licensed under `MIT` or `Apache-2.0`.
+The code is dual-licensed under `MIT` or `Apache-2.0`.
+
+The [bundled piano SoundFont](assets/README.md) is adapted from [Salamander Grand Piano v3](https://archive.org/details/SalamanderGrandPianoV3) by Alexander Holm, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

@@ -82,7 +82,7 @@ flowchart TD
 | **オーディオ I/O & 遅延取得** | `cpal` (`asio` 有効) + OS ネイティブ補助 API | `cpal` でストリーム駆動しつつ、`cpal` 単体では取れないハードウェア遅延（macOS `CoreAudio` `DeviceLatency`/`SafetyOffset`、Windows `ASIOGetLatencies` / `IAudioClient::GetStreamLatency`）をネイティブ FFI で直接取得して自動 A/V 同期精度を担保。 |
 | **MIDI ハードウェア I/O** | `midir` | CoreMIDI (macOS) / WinMM (Windows) 対応。WinMM の `1ms` タイムスタンプ粒度・エポック差異を避けるため、コールバック突入直後に共通の `std::time::Instant` 単調クロックを刻印する。 |
 | **SMF (`.mid`) 解析・生成** | `midly` | ゼロコピー高速 SMF パーサ／ライタ。高 PPQN、トラック番号、全 Meta / CC イベントを無劣化保持。 |
-| **内蔵軽量ピアノ音源** | `oxisynth` (または `rustysynth`) | Pure Rust 製の SoundFont (`.sf2`) シンセ。オーディオスレッド内ゼロアロケーション動作。 |
+| **内蔵軽量ピアノ音源** | `rustysynth` と専用サンプル再生処理 | [同梱 SF2](../assets/README.md) の 30 音 × 3 強度を準備時に一度だけ読み込んで共有する。最大 64 音を 3 次補間で再生し、14 bit ベロシティによる音量・明るさと連続ペダルを反映する。発音処理中のヒープ確保は行わない。 |
 | **VST3 ホスト (Mac / Win)** | `vst3` (Coupler COM bindings) + `libloading` | 事前生成済み VST3 C++ COM バインディング。`IComponent` / `IAudioProcessor` / `IEditController` / `IComponentHandler` / `IMidiMapping` / `IPlugView` を実装。 |
 | **AudioUnit ホスト (macOS)** | `objc2`, `objc2-audio-toolbox`, `objc2-core-audio-kit`, `objc2-app-kit` | Apple Silicon Mac 上で Ivory II / Ivory 3 双方をネイティブ動作させる AUv2 ホスト、3系統の純正 GUI ローダ、`NSWindow` 透過影制御および App Nap 抑止に使用。 |
 | **オフスクリーン GPU & 動画出力 (Phase 2)** | macOS: `objc2-metal`, `objc2-core-video`, `objc2-av-foundation` / Win: `windows` (`Direct3D11`, `DirectWrite`, `MediaFoundation`) + Pure Rust `.mov` Muxer | `wgpu` を追加せず `gpui` と同じ OS ネイティブ GPU & フォント基盤で描画し、`CVMetalTextureCache` / `MFCreateDXGISurfaceBuffer` でハードウェア H.264 エンコーダへ **GPU ゼロコピー供給**する。 |

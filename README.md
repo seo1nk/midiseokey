@@ -6,6 +6,10 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 
 ---
 
+[Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
+
+The current app selects one hardware MIDI input at a time. The [multi-keyboard plan](docs/implementation.md#midi) covers independent keyboards, including devices that both send on channel 1. Separate monitor and broadcast mixes, WAV recording and video export are also planned.
+
 ## Key Features
 
 - **Lock-Free, Zero-Allocation Real-Time Audio Engine (`msk-audio`)**
@@ -17,7 +21,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 - **Asymmetric A/V Sync & Precision MIDI (`msk-core`, `msk-midi`, `msk-scene`)**
   - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while `LiveVisualDelayQueue` aligns the visual keyboard & rising bars to `buffer + driver_out + effective_pdc - gpu + obs_offset`.
   - **SMF playback**: sample-accurate Format 0 / Format 1 playback with variable tempo maps, CA-031 14-bit `CC88` velocity support, `0.25x–2.00x` speed, click-free Seek & A-B Loop via O(log N) **MIDI State Chase**, and a 128-bucket **Note Density Minimap**.
-  - **Always-on 30-minute Retrospective MIDI Capture** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `./recordings/`.
+  - **Always-on retrospective MIDI capture with a two-minute save shortcut** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `./recordings/`.
   - Hardware MIDI feeds audio, recording and drawing through independent SPSC rings. Audio and recording continue while the UI is busy.
   - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `./recordings/` or **Discard WAL** to delete that session. Unresolved sessions survive subsequent launches.
 - **Piano controls and separate OBS ViewOnly window in `gpui` 0.3 (`msk-ui`)**
@@ -36,8 +40,9 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 ```text
 midiseokey/
 ├── docs/
-│   ├── prd.md                  # Product Requirements Document (v1.1)
-│   └── architecture.md         # Architecture & Detailed Design (v1.1)
+│   ├── prd.md                  # Product requirements and use cases
+│   ├── architecture.md         # Architecture and detailed design
+│   └── implementation.md       # Remaining features and acceptance checks
 └── crates/
     ├── msk-core/               # Pure domain models (MIDI, CA-031 CC88, TempoMap, VelocityCurve, Oklch, PedalSmoother)
     ├── msk-midi/               # SMF 960 PPQN I/O, MIDI State Chase, Minimap, Demo SMF, Retrospective Buffer, WAL, midir

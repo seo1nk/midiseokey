@@ -1,22 +1,29 @@
-# アーキテクチャ・詳細設計書: midiseokey
+# midiseokey アーキテクチャ・詳細設計書
 
-- **ドキュメントバージョン**: v1.1（外部シニアアーキテクトレビュー指摘・仕様決定反映版）
-- **対象PRD**: [docs/prd.md](prd.md) (v1.1)
-- **言語 / UI基盤**: Rust (Edition 2024) / `gpui`（Zed リポジトリ検証済みリビジョン固定）
-- **対象プラットフォーム**: macOS (Apple Silicon / arm64 最優先) / Windows 10・11 (x86_64)
+v1.2 · 2026-12-20 · Rust 2024 / gpui · macOS / Windows
 
----
+[PRDと5つのユースケース](prd.md) · [今後の実装項目と完了条件](implementation.md) · [検証記録](wave4-validation.md)
 
-## 1. アーキテクチャ設計原則
+## 1. 設計原則と現状
 
-[PRD](prd.md) で定義した「スタジオ品質の発音・同期精度」「Ivory等の大型音源＋FXチェーン直結」「OBS配信特化の透過・デュアルウィンドウ」「圧倒的なランタイム軽量性」を実現するため、以下の5原則をシステム全体の不変条件（Invariants）とする。
+**演奏を最優先する。** デフォルトは内蔵Grand Pianoを使う1 Part構成。音源の追加、別経路での配信、WAV収録は必要なときだけ有効にする。以下は移行先の設計も含む。実装状況は`0d5ced2`を基準にする。
+
+| 境界 | 現在 | 移行先 |
+|---|---|---|
+| 入力と録音 | 選択中のハードウェア1ポートとPC鍵盤、単一トラックのMIDI保存 | 独立した複数のMIDIキーボードの同時入力、Part別のFormat 1、個別WAV |
+| 音声 | 1つの`SlotArena`を経てステレオ出力。内蔵音源または外部音源と内蔵リバーブ | 直接モニターと分離モニターを選択、Part別音源・FX、Masterの配信・収録 |
+| 表示 | ControlとViewOnlyに独立した投影バッファ、共通の表示時刻 | 同じ演奏データを各出力先の時刻で投影、Part別の色・記号を共有 |
+| ファイル | SMF読込・録音、直近2分保存、WAL復旧 | WAV同時録音、MIDIからのWAVバウンス、音声付き動画出力 |
+
+### 1.1 処理を分ける原則
 
 1. **Real-Time Audio Safety（オーディオスレッドの完全ロックフリー・ゼロアロケーション・異常値防護）**
-   - オーディオコールバックスレッド内では、ヒープメモリ確保・解放（`Box::new`, `Vec::push`, `drop`）、ミューテックス待機（`Mutex`, `RwLock`）、ファイルI/O、システムコールを一切禁止する。
+   - ホストの音声コールバックでは、ヒープの確保・解放、ロック待ち、ファイルI/Oを避ける。事前確保した領域の上限を超えた場合は再確保せず、経路ごとに欠落を通知する。
    - コールバック冒頭で必ず非正規化浮動小数点数（Denormal）をゼロフラッシュする CPU フラグ（`FTZ / DAZ`）を有効化し、`cpal` の可変バッファ長は事前宣言した固定上限 `MAX_PLUGIN_BLOCK_FRAMES` 以下のサブブロックへ厳密分割して C++ プラグインのバッファ破壊と CPU スパイクを防止する。
-2. **Asymmetric Audio/Visual Clock Authority（奏者モニタ最短遅延と配信音ズレゼロの非対称同期）**
-   - **ライブ演奏時**: 演奏者は画面を見ず「出音」を聴いて演奏するため、**音声パスは人工遅延ゼロ（次ブロック即時発音）**とし、**映像描画パス側のみ**を「オーディオ出力遅延（バッファ＋OSドライバ遅延＋プラグインPDC）＋OBS微調整オフセット」分だけメモリ上で遅延スケジュールすることで、奏者の低遅延モニタと配信映像の音ズレゼロを物理的に両立する。
-   - **SMF再生時**: オーディオハードウェアの累積処理サンプル数を単一マスタークロックとし、先読みタイムライン上で総出力遅延を差し引いて 60〜240fps 描画をサブフレーム一致させる。
+2. **出力先ごとの時刻**
+   - MIDIの入力時刻は共通の単調時計で記録する。ライブのMonitorは次の処理可能なブロックから発音し、Master、録音、描画の完了を待たない。
+   - ControlとFocusはMonitorに、ViewOnlyはMasterに同期する。書き出し時はファイルのサンプル位置から描画時刻を算出する。
+
 3. **Non-Destructive Plugin Arena & Out-of-Process Quarantine（非破壊グラフ更新と検疫スキャン）**
    - 数GBのサンプルを擁する Synthogy Ivory 等の音源インスタンスを再ロード・音切れさせないよう、プラグイン実体はスロットアリーナで保持し、FX追加・並び替え時はルーティング計画（インデックス配列）のみをアトミックに差し替える。ベロシティカーブ変更は独立した `TripleBuffer` で即時更新する。
    - プラグイン一覧のスキャンは別プロセス（`midiseokey --scan-plugin`）で検疫実行し、不良プラグインや iLok 未認証モーダルによるメインアプリの起動遅延・巻き込みクラッシュを遮断する。
@@ -30,7 +37,7 @@
 
 ## 2. システム全体構成と Cargo Workspace 設計
 
-責務と依存境界（特にリアルタイム安全性とOS固有FFIの隔離）を明確にするため、Cargo Workspace によるマルチクレート構成を採用する。`gpui` は crates.io ではなく Zed リポジトリの検証済みコミットハッシュ（`rev = "..."`）でピン留めし、計画的なアップデート時のみ追従する。
+現行の依存は[Cargo.toml](../Cargo.toml)とCargo.lockを参照。`msk-export`はPhase 2の追加候補。
 
 ```text
 midiseokey/
@@ -38,8 +45,9 @@ midiseokey/
 ├── assets/
 │   └── default_piano.sf2       # 初期同梱の軽量ピアノ SoundFont
 ├── docs/
-│   ├── prd.md                  # プロダクト要件定義書 (v1.1)
-│   └── architecture.md         # 本設計書 (v1.1)
+│   ├── prd.md                  # プロダクト要件定義書
+│   ├── implementation.md       # 未完了機能と受け入れ条件
+│   └── architecture.md         # 本設計書
 └── crates/
     ├── midiseokey/             # [bin] メインアプリ起動、および `--scan-plugin` 検疫スキャナサブコマンド
     ├── msk-core/               # 純粋ドメインモデル（MIDIイベント型、CA-031 CC88統合、テンポマップ、連続VelocityCurve、Oklch色計算、ペダル平滑化、コード判定）
@@ -65,6 +73,8 @@ flowchart TD
     EXPORT --> SCENE
     EXPORT --> AUDIO
     EXPORT --> MIDI
+    AUDIO --> MIDI
+    UI --> CORE
     AUDIO --> PLUGIN
     AUDIO --> CORE["msk-core"]
     MIDI --> CORE
@@ -76,10 +86,12 @@ flowchart TD
 
 ## 3. 技術スタック・主要クレート選定
 
+表には将来の選定候補も含む。特にWindowsのドライバ、AUエディタ、WAV・動画出力は検証または実装が残っている。
+
 | 領域 | 採用クレート / OS API | 選定理由・役割 |
 | :--- | :--- | :--- |
-| **UI / マルチウィンドウ / ライブ描画** | `gpui` (git rev 固定) | Metal (macOS) / Direct3D 11 + DirectWrite (Windows) ネイティブ駆動、`cx.open_window` マルチウィンドウ、`WindowBackgroundAppearance::Transparent` 透過窓、`canvas` + `paint_quad` / `paint_shadows` による角丸バー＆解析的グロウ高速バッチ描画。 |
-| **オーディオ I/O & 遅延取得** | `cpal` (`asio` 有効) + OS ネイティブ補助 API | `cpal` でストリーム駆動しつつ、`cpal` 単体では取れないハードウェア遅延（macOS `CoreAudio` `DeviceLatency`/`SafetyOffset`、Windows `ASIOGetLatencies` / `IAudioClient::GetStreamLatency`）をネイティブ FFI で直接取得して自動 A/V 同期精度を担保。 |
+| **UI / マルチウィンドウ / ライブ描画** | `gpui` 0.3 | Metal (macOS) / Direct3D 11 + DirectWrite (Windows) ネイティブ駆動、`cx.open_window` マルチウィンドウ、`WindowBackgroundAppearance::Transparent` 透過窓、`canvas` + `paint_quad` / `paint_shadows` による角丸バー＆解析的グロウ高速バッチ描画。 |
+| **オーディオ I/O & 遅延取得** | `cpal`（ASIOは追加候補） + OS ネイティブ補助 API | `cpal` でストリーム駆動しつつ、`cpal` 単体では取れないハードウェア遅延（macOS `CoreAudio` `DeviceLatency`/`SafetyOffset`、Windows `ASIOGetLatencies` / `IAudioClient::GetStreamLatency`）をネイティブ FFI で直接取得して自動 A/V 同期精度を担保。 |
 | **MIDI ハードウェア I/O** | `midir` | CoreMIDI (macOS) / WinMM (Windows) 対応。WinMM の `1ms` タイムスタンプ粒度・エポック差異を避けるため、コールバック突入直後に共通の `std::time::Instant` 単調クロックを刻印する。 |
 | **SMF (`.mid`) 解析・生成** | `midly` | ゼロコピー高速 SMF パーサ／ライタ。高 PPQN、トラック番号、全 Meta / CC イベントを無劣化保持。 |
 | **内蔵軽量ピアノ音源** | `rustysynth` と専用サンプル再生処理 | [同梱 SF2](../assets/README.md) の 30 音 × 3 強度を準備時に一度だけ読み込んで共有する。最大 64 音を 3 次補間で再生し、14 bit ベロシティによる音量・明るさと連続ペダルを反映する。発音処理中のヒープ確保は行わない。 |
@@ -87,65 +99,48 @@ flowchart TD
 | **AudioUnit ホスト (macOS)** | `objc2`, `objc2-audio-toolbox`, `objc2-core-audio-kit`, `objc2-app-kit` | Apple Silicon Mac 上で Ivory II / Ivory 3 双方をネイティブ動作させる AUv2 ホスト、3系統の純正 GUI ローダ、`NSWindow` 透過影制御および App Nap 抑止に使用。 |
 | **オフスクリーン GPU & 動画出力 (Phase 2)** | macOS: `objc2-metal`, `objc2-core-video`, `objc2-av-foundation` / Win: `windows` (`Direct3D11`, `DirectWrite`, `MediaFoundation`) + Pure Rust `.mov` Muxer | `wgpu` を追加せず `gpui` と同じ OS ネイティブ GPU & フォント基盤で描画し、`CVMetalTextureCache` / `MFCreateDXGISurfaceBuffer` でハードウェア H.264 エンコーダへ **GPU ゼロコピー供給**する。 |
 | **ロックフリー同期** | `rtrb`, `triple_buffer` | オーディオスレッド・MIDIスレッド・`gpui` 描画スレッド間の Wait-Free SPSC リングバッファおよび最新パラメータスナップショット共有。 |
-| **WAV 読み書き / 設定 / エラー** | `hound` (＋定期ヘッダ更新ラッパ), `serde` + `toml`, `thiserror` / `anyhow` | クラッシュ耐性付き WAV 出力、TOML 設定管理、ライブラリ層（`thiserror`）とバイナリ層（`anyhow`）のエラー型分離。 |
+| **WAV 読み書き / 設定 / エラー** | `hound` 等を検討、`serde` + `serde_json`, `thiserror` / `anyhow` | クラッシュ耐性付き WAV 出力、設定の永続化、ライブラリ層（`thiserror`）とバイナリ層（`anyhow`）のエラー型分離。 |
 
 ---
 
+<a id="sec-4"></a>
+
 ## 4. スレッドモデル・非破壊グラフ更新・リアルタイム安全性
 
-アプリ全体は優先度とリアルタイム制約が異なる **5種類の実行コンテキスト**（＋必要時のみ起動する検疫スキャン子プロセス）で構成される。
+### 出力を分ける場合の処理経路（計画）
 
 ```mermaid
 flowchart LR
-    subgraph MidiThread["1. MIDI Input Callback"]
-        MIN["midir Callback\n(Instant::now() Stamp)"]
-    end
-
-    subgraph AudioThread["2. Real-Time Audio Thread (FTZ/DAZ, Sub-Block Guard)"]
-        CURVE["14-bit Spline Velocity Curve\n(TripleBuffer Consumer)"]
-        SCHED["Sample-Accurate Scheduler\n& MIDI State Chase"]
-        ARENA["Non-Destructive Slot Arena\n(Ivory Slot 0 -> FX Routing)"]
-        CLOCK["Atomic Sample Clock,\nTotal PDC & Peak Meter"]
-        CURVE --> SCHED --> ARENA --> CLOCK
-    end
-
-    subgraph UiThread["3. Main / GPUI Thread (60-240fps VSync)"]
-        DELAYQ["Live Visual Delay Queue\n(Delay = Buffer + PDC + OBS Offset)"]
-        GPUI["gpui App & Entities"]
-        CTRLW["Control Window"]
-        VIEWW["ViewOnly Window\n(Zero-UI OBS Target)"]
-        PLUGW["Native Plugin Editor Windows\n(Focus Guard & Mixed DPI)"]
-        DELAYQ --> GPUI
-        GPUI --> CTRLW
-        GPUI --> VIEWW
-        GPUI --> PLUGW
-    end
-
-    subgraph MidiOutThread["4. External MIDI Out Thread (Optional)"]
-        MOUT["spin_sleep Sub-ms Scheduler\n-> midir Output"]
-    end
-
-    subgraph IoThread["5. Background I/O & Export Worker"]
-        RETRO["Retrospective Buffer (4 MiB)\n& Crash-Safe WAL Journal"]
-        WAVW["Checkpointed WAV Writer"]
-        GC["Retired Slot Garbage Collector"]
-        EXP["Phase 2: Exclusive Graph Owner\n1x MOV(PCM) / MP4(AAC) Exporter"]
-    end
-
-    MIN ===|"rtrb (Immediate 0-Delay)"| CURVE
-    MIN ===|"rtrb"| RETRO
-    MIN ===|"rtrb"| DELAYQ
-
-    GPUI ===|"TripleBuffer"| CURVE
-    GPUI ===|"rtrb AudioCommand & ParamEdit"| SCHED
-    ARENA ===|"rtrb ParamOut & PCM"| WAVW
-    ARENA ===|"rtrb Retired Slots"| GC
-    CLOCK ===|"Atomics"| GPUI
-    ARENA -.->|"Exclusive Handoff during Phase 2 Export"| EXP
-    EXP -.->|"Optional Monitor PCM"| AudioThread
+    A["USB鍵盤A・Ch.1"] --> MIDI["入力ごとに独立したコールバック"]
+    B["USB鍵盤B・Ch.1"] --> MIDI
+    MIDI -->|入力別キュー| MON["Monitor処理・内蔵音源"]
+    MIDI -->|入力別キュー| LIVE["録音ワーカー・履歴・WAL"]
+    MIDI -->|入力別キュー| MASTER["Master処理・Partごとの音源とFX"]
+    MIDI -->|入力別キュー| NOTES["演奏履歴・Part別の状態"]
+    SMF["SMFと再生指示"] --> MON
+    SMF --> MASTER
+    SMF --> NOTES
+    MON --> HEAD["奏者の出力"]
+    MON -.->|時刻| LOCAL["Control・Focus"]
+    MASTER --> MIX["遅延を合わせてミックス"]
+    MASTER -->|FX後の各Part| WAV["WAV書き込みワーカー"]
+    MIX -->|全体| WAV
+    MIX --> OUT["OBS用音声出力"]
+    OUT -.->|時刻| VIEW["ViewOnly"]
+    NOTES --> LOCAL
+    NOTES --> VIEW
+    LIVE --> SAVE["SMF書き出しワーカー"]
 ```
 
-### 4.1 ゼロアロケーション MIDI イベントと SMF ノート表現（`msk-core`）
+- **通常時**は選んだ音源とFXを1回だけ処理し、その出音を直接聴く。配信・録音も同じ音なら生成済みPCMを分岐する。ViewOnly、別音源、WAVの各処理は使用時のみ起動する。
+- **分離時**は軽量な内蔵音源のMonitorと、配信・録音用のMasterを別の実行単位で処理する。出力機器が同じでも、MonitorのコールバックでMaster用VST3を実行したり、Masterの準備を待ったりしない。Master側で処理が遅れたらその出力の欠落を記録し、奏者の音とMIDI記録を継続する。プラグイン実行は同一プロセスのため、プロセス全体のクラッシュからの隔離は別課題。
+- **キューの所有権**。入力ポートごと、消費先ごとに単一生産者・単一消費者の有界キューを用意する。PC鍵盤は別の生産者とする。複数コールバックで同じSPSCへ書かない。各消費先が同じ版のルーティングを参照する。保存、ログ出力、プラグイン破棄、再接続は音声コールバック外で行う。
+- **設定変更**。UI側で必要な音源とバッファを準備し、切替時刻と設定の世代を発行する。ブロック境界で反映し、古い経路で保持した発音は旧経路で解放する。初期化に失敗した場合は現行の設定を残す。
+
+<a id="sec-4-1"></a>
+
+### 4.1 MIDIイベント、複数機器の接続とPart
+
 スレッド間キューを流れるライブイベントは `16 bytes` の `Copy` 型とし、SMF 再生・描画用の構造体にはトラック別配色のための `track_index` を明示保持する。
 
 ```rust
@@ -177,8 +172,40 @@ pub struct SmfNoteSpan {
 }
 ```
 
-### 4.2 非破壊スロットアリーナによるグラフ更新（Ivory 再ロード防止）
-Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベロシティカーブ調整で音を途切れさせないため、**パラメータ・スロット実体・ルーティング順序を3層に完全分離**する。
+#### 複数の独立したキーボードを同時接続する（UC-5・計画）
+
+現行の[機器接続処理](../crates/msk-ui/src/controller.rs)は新しいポートを開く際に既存の接続を閉じる。接続・発音・録音・描画の各層で以下の変更を一緒に行う。
+
+| 層 | 変更内容 |
+|---|---|
+| `msk-ui` | 接続先1件の状態を接続中の機器一覧に変える。各行で有効化、入力表示、Part選択、切断を行い、別の機器の接続には触れない |
+| `msk-midi` | 物理キーボードごとに選択した入力ポートの接続ハンドルと`HardwareMidiFanout`を保持する。同じポートの重複接続を防ぎ、複数ポートを持つ機器では使うポートを選択できるようにする |
+| `msk-audio` | 現行の単一受信口を事前確保した入力別の受信口へ拡張する。各入力を公平に処理し、ある機器の切断や大量のCCが他の機器の離鍵を妨げないようにする |
+| 録音・描画 | すべての入力を共通時計で記録し、履歴と押鍵を入力元ごとに保つ。Partに従って音源、MIDIトラック、個別WAV、色・記号へ振り分ける |
+
+システム上で別々に開ける入力ポートを識別の起点にする。機器側で既に1つのポートとチャンネルに混合され、送信元情報がないイベントは分離できない。独立したポートを有効にする手順を案内する。
+
+接続状態はポートごとに管理する。追加時にいずれかの初期化が失敗したら、新しい接続の資源だけを解放する。切断時にはそのポートの最終イベントまで処理して離鍵とペダル解放を合成し、録音中は解放も同じトラックへ記録する。再接続時は接続世代を進め、古いコールバックから遅れて届いたイベントを新しい接続に渡さない。機器名だけで同型機を結び直さない。
+
+#### Partと入力元の識別（計画）
+
+| データ | 保持する内容 | 利用先 |
+|---|---|---|
+| 入力元 | 実行時のポートIDと接続世代、または読み込んだ曲とトラック番号 | 同じCh.1を送る2台、再接続、ライブとSMFを区別 |
+| Part | 永続的なPart ID、名前、入力元・チャンネル・鍵域の条件、ペダルの送信先 | ライブ入力とファイル再生の共通ルール |
+| 音声設定 | 音源・FX列、ゲイン、パン、ミュート、ソロ、MonitorとMasterへの送り | Partごとの信号処理 |
+| 記録・表示設定 | MIDI録音対象、個別WAV対象、表示可否、色、記号、減衰表現 | SMF、WAV、両画面、動画 |
+
+- `port_id`は実行中の識別子。設定保存にはOSの機器識別子と表示名を使い、接続順の変更に耐える。対応先が曖昧なら再選択を求める。生の16バイトイベントは維持し、接続世代と割り当てはキューの送信元とルーティング表で扱う。
+- 既定では有効なキーボードごとに1 Partを作る。入力ポートを追加しても既存Partを置き換えない。既存SMFはFormat 1の演奏トラック、Format 0のチャンネルを初期候補とし、分割と統合を許す。テンポ専用トラックは発音しない。共通チャンネルの制御を複数トラックで使う既存曲は元の送り先を保持する。
+- CC88の待機状態は入力元とチャンネル別に管理する。押鍵はさらに音高と発音先を記録し、同音再打鍵も数える。離鍵は押鍵時の送り先へ送る。ペダルは指定されたPartにのみ適用し、抜線時は該当入力の保持分だけを解放する。同じ音源でチャンネルやペダルが干渉する場合は送り先を分ける。
+- 保存時は共通時計で時刻順に統合し、同時刻はポート内の受信順を保つ。ポートごとに録音開始・停止・遡り保存の境界を確定する。過去の演奏に新しいPart設定を遡及適用しないよう、録音と復旧用に割り当ての履歴を残す。
+
+<a id="sec-4-2"></a>
+
+### 4.2 Partごとの音源とFX
+
+現行の`SlotArena`が管理するのは音源1つとその後段FX。複数Partで独立した音を出すときは各Partにこの処理単位を割り当て、並列の出音をMasterで合成する。1つのプラグインインスタンスを複数のスレッドで同時に駆動しない。
 
 1. **ベロシティカーブ単独更新**: `AudioVelocityCurve`（`f32` 連続三次エルミートスプライン制御点）は `TripleBuffer` 経由でオーディオスレッドへ渡す。カーブ調整中はプラグインに一切触れず即座に次打鍵から反映される。
 2. **固定スロットアリーナ（`SlotArena`）**:
@@ -190,7 +217,7 @@ Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベ
 ### 4.3 サブブロック分割ガード・`FTZ/DAZ`・`assert_no_alloc`
 1. **可変バッファ長のサブブロック分割ガード**:
    - `cpal`（特に Windows WASAPI や一部 CoreAudio デバイス）が事前指定した `MAX_PLUGIN_BLOCK_FRAMES (512)` を超えるフレーム数（例: `1056 frames`）をコールバックに渡してきた場合、`msk-audio` のラッパ層で必ず `512 + 512 + 32` のサブブロックへループ分割する。
-   - 各イベントの `sample_offset` も当該サブブロック先頭基準（`0 .. sub_frames`）へスライス変換して `RealtimeAudioProcessor::process` を呼ぶ。これによりプラグインの固定長内部バッファオーバーラン（セグフォールト）を100%防ぐ。
+   - 各イベントの `sample_offset` も当該サブブロック先頭基準（`0 .. sub_frames`）へスライス変換して `RealtimeAudioProcessor::process` を呼ぶ。これによりプラグインの固定長内部バッファオーバーラン（セグフォールト）を防ぐ。
 2. **Denormal（非正規化数）スパイク防止**:
    - ピアノ弦の減衰末期やリバーブ残響での極小値計算による CPU 急騰を防ぐため、オーディオコールバック先頭で RAII `ScopedDenormalGuard` を生成し、x86_64 では `MXCSR` の `FTZ` (`Flush-To-Zero`) / `DAZ` (`Denormals-Are-Zero`) ビット、aarch64 (Apple Silicon) では `FPCR.FZ` ビットを確実にセットする。
 3. **`assert_no_alloc` テスト強制**:
@@ -198,37 +225,46 @@ Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベ
 
 ---
 
-## 5. 高精度タイミング制御と「非対称」A/V 完全同期設計
+<a id="sec-5"></a>
 
-### 5.1 OS ネイティブ遅延取得と単調クロック統合
-`cpal` の抽象APIだけではハードウェア固有の出力遅延を取得できないため、`msk-audio` 内にプラットフォーム別の遅延クエリ補助モジュールを設ける：
-- **macOS (`CoreAudio`)**: `AudioObjectGetPropertyData` により対象出力デバイスの `kAudioDevicePropertyLatency` + `kAudioDevicePropertySafetyOffset` + ストリームレイテンシの合計サンプル数 $N_{\text{driver\_out}}$ を取得。
-- **Windows (`ASIO` / `WASAPI`)**: ASIO 使用時は `ASIOGetLatencies(&in_lat, &out_lat)`、WASAPI 使用時は `IAudioClient::GetStreamLatency` から $N_{\text{driver\_out}}$ を算出。
-- **単一クロック基準**: `midir` の OS 固有タイムスタンプ（特に `1ms` 量子化の WinMM）に依存せず、`midir` コールバック突入直後およびオーディオコールバック冒頭で共通の `std::time::Instant`（macOS `mach_absolute_time` / Windows `QueryPerformanceCounter`）を取得し、オーディオコールバック側で 1次 DLL（Delay-Locked Loop）フィルタをかけてジッタを除去した基準時刻アンカーを公開する。
+## 5. 奏者と配信のタイミング設計
 
-### 5.2 ライブ演奏時の非対称同期（音＝最短即時発音 ／ 映像＝出音追従遅延）
-熟達プレイヤーは演奏中に画面を見ずヘッドホンの「出音」だけを聴いており、逆に OBS 配信の視聴者は「出音と映像の一致」を見る。この非対称性に対する最適解として以下のパイプラインを採用する：
+### 5.1 現在の補正と限界
 
-1. **音声パス（人工遅延ゼロ）**:
-   - `midir` から届いたライブ打鍵は待機バッファを一切挟まず、直後のオーディオコールバック先頭（`sample_offset = 0`）で即座に音源プラグインへ供給する。
-   - スピーカー／配信音声バスに音が出るまでの実遅延 $L_{\text{audio\_live}}$ は次式となる：
-     $$L_{\text{audio\_live}} = \frac{N_{\text{buffer}} + N_{\text{driver\_out}} + N_{\text{PDC}}}{f_s}$$
-   - **高PDC警告と低遅延ライブバイパス**: 後段FXの合計 $N_{\text{PDC}} / f_s > 10\text{ ms}$ となった場合、`gpui` のプラグインラック上に警告バッジ（例: `⚠ +34.2 ms PDC`）を表示。ユーザーが「Live 低遅延モード」を ON にすると、高PDCのFXスロットのみがルーティングから一時バイパスされ $N_{\text{PDC}} \to 0$ となり、即座に数ミリ秒のアコースティックな弾き心地へ復帰する。
-2. **映像パス（ロックフリー描画遅延キュー `LiveVisualDelayQueue`）**:
-   - ライブMIDIイベントは `msk-scene` 内のリングバッファに一度保持され、GPU描画〜画面提示遅延 $L_{\text{gpu}} \approx 1 / \text{fps}$ とユーザー設定の OBS パイプライン微調整値 $\Delta_{\text{obs}}$（`-100ms` 〜 `+300ms`、デフォルト `0ms`）を加味した以下の発火時刻 $t_{\text{emit}}$ に達したフレームで鍵盤ハイライトおよび上昇バー生成を開始する：
-     $$t_{\text{emit}} = t_{\text{midi\_in}} + \max\left(0,\ L_{\text{audio\_live}} - L_{\text{gpu}} + \Delta_{\text{obs}}\right)$$
-   - これにより、**演奏者の耳への発音遅延を 1 マイクロ秒も増やすことなく、アプリ出口（およびOBS配信上）での打鍵映像と出音を `±1フレーム以内` で完全一致**させる。
+`msk-audio`は実際のコールバック長、取得できたドライバ出力遅延、音源とFXが報告した有効遅延を使い、出力までの時間を推定する。macOSではCoreAudioのデバイス遅延、セーフティオフセット、ストリーム遅延を参照する。未取得の項目は不明と明示する設計にする。WindowsでのASIO・WASAPIの取得と検証は別途行う。
 
-### 5.3 SMF 再生時の A/V 同期と MIDI State Chase
-- **SMF 再生同期**: オーディオスレッドが公開する `(generated_timeline_us, callback_anchor_us)` に対し、`gpui` フレーム提示時刻 $t_{\text{present}}$ で描画すべき曲内時刻 $t_{\text{vis}}$ を次式で算出する：
-  $$t_{\text{vis}} = t_{\text{generated}} + \text{speed} \times \left( (t_{\text{present}} - t_{\text{callback\_anchor}}) - (L_{\text{audio\_live}} + \Delta_{\text{manual}}) \right)$$
+現行の[表示更新](../crates/msk-ui/src/controller.rs)では、ライブのOBS補正は共通の`LiveVisualDelayQueue`、曲の補正は共通のSMF表示時刻に作用する。別々のウィンドウを開いても、2つの異なる出音に独立して同期する機能はまだない。
+
+### 5.2 出力別の同期（計画）
+
+出力先を `d` とし、イベントを受けた単調時刻を `t_in` とする。各経路がサンプル位置と単調時刻の対応を公開する。以下の時間の単位は秒。
+
+```text
+L[d] = (buffer[d] + driver[d] + queue[d] + pdc[d]) / sample_rate[d]
+t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
+```
+
+- `buffer`、`driver`、`queue`、`pdc`はその出力に至る重複しないサンプル数。Masterを仮想出力で取り込む場合、奏者の物理出力遅延を足さない。機器の提示時刻から直接得た遅延と同じ区間を二重計上しない。
+- **Monitor**では配信用待ち時間を加えない。遅延警告の既定は10 ms。FXのバイパス後も音源が報告する遅延は残る。音源自体が重いときは分離モードを使う。
+- **Master**ではPartごとの直列遅延の合計を求め、最も遅いPartとの差だけ他のPartを遅らせる。全体FXの遅延を別に加える。動的変更時は音声と映像へ同一の切替境界を公開する。別デバイスのクロック差はキューの充足率と時刻から監視し、必要時はMaster側で再サンプリングする。
+- **映像**はイベント履歴と設定を共有し、各窓が独立した読取位置、表示時刻、押鍵・ペダル状態、投影バッファを持つ。一方の描画が他方のイベントを消費しない。履歴を間引く際は遅い側の表示時刻を考慮し、長時間非表示だった窓の復帰時は状態を再構築する。
+- OBSの手動補正（現行ライブは−100〜+300 ms）は分離後はViewOnlyだけに加える。正値で映像を遅らせる。未来の打鍵は先読みできないので早める側には限界がある。補正しきれない差は配信用の音声側で調整する。OBSへはMaster専用の出力先または独立チャンネルを用意し、奏者の音を同時に取り込まない。
+
+### 5.3 SMF再生とMIDI State Chase
+
+再生中は出力先ごとのコールバック基準点と表示予定時刻を使う。`song_time = anchor_song + speed × (present_time − anchor_time − L[d] − offset[d])`。曲の手動補正は−200〜+300 ms。ViewOnlyに配信固有の補正を加える場合は一度だけ適用する。シーク・ループ・速度変更では参照時刻の世代を切り替える。ファイル出力は第9節のサンプル基準を使い、機器やOBSの補正値を含めない。
+
 - **シーク / A-B ループ時の MIDI State Chase**:
   - シークやループ折り返し時に `RealtimeAudioProcessor::reset()` を無条件に呼ぶと Ivory の共鳴やリバーブ残響が不自然にブツ切りになるため、通常シークでは `ActiveVoiceBitset`（16ch × 128音）を参照して**現在発音中のノートにのみ `NoteOff` を送出**する（緊急消音用の Panic ボタン押下時のみ `reset()` を実行）。
   - 同時に SMF 読み込み時に事前構築した `CcTimelineIndex` を二分探索し、ジャンプ先ティック時点での最新 `CC64` / `CC66` / `CC67` / `PitchBend` 値を即座に音源およびペダル平滑化フィルタへ再送（Chase）する。
 
 ---
 
+<a id="sec-6"></a>
+
 ## 6. プラグインチェーンホスト設計（VST3 & AudioUnit & 検疫スキャナ）
+
+現行のVST3選択画面は音源の差し替えと対応エディタを扱う。任意のVST3エフェクトの直列挿入、Part別インスタンス、AUエディタやセッション復元には未実装項目がある。以下は目標仕様を含む。
 
 ### 6.1 別プロセス検疫プラグインスキャナ（Out-of-Process Quarantine Scanner）
 メインプロセスの起動 `< 0.5秒` と耐クラッシュ性を守るため、プラグインディレクトリの走査は以下の2段階で行う：
@@ -239,7 +275,7 @@ Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベ
 
 ### 6.2 `CC88` 高分解能ベロシティの CA-031 ステートマシンと連続カーブ評価
 1. **CA-031 準拠 Prefix ステートマシン**:
-   - チャンネルごとに `pending_cc88_lsb: Option<u8>` を保持する。`CC88 (val)` 受信で `Some(val & 0x7F)` をセットし、直後に `CC64`（ペダル）等の他 CC が割り込んでも破棄せず保持し続ける。
+   - 入力元とチャンネルごとに `pending_cc88_lsb: Option<u8>` を保持する。`CC88 (val)` 受信で `Some(val & 0x7F)` をセットし、直後に `CC64`（ペダル）等の他 CC が割り込んでも破棄せず保持し続ける。
    - 次の `NoteOn` 到着時、`vel_msb == 0`（Running Status による実質 `NoteOff`）であれば `pending_cc88_lsb` を破棄して `NoteOff` とし、`vel_msb > 0` であれば `raw_14bit = ((vel_msb as u16) << 7) | (lsb.unwrap_or(0) as u16)` を合成して `f32` (`0.0..=1.0`) へ正規化した直後に `pending_cc88_lsb = None` にクリアする。
 2. **14-bit 分解能を潰さない連続スプライン変換**:
    - `AudioVelocityCurve` および `VisualVelocityCurve` は 128 段階の粗い LUT ではなく、`f32` 入力に対する単調三次エルミート補間（Monotone Cubic Hermite Spline）で連続評価し、**Ivory 3** 等の VST3 float ベロシティ音源へ 14-bit 以上の滑らかなタッチ分解能をそのまま届ける。
@@ -267,24 +303,32 @@ Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベ
 
 ---
 
+<a id="sec-7"></a>
+
 ## 7. `gpui` UI・マルチウィンドウ・OBSキャプチャ詳細設計
 
 ### 7.1 UI映り込みゼロのマルチウィンドウ設計と解像度固定
 - `ControlWindowView` と分離生成される `ViewOnlyWindowView` は、`gpui` の型レベルで `PianoVisualizerElement`（＋Phase 2 の `ChordHudElement`）以外の UI コンポーネントを一切持たない。
 - **解像度プリセット＆位置固定**: フレームレス（`titlebar: None`）の ViewOnly 窓でも OBS のクロップ・レイアウト設定が毎回ズレないよう、コントロール窓側から ViewOnly 窓のクライアント領域サイズ（`1920x1080`、`1920x360`、任意幅×高さ px）とスクリーン座標を数値指定・ロック・次回起動時復元できる。
 
+<a id="sec-7-2"></a>
+
 ### 7.2 落下（Falling）・上昇（Rising）の統一座標投影とペダル平滑化（`msk-scene`）
-- **座標投影**: 物理押下区間 $[t_{\text{on}}, t_{\text{off}}]$ に基づき、落下モードは未来窓 $[t_{\text{vis}}, t_{\text{vis}} + T_{\text{span}}]$、上昇モードおよび ViewOnly は過去〜現在窓 $[t_{\text{vis}} - T_{\text{span}}, t_{\text{vis}}]$ を $y_{\text{key}}$ 基準で線形投影する（サスティンペダル `CC64` でバー長を引き伸ばさない）。
+- **座標投影**: 物理押下区間 $[t_{\text{on}}, t_{\text{off}}]$ に基づき、落下モードは未来窓 $[t_{\text{vis}}, t_{\text{vis}} + T_{\text{span}}]$、上昇モードとライブ演奏は過去〜現在窓 $[t_{\text{vis}} - T_{\text{span}}, t_{\text{vis}}]$ を $y_{\text{key}}$ 基準で線形投影する（サスティンペダル `CC64` でバー長を引き伸ばさない）。
 - **点滅防止ペダル平滑化**: `CC64` 正規化値 $u \in [0, 1]$ に対し、非対称1次指数平滑化フィルタ（踏み込み $\tau_{\text{attack}} = 0.18\text{s}$ ／ 解放 $\tau_{\text{release}} = 0.52\text{s}$）を適用し、高速なレガートペダル踏み替え時の明滅（フリッカー）を完全に抑止する。
   - **ダーク背景時**: Oklch 色空間（$\Delta L \le 0.035$）で背景グラデーションを穏やかに色調シフト。
   - **アルファ透過時**: 上部空間は完全透明 `(0, 0, 0, 0)` のまま、鍵盤背後 $[y_{\text{key}} - 88\text{px}, y_{\text{key}}]$ にのみ下端アルファ `0.26 * s` → 上端 `0.0` のアンビエントグロウ帯を描画。
+
+#### Part別の表示（計画）
+
+現行の`msk-scene`は「光の弦」の記号をトラック番号またはチャンネル番号の3通りの剰余で決める。今後はPart IDから色と記号を独立に解決し、未設定の項目だけ既存の自動割り当てに戻す。見た目の設定は表示順に依存させない。自動色・指定色のどちらでも打鍵強度、CC11、ペダル、減衰を反映し、打鍵点は塗り、離鍵点は輪郭で示す。同音が重なる場合は同じ鍵幅内に並べる。Control、ViewOnly、動画の投影に同じ設定を渡す。
 
 ### 7.3 OS別の OBS キャプチャ挙動と防護策
 1. **macOS（ScreenCaptureKit アルファ透過＋裏窓フリーズ防止）**:
    - `gpui` の `WindowBackgroundAppearance::Transparent` に加え、生成された ViewOnly `NSWindow` に対して `objc2-app-kit` 経由で **`ns_window.setHasShadow(false)`** を明示適用する。これにより macOS WindowServer が上昇ノーツの外周に動的な黒ドロップシャドウを焼き込む現象を防止する。
    - **Occlusion / App Nap 停止防止**: 1モニター環境で ViewOnly 窓の上に Ivory の大型 GUI 窓や他アプリが完全に重なった（Occluded）際、macOS が省電力機構で描画コールバックを停止して OBS 映像がフリーズするのを防ぐため、ViewOnly 表示中・再生録音中は `NSProcessInfo` で `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical` トークンを保持し、`CVDisplayLink` が Occlusion 抑制された場合は高精度タイマー駆動へ自動フォールバックして ViewOnly サーフェスを更新し続ける。
 2. **Windows（アルファ透過検証とクロマキー単色フォールバック）**:
-   - Windows の OBS 標準「ウィンドウキャプチャ（WGC）」は OS 仕様上アルファ透過を保持せず、`gpui` の DirectComposition スワップチェーンに対する透過取り込みは OBS「ゲームキャプチャ（透明度を許可）」のフック互換性に依存する（Phase 1 初期 PoC で実機検証）。
+   - Windows の OBS 標準「ウィンドウキャプチャ（WGC）」は OS 仕様上アルファ透過を保持せず、`gpui` の DirectComposition スワップチェーンに対する透過取り込みは OBS「ゲームキャプチャ（透明度を許可）」のフック互換性に依存する（Phase 1で実機検証予定）。
    - 外部プラグイン（Spout2 等）は導入せず、透過フック非対応環境ではワンクリックで切り替えられる**クロマキー単色背景モード（`#00FF00` / `#0000FF` / 任意色）**で確実に運用する。
    - **クロマキー最適化ブレンド**: 背景が `ChromaKey` モードに設定されている間は、背景色の緑／青成分とノーツ周辺の半透明グロウが混色して OBS クロマキー抜きの際に汚い色フチ（スピル）が残らないよう、外周グロウのアルファブレンディングをクロマキー安全なシャープ減衰／内発光表現へ自動切替する。
 
@@ -299,30 +343,50 @@ Synthogy Ivory のような数GBの音源を破棄・再ロードしたり、ベ
    - 録音ワーカーは遡り保存要求時にのみ履歴をコピーする。書き出し待ちの履歴は 1 件までとする。通常録音は 4,096 イベント単位で領域を追加し、停止時に所有権を移す。専用スレッドが SMF 変換とファイルの同期・公開を順次処理する。保存失敗時には終了後も当該セッションの WAL を残す。
 2. **クラッシュセーフ MIDI WAL ジャーナル & WAV 定期チェックポイント**:
    - 録音専用ワーカーが MIDI 入力を `{app_data_dir}/midiseokey/recovery/session_<unix_ms>_<pid>.wal` へ 1 秒間隔で追記・同期する。正常終了時は保存の成功を確認して当該セッションの WAL を削除し、過去の復旧候補は `.mid` の排他的な保存に成功するかユーザーが明示的に破棄するまで保持する。
-   - Phase 2 のリアルタイム同時 `.wav` 録音では、万が一録音途中にプラグインがクラッシュしても `0 byte` の壊れた WAV ファイルにならないよう、2秒おきに RIFF `data` チャンクサイズヘッダを更新（4GB超時は RF64 自動遷移）し、次回起動時の実ファイル長からのヘッダ自動修復も備える。
+   - Phase 2 のリアルタイム同時 `.wav` 録音では、万が一録音途中にプラグインがクラッシュしても `0 byte` の壊れた WAV ファイルにならないよう、2秒おきに RIFF `data` チャンクサイズヘッダを更新（4 GiBの上限に達する前にRF64へ移行）し、次回起動時の実ファイル長からのヘッダ自動修復も備える。
+
+<a id="sec-8-1"></a>
+
+### 8.1 複数PartのMIDI保存（計画）
+
+現在の[録音ワーカー](../crates/msk-midi/src/recording.rs)は単一トラックを出力する。移行後はMIDI変換前の打鍵・離鍵・CC等を入力元ごとに記録し、録音対象のPartへ振り分ける。鍵域で分けたPartにも対象のCCやピッチベンドを渡す。SMFの再生イベントはライブ録音に重ねて取り込まない。
+
+- 1トラックのFormat 0との互換性を残す。複数PartはFormat 1でテンポトラックと名前付き演奏トラックを作る。全トラックに共通の録音起点とテンポマップを使い、960 PPQNへ変換する。各トラックを最初の打鍵に合わせて個別に詰めない。
+- 同じチャンネル番号を持つ別機器のPartはトラックを分ける。再読込時に独立したPartへ戻すため、トラックとPart IDの対応をセッションに保存する。外部プレイヤーで同一チャンネルが合流する場合の再割当は別設定とする。
+- 直近2分の保存とWAL復旧でもPartごとに開始状態・終了処理を再現する。旧WALは単一Partで復旧できるようにし、変換失敗時は原本を残す。
+
+<a id="sec-8-2"></a>
+
+### 8.2 ライブWAV録音（Phase 2）
+
+- **取り出し位置**。個別WAVは各Partの音源・FX後、Master WAVはミックスと全体FX後のPCMから作る。分離したMonitorの音、試聴用音量、OBSの映像補正は含めない。全体FXの有無により個別ファイルの単純和とMasterは異なり得る。
+- **共通の開始・停止**。録音操作に共通時刻を付け、MIDIと各PCMのサンプル位置に変換する。各ファイルで経路ごとの遅延を補正し、停止後に残る遅延分を読み出す。同じ起点・長さで保存し、未発音部分は無音を保持する。
+- **書き込み**。ブロック番号付きの事前確保済みPCMを有界キューへ渡し、ワーカーで24 bit PCMまたは32 bit floatを保存する。容量不足、書き込み失敗、キューあふれでは欠落位置と対象を報告する。失敗したファイルを完成扱いにせず、MonitorとMIDI録音を待たせない。
 
 ---
+
+<a id="sec-9"></a>
 
 ## 9. 等速映像エクスポート（MOV / MP4）& WAVバウンス設計 *(Phase 2)*
 
 ### 9.1 プラグイングラフの排他所有権移譲とスピーカー試聴モニタ
-VST3 / AU インスタンスは非スレッドセーフであり、かつ Ivory を2重ロードするのはメモリ上非現実的であるため、エクスポート時は**単一の `SlotArena` 所有権をステートマシンで一時移譲**する：
+ファイル書き出しでは対象Partの音源・FXとMasterをまとめて排他利用する。内蔵モニターの経路とは所有権を分ける。
 
-1. **エクスポート開始**: `AudioCommand::DetachArenaForExport` によりリアルタイム Audio スレッドから `SlotArena` を切り離し、全スロットの `reset()` を呼んで残響をクリアした上で Export ワーカースレッドへ所有権を渡す（UI はエクスポート進捗モーダル状態へ遷移）。
-2. **エクスポート中のスピーカー試聴（Live Audio Monitor）**: 1x 等速で進んでいる間（例: 5分の曲なら5分間）、Export ワーカーが生成した PCM をロックフリー SPSC キュー `export_monitor_tx` へコピー送出し、待機中の `cpal` オーディオスレッドがそれをスピーカーへスルー出力する（UI 上の Mute トグルで無音書き出しにも即切替可）。
-3. **完了・キャンセル時**: `SlotArena` を `reset()` してリアルタイム Audio スレッドへ返却し、即座に通常演奏モードへ復帰する。
+1. **開始**。再生位置、Part設定、表示設定を固定する。録音・配信が対象グラフを利用中なら競合を伝え、実行中の処理を勝手に止めない。ブロック境界で書き出しワーカーへグラフを渡す。
+2. **実行**。WAVは高速処理または1x、動画は1xで処理する。試聴を有効にした場合だけPCMのコピーを出力し、ライブ入力や試聴音量はファイルに混ぜない。
+3. **終了**。成功、キャンセル、エラーの各経路でグラフを元の所有者へ返し、次の演奏ができることを確認する。完成前のファイルは一時名で管理する。
 
 ### 9.2 PDC プリロール破棄・0.5秒ルックアヘッドフェードアウト・1x ロックステップ制御
 
 ```mermaid
 sequenceDiagram
     participant Pacer as 1x Wall-Clock Pacer
-    participant Arena as Detached SlotArena (Ivory + FX)
+    participant Arena as Part graphs and Master
     participant Fifo as 0.5s Lookahead PCM FIFO
     participant GPU as OS-Native Offscreen GPU<br/>(Metal / D3D11 + CoreText / DirectWrite)
     participant Mux as Hardware Video/Audio Muxer<br/>(MOV+PCM24 / MP4+AAC)
 
-    Note over Pacer,Arena: Step 0: PDC Pre-Roll Discard (音ズレゼロ化)
+    Note over Pacer,Arena: Step 0: PDC Pre-Roll Discard
     Pacer->>Arena: Pump exact N_PDC samples at 1x pace & DISCARD initial latent silence
 
     loop Frame k = 0, 1, 2, ... (until Visual Clear AND Audio < -70 dBFS)
@@ -339,7 +403,7 @@ sequenceDiagram
 ```
 
 1. **PDC プリロール破棄（1フレーム目からの完全 A/V 一致）**:
-   - チェーン合計遅延が $N_{\text{PDC}}$ サンプルある場合、プラグインの最初の $N_{\text{PDC}}$ サンプル出力は内部バッファの初期無音である。そのため映像フレーム $k = 0$ (`PTS = 0`) を開始する直前に、まず 1x ペースを維持したまま曲頭イベントを投入して $N_{\text{PDC}}$ サンプル分だけオーディオチェーンを空回しし、その出力 PCM を破棄する。$N_{\text{PDC}} + 1$ サンプル目からを音声 `PTS = 0` として記録することで、高遅延FX使用時も動画先頭から `0 サンプル誤差` で音と映像が一致する（任意の曲頭無音余白 `pre_roll_sec`、例 `0.5秒` の付与にも対応）。
+   - チェーン合計遅延が $N_{\text{PDC}}$ サンプルある場合、プラグインの最初の $N_{\text{PDC}}$ サンプル出力は内部バッファの初期無音である。そのため映像フレーム $k = 0$ (`PTS = 0`) を開始する直前に、まず 1x ペースを維持したまま曲頭イベントを投入して $N_{\text{PDC}}$ サンプル分だけオーディオチェーンを空回しし、その出力 PCM を破棄する。$N_{\text{PDC}} + 1$ サンプル目からを音声 `PTS = 0` として記録することで、高遅延FX使用時も動画先頭から 音声と映像の基準時刻を合わせる（任意の曲頭無音余白 `pre_roll_sec`、例 `0.5秒` の付与にも対応）。
 2. **ドリフトゼロのサンプル進行**:
    - フレーム $k$ の累積サンプル境界を $S_k = \lfloor k \cdot f_s / \text{fps} + 0.5 \rfloor$、当フレーム処理サンプル数を $N_k = S_{k+1} - S_k$（内部で `<= 512` サンプルのサブブロックに分割）とし、長時間動画でも累積 A/V ドリフトを厳密に `0` に保つ。
 3. **0.5秒 PCM ルックアヘッド FIFO によるストリーミング・フェードアウト**:
@@ -361,12 +425,14 @@ sequenceDiagram
 
 ---
 
+<a id="sec-10"></a>
+
 ## 10. 設定データ・プリセット管理スキーマ
 
-設定およびセッションプロファイルは `{app_config_dir}/midiseokey/` 配下に TOML 形式で保存する。
+現行の機器設定は`audio-output.json`と`view-only.json`に保存する。以下はセッション保存の設計例で、現行アプリが読み込む設定ファイルではない。機器固有の設定と、曲に紐づくPart・トラック対応、音源・FX状態、色・記号を分ける。セッションがないMIDIも既定値で開けるようにする。機器やプラグインが見つからない場合は元の設定を保持し、代替音源を選べるようにする。
 
 ```toml
-# config.toml の構成イメージ (v1.1)
+schema_version = 2
 [audio]
 driver = "CoreAudio"               # "CoreAudio" | "ASIO" | "WASAPI"
 device_name = "Universal Audio Thunderbolt"
@@ -378,8 +444,41 @@ playback_av_offset_ms = 0.0        # SMF再生時の微調整 (-200..+300)
 live_obs_visual_offset_ms = 0.0    # ライブ配信時の映像追加オフセット (-100..+300)
 
 [midi]
-active_input_port = "Kawai VPC1"
-retrospective_minutes = 30
+retrospective_seconds = 120
+
+[outputs]
+monitor_mode = "BuiltIn"
+master_device = "Stream Out"
+
+[[parts]]
+id = "piano-a"
+name = "Piano"
+input_device_id = "keyboard-a"
+input_channel = 1                  # 表示・保存は1起点、内部では0起点
+key_range = [21, 108]
+smf_track = 1
+color = "#EFBE68"
+marker = "Round"
+record_midi = true
+record_wav = true
+gain_db = 0.0
+pan = 0.0
+mute = false
+solo = false
+chain_id = "piano-chain"
+
+[[parts]]
+id = "strings-b"
+name = "Strings"
+input_device_id = "keyboard-b"
+input_channel = 1
+key_range = [21, 108]
+smf_track = 2
+color = "#38BDF8"
+marker = "Square"
+record_midi = true
+record_wav = true
+chain_id = "strings-chain"
 
 [curves]
 link_visual_to_audio = false
@@ -389,7 +488,7 @@ visual_control_points = [[0.0, 0.08], [0.5, 0.58], [1.0, 1.0]]
 [visual]
 flow_mode = "Rising"               # "Rising" | "Falling"
 time_span_sec = 2.4
-coloring_mode = "Velocity"         # "Velocity" | "Track"
+coloring_mode = "Velocity"         # "Velocity" | "Track" | "Channel" | "Part"
 theme = "ObsidianGold"
 background_mode = "Transparent"    # "Dark" | "Transparent" | "ChromaKey"
 chroma_key_hex = "#00FF00"
@@ -410,7 +509,7 @@ pre_roll_sec = 0.5
 max_post_roll_sec = 15.0
 monitor_audio_during_export = true
 
-[[plugin_chain.slots]]
+[[chains.piano-chain.slots]]
 role = "Instrument"
 format = "AU"                      # "VST3" | "AU"
 identifier = "aumu:Ivry:SynG"      # Ivory American Concert D
@@ -418,24 +517,52 @@ state_file = "states/slot_0_ivory.bin"
 send_au_cc88 = true
 bypassed = false
 
-[[plugin_chain.slots]]
+[[chains.piano-chain.slots]]
 role = "Effect"
 format = "VST3"
 identifier = "56535456565676616C68616C6C617676"
 state_file = "states/slot_1_reverb.vstpreset"
 bypassed = false
+
+[[chains.strings-chain.slots]]
+role = "Instrument"
+format = "VST3"
+identifier = "00000000000000000000000000000001"  # 例示用のID
+state_file = "states/strings.vstpreset"
+bypassed = false
 ```
 
 ---
 
-## 11. 検証・テスト・初期 PoC 戦略
+<a id="sec-11"></a>
 
-1. **Phase 1 最優先実機 PoC（ウィンドウ透過・裏窓描画・プラグインGUI同居）**:
+## 11. 検証計画
+
+最初に内蔵音源での実測値を取り、物理キーボード2台の同時入力を確認する。同一機種2台、同じチャンネル・音高、片側のみのペダル、抜線と再接続、録音後の機器なし再生を含める。手順と完了条件は[実装一覧](implementation.md)のLAT・MIDIを参照。
+
+1. **ウィンドウ透過・裏窓描画・プラグインGUI同居**:
    - **macOS**: `gpui` ViewOnly 透過窓（`hasShadow = false`）の上に Ivory 純正 GUI を完全に重ねた Occluded 状態で、ScreenCaptureKit 経由の OBS 映像が 60/120fps で一切フリーズせず黒フチも出ないことを検証する。
    - **Windows**: `gpui` DirectComposition 窓に対する OBS ゲームキャプチャ透過可否を実機確認するとともに、クロマキー単色フォールバック時のスピル抑制グロウが OBS クロマキーフィルタで色残りなく抜けることを検証する。
 2. **リアルタイムオーディオスレッド安全性・耐クラッシュテスト**:
    - `assert_no_alloc` 有効下での再生・打鍵・非破壊FXルーティング更新・MIDI State Chase テストに加え、`cpal` からの変則バッファサイズ（例: `17`, `513`, `2048` frames）注入に対するサブブロック分割境界テスト、`--scan-plugin` への意図的クラッシュダミープラグイン投入テストを CI で自動実行する。
 3. **VST3 双方向同期 & Ivory 実機互換テスト**:
    - VST3 純正 GUI ツマミ操作（`IComponentHandler::performEdit` → SPSC → `inputParameterChanges`）によるリアルタイム音色変化、動的 `kLatencyChanged` 追従、CA-031 `CC88` + `CC64` 同時踏み込みステートマシン、および Ivory (AU / VST3) ステート保存復元の往復検証を実施する。
-4. **A/V 同期 & エクスポート先頭アライン検証**:
-   - `4096 samples` のダミー PDC を持つテスト用 FX を挿入した状態で、①ライブ演奏時の映像遅延キュー同期誤差 `< 1 フレーム`、および ②Phase 2 エクスポート動画（`MOV+PCM` / `MP4+AAC`）の `PTS = 0` インパルス波形と鍵盤ヒットフレームが **サンプル単位で一致（PDCプリロール破棄が正常機能）**し、末尾 `0.5秒` コサインフェードアウトでクリックノイズがゼロであることを自動テストで検証する。
+4. **出力別の遅延と同期**。同じ入力をMonitorとMasterに送り、Masterだけに4096サンプルの遅延を加える。奏者の出音と手元の表示が変化しないこと、OBSにMasterだけが入りViewOnlyと±1フレーム以内で合うことを確認する。SMF再生でも実施し、曲頭・中間・曲末のずれと欠落を記録する。
+5. **ファイル出力**。既知の打鍵とインパルスを使い、MIDI・個別WAV・Master WAVの開始位置、補正後の音声サンプル位置、映像の該当フレームを照合する。残響、末尾フェード、途中キャンセルと書き込み失敗も確認する。
+
+## 12. 今後実装する機能
+
+各行のIDは[実装チェックリスト](implementation.md)に対応する。チェック状態と個々の完了条件はそちらで管理する。
+
+| 優先度 | ID | 機能 | 主な実装箇所 |
+|---|---|---|---|
+| P0 | [LAT](implementation.md#lat) | 実機遅延の計測、バッファと出力遅延の診断、音切れ検出 | msk-audio、msk-ui |
+| P0 | [PART](implementation.md#part) | Part管理、鍵域・チャンネル・外部ペダルの振り分け | msk-core、msk-ui |
+| P0 | [MIDI](implementation.md#midi) | 独立した複数のMIDIキーボードの同時接続、切断処理、Part別MIDI録音・遡り・復旧・再生 | msk-midi、msk-audio |
+| P1 | [VIS](implementation.md#vis) | Part別の色・記号・表示、設定保存、同音の描き分け | msk-scene、msk-ui |
+| P1 | [OUT](implementation.md#out) | MonitorとMasterの分離、配信用出力先とメーター | msk-audio、msk-ui |
+| P1 | [SYNC](implementation.md#sync) | 出力別の表示時刻、OBS同期、クロック差の補正 | msk-audio、msk-scene、msk-ui |
+| P1 | [WAV](implementation.md#wav) | 個別・全体WAV、MIDI同時録音、長時間録音の保護 | msk-audio、msk-midi、msk-ui |
+| P1 | [FX](implementation.md#fx) | Part別音源、VST3エフェクト、編集と復元 | msk-plugin、msk-audio、msk-ui |
+| P2 | [EXP](implementation.md#exp) | WAVバウンス、動画書き出し、試聴とキャンセル | msk-export（計画）、msk-scene |
+| 拡張 | [EXT](implementation.md#ext) | 外部MIDI出力、カスタム音源、表示・配信環境の追加 | msk-midi、msk-plugin、msk-ui |

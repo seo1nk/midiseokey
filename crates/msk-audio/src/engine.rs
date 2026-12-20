@@ -6,6 +6,7 @@
 //! - Deterministic headless offline processing via [`AudioEngineKernel::process_stereo`] /
 //!   [`AudioEngineKernel::process_interleaved`] for automated testing and `assert_no_alloc` CI checks.
 
+use crate::OutputSettings;
 use crate::arena::{
     DEFAULT_PDC_WARNING_THRESHOLD_MS, MAX_SLOTS, PluginSlot, RoutingPlan, SlotArena,
 };
@@ -13,6 +14,7 @@ use crate::command::{AudioCommand, AudioGarbage};
 use crate::denormal::ScopedDenormalGuard;
 use crate::error::AudioError;
 use crate::latency::{HardwareLatencyInfo, OutputDeviceLatency, query_output_device_latency};
+pub use crate::output::{AudioOutputDeviceInfo, list_output_devices};
 use crate::scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };
@@ -23,14 +25,16 @@ use crate::velocity_bridge::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
+use crossbeam_utils::atomic::AtomicCell;
 use msk_core::{ParsedMidiMessage, TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset};
 use msk_midi::{AbLoopRange, HeldMidi, LoadedSmf, MonotonicClock};
 use msk_plugin::{
-    BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES,
-    RealtimeAudioProcessor, SampleAccurateEvent,
+    BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES, RealtimeAudioProcessor,
+    SampleAccurateEvent,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -77,19 +81,6 @@ impl Default for AudioEngineConfig {
             garbage_capacity: DEFAULT_GARBAGE_QUEUE_CAPACITY,
         }
     }
-}
-
-/// Information about an available `cpal` audio output device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioOutputDeviceInfo {
-    /// Device display name.
-    pub name: String,
-    /// Whether this device is the OS default output device.
-    pub is_default: bool,
-    /// Default sample rate reported by the device.
-    pub default_sample_rate: u32,
-    /// Default output channel count reported by the device.
-    pub default_channels: u16,
 }
 
 /// Non-RT UI / controller handle communicating lock-free with [`AudioEngineKernel`].
@@ -337,7 +328,7 @@ impl AudioEngineHandle {
             .take()
             .ok_or_else(|| AudioError::Stream("audio collector already started".into()))?;
         // Poll off-RT so the audio callback never needs to wake a sleeping thread.
-        // The producer lives in the stream callback. Its destruction ends this worker.
+        // The producer lives in the stream kernel. Its destruction ends this worker.
         thread::Builder::new()
             .name("msk-audio-gc".into())
             .spawn(move || {
@@ -815,62 +806,106 @@ pub fn create_default_audio_engine(
 ) -> Result<(AudioEngineHandle, AudioEngineKernel), AudioError> {
     let (handle, mut kernel) = create_audio_engine(config)?;
 
-    let mut piano = Box::new(BuiltInPianoProcessor::new());
-    piano.prepare(f64::from(config.sample_rate), config.max_block_frames)?;
-    let _ = kernel
-        .arena
-        .insert_slot(0, Box::new(PluginSlot::new(piano)), None)?;
-
-    let mut reverb = Box::new(BuiltInReverbProcessor::new());
-    reverb.prepare(f64::from(config.sample_rate), config.max_block_frames)?;
-    let _ = kernel
-        .arena
-        .insert_slot(1, Box::new(PluginSlot::new(reverb)), None)?;
-
+    kernel.arena = default_slot_arena(config)?;
     Ok((handle, kernel))
 }
 
-/// Enumerates available `cpal` audio output devices on the current host.
-pub fn list_output_devices() -> Result<Vec<AudioOutputDeviceInfo>, AudioError> {
-    let host = cpal::default_host();
-    let default_name = host
-        .default_output_device()
-        .and_then(|d| d.name().ok());
-    let devices = host
-        .output_devices()
-        .map_err(|e| AudioError::Stream(e.to_string()))?;
+fn default_slot_arena(config: AudioEngineConfig) -> Result<SlotArena, AudioError> {
+    let mut arena = SlotArena::new(config.sample_rate, config.pdc_warning_threshold_ms);
+    let mut piano = Box::new(BuiltInPianoProcessor::new());
+    piano.prepare(f64::from(config.sample_rate), config.max_block_frames)?;
+    arena.insert_slot(0, Box::new(PluginSlot::new(piano)), None)?;
+    let mut reverb = Box::new(BuiltInReverbProcessor::new());
+    reverb.prepare(f64::from(config.sample_rate), config.max_block_frames)?;
+    arena.insert_slot(1, Box::new(PluginSlot::new(reverb)), None)?;
+    Ok(arena)
+}
 
-    let mut out = Vec::new();
-    for dev in devices {
-        let name = dev.name().unwrap_or_else(|_| "Unknown Audio Device".to_owned());
-        let (default_sample_rate, default_channels) = dev
-            .default_output_config()
-            .map(|c| (c.sample_rate().0, c.channels()))
-            .unwrap_or((48_000, 2));
-        let is_default = default_name.as_deref() == Some(name.as_str());
-        out.push(AudioOutputDeviceInfo {
-            name,
-            is_default,
-            default_sample_rate,
-            default_channels,
-        });
+// Each stream callback takes exclusive ownership for one block. A new stream
+// starts silent. Only after the driver accepts it do we move the live kernel,
+// including its MIDI queues, transport, and plug-in instances, between blocks.
+#[derive(Default)]
+struct CallbackSlot {
+    kernel: AtomicCell<Option<Box<AudioEngineKernel>>>,
+    ready: AtomicBool,
+}
+
+const _: () = assert!(AtomicCell::<Option<Box<AudioEngineKernel>>>::is_lock_free());
+
+impl CallbackSlot {
+    // Only wait on the control thread. Drivers can accept play() before
+    // delivering audio, or fail asynchronously without ever calling back.
+    fn wait_ready(&self) -> Result<(), AudioError> {
+        let start = std::time::Instant::now();
+        while !self.ready.load(Ordering::Acquire) {
+            if start.elapsed() > Duration::from_millis(350) {
+                return Err(AudioError::Stream("New output did not start".into()));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
-    Ok(out)
+
+    fn transfer_to(
+        &self,
+        next: &Self,
+        config: AudioEngineConfig,
+        replacement: Option<SlotArena>,
+        latency: u32,
+    ) -> Result<(), AudioError> {
+        let start = std::time::Instant::now();
+        let mut kernel = loop {
+            if let Some(k) = self.kernel.take() {
+                break k;
+            }
+            if start.elapsed() >= Duration::from_millis(50) {
+                return Err(AudioError::Stream("Audio engine busy. Try again.".into()));
+            }
+            thread::yield_now();
+        };
+        if let Some(arena) = replacement {
+            // Never apply pending processors prepared for a previous rate.
+            if kernel.command_rx.slots() != 0 {
+                self.kernel.store(Some(kernel));
+                return Err(AudioError::Stream(
+                    "Pending audio changes. Try again.".into(),
+                ));
+            }
+            kernel.arena = arena;
+            kernel.sample_rate = config.sample_rate;
+            kernel.scheduler.reset_panic();
+            kernel.hw_held = HeldMidi::default();
+            kernel.hw_port = None;
+            kernel.total_frames_processed = 0;
+        }
+        kernel.clock_dll.reset();
+        kernel.telemetry.switch_output(
+            config.sample_rate,
+            config.buffer_frames,
+            latency,
+            kernel.arena.pdc_status(),
+        );
+        next.kernel.store(Some(kernel));
+        Ok(())
+    }
 }
 
 /// Active low-latency `cpal` hardware audio output stream owning the real-time [`AudioEngineKernel`].
 pub struct CpalAudioStream {
-    _stream: Stream,
+    stream: Stream,
+    slot: Arc<CallbackSlot>,
+    config: AudioEngineConfig,
+    telemetry: Arc<AudioTelemetry>,
     collector: thread::JoinHandle<()>,
     /// Actual device name opened.
     pub device_name: String,
-    /// Actual sample rate negotiated with the hardware device.
+    /// Client stream sample rate used by DSP and the transport clock.
     pub sample_rate: u32,
     /// Actual output channel count.
     pub channels: u16,
     /// Configured buffer size in frames (`0` if OS default).
     pub buffer_frames: u32,
-    /// Queried OS hardware / driver output latency (macOS CoreAudio) of the opened device.
+    /// OS hardware / driver output latency expressed in client stream frames.
     pub hardware_latency: HardwareLatencyInfo,
     /// Platform device ID the latency was queried from (`AudioDeviceID` on macOS, `0` if unknown).
     pub hardware_latency_device_id: u32,
@@ -882,7 +917,7 @@ impl CpalAudioStream {
     /// Stops device callbacks. Wait for the returned worker off the UI thread
     /// before releasing native plug-ins that require main-thread teardown.
     pub fn stop(self) -> thread::JoinHandle<()> {
-        drop(self._stream);
+        drop(self.stream);
         self.collector
     }
 
@@ -920,65 +955,203 @@ impl CpalAudioStream {
             .default_output_config()
             .map_err(|e| AudioError::Stream(e.to_string()))?;
 
-        let sample_format = default_cfg.sample_format();
-        let (stream_cfg, config) = negotiate_output(&default_cfg, config)?;
-        let channels = stream_cfg.channels;
-        let sample_rate = config.sample_rate;
-        let (mut handle, kernel) = create_default_audio_engine(config)?;
-        let (latency_device, hardware_latency_error) =
-            match resolve_device_latency(&device_name, device_name_filter.is_none()) {
-                Ok(found) => (Some(found), None),
-                Err(err) => (None, Some(err.to_string())),
-            };
-        let hardware_latency = latency_device.as_ref().map(|d| d.info).unwrap_or_default();
-        kernel
-            .telemetry
-            .set_driver_out_latency_frames(hardware_latency.total_driver_out_frames);
-        let collector = handle.start_collector()?;
-
-        let build_result = match sample_format {
-            SampleFormat::F32 => build_stream_for_format::<f32>(&device, &stream_cfg, kernel, clock),
-            SampleFormat::I16 => build_stream_for_format::<i16>(&device, &stream_cfg, kernel, clock),
-            SampleFormat::U16 => build_stream_for_format::<u16>(&device, &stream_cfg, kernel, clock),
-            other => {
-                return Err(AudioError::Stream(format!(
-                    "unsupported output sample format: {other:?}"
-                )));
-            }
-        };
-
-        let stream = build_result?;
-        stream
-            .play()
-            .map_err(|e| AudioError::Stream(e.to_string()))?;
-
-        Ok((
-            handle,
-            Self {
-                _stream: stream,
-                collector,
-                device_name,
-                sample_rate,
-                channels,
-                buffer_frames: config.buffer_frames,
-                hardware_latency,
-                hardware_latency_device_id: latency_device.map_or(0, |d| d.device_id),
-                hardware_latency_error,
-            },
-        ))
+        Self::start_device(
+            config,
+            device,
+            device_name,
+            default_cfg,
+            device_name_filter.is_none(),
+            clock,
+        )
     }
+
+    /// Opens a specific mode, rejecting stale requests without silently changing rates.
+    pub fn start_selected(
+        settings: &OutputSettings,
+        clock: MonotonicClock,
+    ) -> Result<(AudioEngineHandle, Self), AudioError> {
+        let (device, format) = crate::output::resolve(settings)?;
+        let config = AudioEngineConfig {
+            buffer_frames: settings.buffer_frames,
+            ..Default::default()
+        };
+        Self::start_device(
+            config,
+            device,
+            settings.device_name.clone(),
+            format,
+            false,
+            clock,
+        )
+    }
+
+    fn start_device(
+        config: AudioEngineConfig,
+        device: cpal::Device,
+        device_name: String,
+        format: cpal::SupportedStreamConfig,
+        default: bool,
+        clock: MonotonicClock,
+    ) -> Result<(AudioEngineHandle, Self), AudioError> {
+        let (stream_cfg, config) = negotiate_output(&format, config)?;
+        let (mut handle, kernel) = create_default_audio_engine(config)?;
+        let telemetry = kernel.telemetry();
+        let slot = Arc::new(CallbackSlot::default());
+        let collector = handle.start_collector()?;
+        let stream = open_stream(
+            &device,
+            format.sample_format(),
+            &stream_cfg,
+            &slot,
+            &telemetry,
+            clock,
+        )?;
+        if !default {
+            slot.wait_ready()?;
+        }
+        let latency = resolve_device_latency(&device, &device_name, default, config.sample_rate);
+        let output = Self {
+            stream,
+            slot,
+            config,
+            telemetry,
+            collector,
+            device_name,
+            sample_rate: config.sample_rate,
+            channels: stream_cfg.channels,
+            buffer_frames: config.buffer_frames,
+            hardware_latency: latency.as_ref().map(|d| d.info).unwrap_or_default(),
+            hardware_latency_device_id: latency.as_ref().map_or(0, |d| d.device_id),
+            hardware_latency_error: latency.err().map(|e| e.to_string()),
+        };
+        output
+            .telemetry
+            .set_driver_out_latency_frames(output.hardware_latency.total_driver_out_frames);
+        output.slot.kernel.store(Some(Box::new(kernel)));
+        Ok((handle, output))
+    }
+
+    /// Current request, including automatic buffering independently of callback measurements.
+    pub fn settings(&self) -> OutputSettings {
+        OutputSettings {
+            device_name: self.device_name.clone(),
+            sample_rate: self.sample_rate,
+            buffer_frames: self.buffer_frames,
+        }
+    }
+
+    /// Starts a silent candidate and transfers the running engine on success.
+    /// A rate change pauses playback and replaces rate-dependent DSP with the
+    /// built-in rack. The caller can configure its effects before committing.
+    pub fn switch_output(
+        &mut self,
+        settings: &OutputSettings,
+        clock: MonotonicClock,
+        configure: impl FnOnce(&mut SlotArena) -> Result<(), AudioError>,
+    ) -> Result<(), AudioError> {
+        let (device, format) = crate::output::resolve(settings)?;
+        let (stream_cfg, config) = negotiate_output(
+            &format,
+            AudioEngineConfig {
+                buffer_frames: settings.buffer_frames,
+                ..self.config
+            },
+        )?;
+        let replacement = if config.sample_rate != self.sample_rate {
+            let mut arena = default_slot_arena(config)?;
+            configure(&mut arena)?;
+            Some(arena)
+        } else {
+            None
+        };
+        let next = Arc::new(CallbackSlot::default());
+        let stream = open_stream(
+            &device,
+            format.sample_format(),
+            &stream_cfg,
+            &next,
+            &self.telemetry,
+            clock,
+        )?;
+        let latency =
+            resolve_device_latency(&device, &settings.device_name, false, config.sample_rate);
+        let info = latency.as_ref().map(|d| d.info).unwrap_or_default();
+        next.wait_ready()?;
+        self.slot
+            .transfer_to(&next, config, replacement, info.total_driver_out_frames)?;
+        self.stream = stream;
+        self.slot = next;
+        self.device_name.clone_from(&settings.device_name);
+        self.config = config;
+        self.channels = stream_cfg.channels;
+        self.buffer_frames = config.buffer_frames;
+        self.sample_rate = config.sample_rate;
+        self.hardware_latency = info;
+        self.hardware_latency_device_id = latency.as_ref().map_or(0, |d| d.device_id);
+        self.hardware_latency_error = latency.err().map(|e| e.to_string());
+        Ok(())
+    }
+}
+
+fn open_stream(
+    device: &cpal::Device,
+    format: SampleFormat,
+    config: &StreamConfig,
+    slot: &Arc<CallbackSlot>,
+    telemetry: &Arc<AudioTelemetry>,
+    clock: MonotonicClock,
+) -> Result<Stream, AudioError> {
+    let slot = Arc::clone(slot);
+    let telemetry = Arc::clone(telemetry);
+    let stream = match format {
+        SampleFormat::F32 => build_stream_for_format::<f32>(device, config, slot, telemetry, clock),
+        SampleFormat::I16 => build_stream_for_format::<i16>(device, config, slot, telemetry, clock),
+        SampleFormat::U16 => build_stream_for_format::<u16>(device, config, slot, telemetry, clock),
+        other => {
+            return Err(AudioError::Stream(format!(
+                "unsupported output sample format: {other:?}"
+            )));
+        }
+    }?;
+    stream
+        .play()
+        .map_err(|e| AudioError::Stream(e.to_string()))?;
+    Ok(stream)
 }
 
 // Query the device cpal really opened. Only when the system default was requested may an
 // unresolvable name fall back to the default device, which is then the same physical device.
 fn resolve_device_latency(
+    device: &cpal::Device,
     opened_name: &str,
     opened_default: bool,
+    stream_rate: u32,
 ) -> Result<OutputDeviceLatency, AudioError> {
-    match query_output_device_latency(Some(opened_name)) {
+    let mut latency = match query_output_device_latency(Some(opened_name)) {
         Err(_) if opened_default => query_output_device_latency(None),
         other => other,
+    }?;
+    // CoreAudio may convert the client stream without changing the device clock.
+    if let Ok(native) = device.default_output_config() {
+        latency.info = latency_in_stream_frames(latency.info, native.sample_rate().0, stream_rate);
     }
+    Ok(latency)
+}
+
+fn latency_in_stream_frames(
+    info: HardwareLatencyInfo,
+    native: u32,
+    rate: u32,
+) -> HardwareLatencyInfo {
+    if native == 0 || rate == native {
+        return info;
+    }
+    let scale = |n: u32| (f64::from(n) * f64::from(rate) / f64::from(native)).round() as u32;
+    HardwareLatencyInfo::from_parts(
+        scale(info.device_latency_frames),
+        scale(info.safety_offset_frames),
+        scale(info.stream_latency_frames),
+    )
 }
 
 // Use one device snapshot for both CPAL and DSP preparation. An unknown buffer
@@ -992,6 +1165,9 @@ fn negotiate_output(
         return Err(AudioError::Stream("no output channels".into()));
     }
     config.sample_rate = stream.sample_rate.0;
+    if config.buffer_frames == 0 {
+        return Ok((stream, config));
+    }
     config.buffer_frames = match *supported.buffer_size() {
         SupportedBufferSize::Range { min, max } if min <= max && max > 0 => {
             let frames = config.buffer_frames.clamp(min.max(1), max);
@@ -1009,7 +1185,8 @@ fn negotiate_output(
 fn build_stream_for_format<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    mut kernel: AudioEngineKernel,
+    slot: Arc<CallbackSlot>,
+    telemetry_err: Arc<AudioTelemetry>,
     clock: MonotonicClock,
 ) -> Result<Stream, AudioError>
 where
@@ -1018,7 +1195,6 @@ where
     let channels = usize::from(config.channels);
     // Pre-allocate an f32 conversion buffer so the audio callback performs zero heap allocations.
     let mut f32_scratch = vec![0.0_f32; INTERLEAVED_SCRATCH_CAPACITY * channels.max(2)];
-    let telemetry_err = kernel.telemetry();
 
     let err_fn = move |_err: cpal::StreamError| {
         telemetry_err.record_overflow(1);
@@ -1028,6 +1204,11 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+                let Some(mut kernel) = slot.kernel.take() else {
+                    data.fill(T::from_sample(0.0_f32));
+                    slot.ready.store(true, Ordering::Release);
+                    return;
+                };
                 let now_us = clock.now_us();
                 let n = data.len();
                 let chunk_cap = INTERLEAVED_SCRATCH_CAPACITY * channels;
@@ -1039,12 +1220,18 @@ where
                         break;
                     }
                     let chunk_us = now_us.saturating_add(kernel.frame_offset_us(offset / channels));
-                    kernel.process_interleaved_chunk(&mut f32_scratch[..aligned], channels, n / channels, chunk_us);
+                    kernel.process_interleaved_chunk(
+                        &mut f32_scratch[..aligned],
+                        channels,
+                        n / channels,
+                        chunk_us,
+                    );
                     for i in 0..aligned {
                         data[offset + i] = T::from_sample(f32_scratch[i]);
                     }
                     offset += aligned;
                 }
+                slot.kernel.store(Some(kernel));
             },
             err_fn,
             None,
@@ -1337,6 +1524,106 @@ mod tests {
         assert!(kernel.scheduler.live_active_voices().is_empty());
         kernel.process_stereo(&mut [0.0; 128], &mut [0.0; 128], 1_000);
         assert!(handle.telemetry_snapshot().peak_left > 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn output_transfer_preserves_midi_and_transport_and_stops_only_on_rate_change()
+    -> Result<(), AudioError> {
+        let config = AudioEngineConfig::default();
+        let (mut handle, mut kernel) = create_default_audio_engine(config)?;
+        let mut midi = handle.connect_hardware_midi()?;
+        handle.load_smf(Arc::new(generate_expressive_piano_demo()?))?;
+        handle.set_playback_speed(1.5)?;
+        handle.set_playing(true)?;
+        kernel.process_stereo(&mut [0.; 128], &mut [0.; 128], 100);
+        let position = handle.telemetry_snapshot().song_position_us;
+        let old = CallbackSlot::default();
+        old.kernel.store(Some(Box::new(kernel)));
+        let second = CallbackSlot::default();
+        old.transfer_to(
+            &second,
+            AudioEngineConfig {
+                buffer_frames: 256,
+                ..config
+            },
+            None,
+            123,
+        )?;
+        assert!(old.kernel.take().is_none());
+        let mut kernel = second.kernel.take().ok_or(AudioError::Offline)?;
+        kernel.process_stereo(&mut [0.; 256], &mut [0.; 256], 5000);
+        let playing = handle.telemetry_snapshot();
+        assert!(playing.is_playing && playing.song_position_us > position);
+        assert_eq!(playing.driver_out_latency_frames, 123);
+        second.kernel.store(Some(kernel));
+        let third = CallbackSlot::default();
+        let changed = AudioEngineConfig {
+            sample_rate: 96_000,
+            ..config
+        };
+        second.transfer_to(&third, changed, Some(default_slot_arena(changed)?), 36)?;
+        let paused = handle.telemetry_snapshot();
+        assert!(!paused.is_playing);
+        assert_eq!(paused.sample_rate, 96_000);
+        assert_eq!(paused.song_position_us, playing.song_position_us);
+        assert_eq!(paused.playback_speed, 1.5);
+        midi(TimestampedMidiEvent::note_on(0, 0, 67, 100, 0, 0));
+        let mut kernel = third.kernel.take().ok_or(AudioError::Offline)?;
+        kernel.process_stereo(&mut [0.; 128], &mut [0.; 128], 12000);
+        assert!(!kernel.scheduler.live_active_voices().is_empty());
+        assert_eq!(handle.telemetry_snapshot().driver_out_latency_frames, 36);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_dsp_commands_leave_original_output_usable_on_rate_change() -> Result<(), AudioError>
+    {
+        let config = AudioEngineConfig::default();
+        let (mut handle, kernel) = create_default_audio_engine(config)?;
+        handle.set_slot_bypass(1, true)?;
+        let old = CallbackSlot::default();
+        old.kernel.store(Some(Box::new(kernel)));
+        let next = CallbackSlot::default();
+        let changed = AudioEngineConfig {
+            sample_rate: 44_100,
+            ..config
+        };
+        assert!(
+            old.transfer_to(&next, changed, Some(default_slot_arena(changed)?), 33)
+                .is_err()
+        );
+        assert!(next.kernel.take().is_none());
+        let mut kernel = old.kernel.take().ok_or(AudioError::Offline)?;
+        kernel.process_stereo(&mut [0.; 128], &mut [0.; 128], 100);
+        assert!(handle.commands_applied(&handle.telemetry_snapshot()));
+        assert_eq!(handle.telemetry_snapshot().sample_rate, 48_000);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_buffer_keeps_driver_default_and_latency_uses_stream_clock()
+    -> Result<(), AudioError> {
+        let format = cpal::SupportedStreamConfig::new(
+            2,
+            cpal::SampleRate(48_000),
+            SupportedBufferSize::Range { min: 32, max: 512 },
+            SampleFormat::F32,
+        );
+        let (stream, config) = negotiate_output(
+            &format,
+            AudioEngineConfig {
+                buffer_frames: 0,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(stream.buffer_size, BufferSize::Default);
+        assert_eq!(config.buffer_frames, 0);
+        assert_eq!(
+            latency_in_stream_frames(HardwareLatencyInfo::from_parts(441, 0, 0), 44_100, 48_000)
+                .total_driver_out_frames,
+            480
+        );
         Ok(())
     }
 

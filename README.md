@@ -62,6 +62,14 @@ cargo run --release
 cargo run --release -- path/to/performance.mid
 ```
 
+### Choose an audio output
+
+Open **Audio…** in **FX RACK & AUDIO TELEMETRY**. Select a device, stream sample rate and buffer size, then choose **Apply**. **Refresh** rescans the connected devices. **Back** or **Esc** closes the panel without applying pending edits.
+
+- Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
+- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
+- The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
+
 ### Open a MIDI file while the app is running
 
 Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `./recordings/`. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
@@ -82,6 +90,9 @@ cargo run -- --scan-plugin vst3 "/path/to/Instrument.vst3"
 
 # Run full workspace unit, integration, and zero-allocation RT audio tests
 cargo test --workspace
+
+# Optional silent output switch and restart test using the default hardware device
+cargo test --locked -p msk-audio --test output_switch -- --ignored
 
 # Strict Clippy lint check (no unwrap/expect/panic/unsafe outside FFI boundaries)
 cargo clippy --workspace --all-targets -- -D warnings

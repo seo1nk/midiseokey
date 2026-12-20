@@ -123,7 +123,7 @@ pub struct AudioTelemetry {
     total_frames_processed: AtomicU64,
     song_position_us: AtomicU64,
     callback_anchor_us: AtomicU64,
-    sample_rate: u32,
+    sample_rate: AtomicU32,
     buffer_frames: AtomicU32,
     driver_out_latency_frames: AtomicU32,
     raw_pdc_samples: AtomicU32,
@@ -153,7 +153,7 @@ impl AudioTelemetry {
             total_frames_processed: AtomicU64::new(0),
             song_position_us: AtomicU64::new(0),
             callback_anchor_us: AtomicU64::new(0),
-            sample_rate,
+            sample_rate: AtomicU32::new(sample_rate),
             buffer_frames: AtomicU32::new(buffer_frames),
             driver_out_latency_frames: AtomicU32::new(0),
             raw_pdc_samples: AtomicU32::new(0),
@@ -186,7 +186,7 @@ impl AudioTelemetry {
                 total_frames_processed: self.total_frames_processed.load(Ordering::SeqCst),
                 song_position_us: self.song_position_us.load(Ordering::SeqCst),
                 callback_anchor_us: self.callback_anchor_us.load(Ordering::SeqCst),
-                sample_rate: self.sample_rate,
+                sample_rate: self.sample_rate.load(Ordering::SeqCst),
                 buffer_frames: self.buffer_frames.load(Ordering::SeqCst),
                 driver_out_latency_frames: self.driver_out_latency_frames.load(Ordering::SeqCst),
                 raw_pdc_samples: self.raw_pdc_samples.load(Ordering::SeqCst),
@@ -205,9 +205,26 @@ impl AudioTelemetry {
         }
     }
 
-    // Set during device setup before the stream or UI readers start.
+    // The UI owns the kernel exclusively while moving it between callbacks.
+    pub(crate) fn switch_output(&self, rate: u32, buffer: u32, latency: u32, pdc: PdcStatus) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.sample_rate.swap(rate, Ordering::SeqCst) != rate {
+            self.total_frames_processed.store(0, Ordering::SeqCst);
+            self.anchor_frame.store(0, Ordering::SeqCst);
+            self.callback_anchor_us.store(0, Ordering::SeqCst);
+            self.is_playing.store(false, Ordering::SeqCst);
+            self.peak_left_bits.store(0, Ordering::SeqCst);
+            self.peak_right_bits.store(0, Ordering::SeqCst);
+            self.publish_pdc(pdc);
+        }
+        self.buffer_frames.store(buffer, Ordering::SeqCst);
+        self.set_driver_out_latency_frames(latency);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub(crate) fn set_driver_out_latency_frames(&self, frames: u32) {
-        self.driver_out_latency_frames.store(frames, Ordering::SeqCst);
+        self.driver_out_latency_frames
+            .store(frames, Ordering::SeqCst);
     }
 
     // Single writer (the stream kernel). All payload accesses participate in the
@@ -235,13 +252,21 @@ impl AudioTelemetry {
         self.is_playing.store(block.is_playing, Ordering::SeqCst);
         self.peak_left_bits.store(block.peaks[0].to_bits(), Ordering::SeqCst);
         self.peak_right_bits.store(block.peaks[1].to_bits(), Ordering::SeqCst);
-        self.raw_pdc_samples.store(block.pdc.raw_total_pdc_samples, Ordering::SeqCst);
-        self.effective_pdc_samples.store(block.pdc.effective_pdc_samples, Ordering::SeqCst);
-        self.pdc_warning_active.store(block.pdc.warning_active, Ordering::SeqCst);
-        self.live_bypass_high_pdc.store(block.pdc.live_bypass_active, Ordering::SeqCst);
+        self.publish_pdc(block.pdc);
         self.overflow_count.store(self.pending_overflows.load(Ordering::Relaxed), Ordering::SeqCst);
         self.event_drop_count.store(self.pending_event_drops.load(Ordering::Relaxed), Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn publish_pdc(&self, pdc: PdcStatus) {
+        self.raw_pdc_samples
+            .store(pdc.raw_total_pdc_samples, Ordering::SeqCst);
+        self.effective_pdc_samples
+            .store(pdc.effective_pdc_samples, Ordering::SeqCst);
+        self.pdc_warning_active
+            .store(pdc.warning_active, Ordering::SeqCst);
+        self.live_bypass_high_pdc
+            .store(pdc.live_bypass_active, Ordering::SeqCst);
     }
 
     pub(crate) fn record_event_drops(&self, count: u64) {

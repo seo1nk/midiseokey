@@ -25,8 +25,8 @@ use gpui::{
     WindowHandle, WindowOptions, point, px,
 };
 use msk_audio::{
-    AudioEngineConfig, AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot,
-    CpalAudioStream, PreparedSmfPlayback,
+    AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot, CpalAudioStream,
+    OutputSettings, PluginSlot, PreparedSmfPlayback,
 };
 use msk_core::{
     CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, SmfNoteSpan,
@@ -312,6 +312,7 @@ pub struct AppController {
     clock: MonotonicClock,
     audio: Option<(AudioEngineHandle, CpalAudioStream)>,
     audio_device_name: String,
+    pub(crate) audio_warning: Option<String>,
     sample_rate: u32,
 
     // Hardware MIDI & PC keyboard test input
@@ -394,19 +395,19 @@ impl AppController {
     /// enumerates hardware MIDI ports, and loads `initial_midi_path` (or the built-in demo song).
     pub fn new(initial_midi_path: Option<PathBuf>, cx: &mut App) -> Result<Entity<Self>, UiError> {
         let clock = MonotonicClock::new();
-        let (audio, audio_device_name, cached_telemetry) =
-            match CpalAudioStream::start(AudioEngineConfig::default(), None, clock) {
-                Ok((handle, stream)) => {
-                    let name = stream.device_name.clone();
-                    let telemetry = handle.telemetry_snapshot();
-                    (Some((handle, stream)), name, telemetry)
-                }
-                Err(err) => (
-                    None,
-                    format!("Offline ({err})"),
-                    AudioTelemetry::new(0, 0).snapshot(),
-                ),
-            };
+        let (start, audio_warning) = crate::audio_preferences::start(clock);
+        let (audio, audio_device_name, cached_telemetry) = match start {
+            Ok((handle, stream)) => {
+                let name = stream.device_name.clone();
+                let telemetry = handle.telemetry_snapshot();
+                (Some((handle, stream)), name, telemetry)
+            }
+            Err(err) => (
+                None,
+                format!("Offline ({err})"),
+                AudioTelemetry::new(0, 0).snapshot(),
+            ),
+        };
         let online = audio.is_some();
 
         // Enumerate MIDI input ports without failing startup if none exist.
@@ -423,6 +424,7 @@ impl AppController {
             clock,
             audio,
             audio_device_name,
+            audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             midi_ports,
             selected_midi_port: None,
@@ -488,7 +490,9 @@ impl AppController {
         if initial_midi_path.is_none() {
             controller.load_demo_song_internal()?;
         }
-        controller.status_message = if online {
+        controller.status_message = if let Some(warning) = &controller.audio_warning {
+            warning.clone()
+        } else if online {
             String::from("Ready — Built-in Piano + Reverb active")
         } else {
             controller.audio_device_name.clone()
@@ -1312,8 +1316,76 @@ impl AppController {
     }
 
     // -------------------------------------------------------------------------
-    // Instrument & FX Rack
+    // Audio output, instrument & FX rack
     // -------------------------------------------------------------------------
+
+    pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
+        self.audio.as_ref().map(|(_, stream)| stream.settings())
+    }
+
+    pub(crate) fn apply_audio_settings(
+        &mut self,
+        settings: &OutputSettings,
+        cx: &mut Context<Self>,
+    ) -> Result<(), UiError> {
+        let changed_rate = self.sample_rate != settings.sample_rate;
+        let mut warning = None;
+        if let Some((handle, stream)) = &mut self.audio {
+            stream.switch_output(settings, self.clock, |arena| {
+                arena.set_slot_bypass(1, !self.reverb_enabled);
+                if self.high_pdc_fx_added {
+                    let mut fx = Box::new(SimulatedHighPdcFxProcessor::new(
+                        DEFAULT_SIMULATED_PDC_SAMPLES,
+                    ));
+                    fx.prepare(f64::from(settings.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)?;
+                    arena.insert_slot(2, Box::new(PluginSlot::new(fx)), None)?;
+                }
+                arena.set_live_bypass_high_pdc(self.live_bypass_high_pdc);
+                Ok(())
+            })?;
+            if changed_rate {
+                // Restore pedal and controller state at the paused playhead.
+                let position = handle.telemetry_snapshot().song_position_us;
+                if let Err(err) = handle.seek_us(position) {
+                    warning = Some(format!("Output active. Cannot restore controllers ({err})"));
+                }
+            }
+        } else {
+            let (mut handle, stream) = CpalAudioStream::start_selected(settings, self.clock)?;
+            if let Some(song) = &self.song {
+                handle.load_prepared_smf(song.playback.clone())?;
+            }
+            self.audio = Some((handle, stream));
+            self.reverb_enabled = true;
+            // An input opened while offline had no audio destination.
+            if let Some(port) = self.selected_midi_port
+                && let Err(err) = self.connect_midi_port_internal(port, cx)
+            {
+                warning = Some(format!("Output active. Reconnect MIDI input ({err})"));
+            }
+        }
+        if changed_rate {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.clear_vst3_editor();
+            self.selected_instrument = InstrumentSelection::BuiltInPiano;
+            self.requested_playing = Some(false);
+            self.delay_queue.clear();
+            self.live_tracker.clear();
+            self.pedal_smoother.reset();
+            self.last_pedal_target = 0.0;
+        }
+        self.audio_warning = warning;
+        self.audio_device_name.clone_from(&settings.device_name);
+        self.sample_rate = settings.sample_rate;
+        self.cached_telemetry = self.telemetry();
+        self.refresh_app_nap_guard();
+        self.status_message = format!(
+            "Audio output · {} · {} Hz",
+            settings.device_name, settings.sample_rate
+        );
+        cx.notify();
+        Ok(())
+    }
 
     /// Re-scans installed macOS AudioUnit v2 instruments.
     pub fn scan_au_instruments(&mut self, cx: &mut Context<Self>) {
@@ -2167,6 +2239,7 @@ pub fn init_controller(
 
 #[cfg(test)]
 mod tests {
+    use msk_audio::AudioEngineConfig;
     use super::*;
 
     #[test]

@@ -3,6 +3,8 @@
 //! Hosts the full interactive workspace while keeping the separated [`crate::ViewOnlyWindowView`]
 //! completely free of UI chrome for OBS streaming and recording.
 
+mod audio_panel;
+
 use crate::controller::{
     AppController, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_offset_ms,
     format_time_us, pc_key_to_midi_pitch,
@@ -91,6 +93,7 @@ pub struct ControlWindowView {
     vst3_page: usize,
     capture_edit: Option<(CaptureField, String)>,
     picking_midi: bool,
+    audio_panel: Option<audio_panel::AudioPanel>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +130,7 @@ impl ControlWindowView {
             vst3_page: 0,
             capture_edit: None,
             picking_midi: false,
+            audio_panel: None,
             _subscriptions: vec![sub, display, activation, blur],
         }
     }
@@ -172,6 +176,13 @@ impl ControlWindowView {
             return;
         }
         let key = event.keystroke.key.to_lowercase();
+        if self.audio_panel.is_some() {
+            if key == "escape" {
+                self.audio_panel = None;
+                cx.notify();
+            }
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         if key == "o" && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
             if !event.is_held {
@@ -246,7 +257,8 @@ impl ControlWindowView {
         if !window.is_window_active() {
             return;
         }
-        let shift_down = event.modifiers.shift && self.capture_edit.is_none();
+        let shift_down =
+            event.modifiers.shift && self.capture_edit.is_none() && self.audio_panel.is_none();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
     }
@@ -873,6 +885,10 @@ impl ControlWindowView {
         let peak_r = telemetry.peak_right.clamp(0.0, 1.0);
 
         let mut fx_row = div()
+            .child(
+                pill_btn("audio-settings", "Audio…", false, ACCENT_CYAN)
+                    .on_click(cx.listener(|view, _, _, cx| view.open_audio(cx))),
+            )
             .flex()
             .flex_wrap()
             .items_center()
@@ -1283,6 +1299,10 @@ impl Render for ControlWindowView {
             .flex()
             .flex_col()
             .relative();
+
+        if let Some(panel) = &self.audio_panel {
+            return root.child(self.render_audio(panel, cx));
+        }
 
         if let Some(message) = self.controller.read(cx).smf_open_error() {
             let controller = self.controller.clone();

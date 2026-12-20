@@ -8,6 +8,7 @@ description = "Lock-free real-time audio engine for midiseokey: FTZ/DAZ guard, s
 
 [dependencies]
 cpal.workspace = true
+crossbeam-utils = "0.8"
 msk-core.workspace = true
 msk-midi.workspace = true
 msk-plugin.workspace = true

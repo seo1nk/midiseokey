@@ -30,7 +30,8 @@ cpal = "0.16"
 dirs = "6"
 tempfile = "3.27"
 gpui = "0.3"
-gpui_platform = { version = "0.3", features = ["runtime_shaders"] }
+# macOS falls back to NoopTextSystem without font-kit, leaving all labels blank.
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
 midir = "0.10"
 midly = "0.5"
 objc2 = "0.6"

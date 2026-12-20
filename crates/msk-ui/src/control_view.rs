@@ -971,19 +971,24 @@ impl ControlWindowView {
             .child(av_offset_row)
             .child(
                 div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .truncate()
+                    .child(audio_device),
+            )
+            .child(
+                div()
                     .flex()
-                    .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
                     .child(format!(
-                        "{} • {}Hz • {}f • Eff PDC {:.1}ms • Lat {:.1}ms",
-                        truncate_str(&audio_device, 18),
-                        telemetry.sample_rate,
-                        telemetry.buffer_frames,
-                        eff_pdc_ms,
-                        total_lat_ms
-                    )),
+                        "{} Hz · {} frames",
+                        telemetry.sample_rate, telemetry.buffer_frames
+                    ))
+                    .child(format!("Eff PDC {eff_pdc_ms:.1} ms"))
+                    .child(format!("Lat {total_lat_ms:.1} ms")),
             )
             .child(render_stereo_meter(peak_l, peak_r));
 
@@ -1649,14 +1654,6 @@ fn paint_minimap_seekbar(
             rgb(ACCENT_GOLD),
         ));
     }
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let mut out: String = s.chars().take(max_chars).collect();
-    if s.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
 }
 
 #[cfg(test)]

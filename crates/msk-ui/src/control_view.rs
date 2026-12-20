@@ -165,9 +165,12 @@ impl ControlWindowView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !window.is_window_active() {
+            return;
+        }
         let key = event.keystroke.key.to_lowercase();
         let modifiers = event.keystroke.modifiers;
         if key == "o" && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
@@ -223,7 +226,10 @@ impl ControlWindowView {
         }
     }
 
-    fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
         let key = event.keystroke.key.to_lowercase();
         if let Some(pitch) = pc_key_to_midi_pitch(&key) {
             self.controller
@@ -234,9 +240,12 @@ impl ControlWindowView {
     fn handle_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !window.is_window_active() {
+            return;
+        }
         let shift_down = event.modifiers.shift && self.capture_edit.is_none();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
@@ -676,6 +685,30 @@ impl ControlWindowView {
                         view.vst3_page = (page + 1) % pages;
                         cx.notify();
                     })),
+                );
+            }
+        }
+        if matches!(
+            controller.selected_instrument(),
+            InstrumentSelection::Vst3 { .. }
+        ) {
+            if let Some(open) = controller.vst3_editor_open() {
+                let ctrl = self.controller.clone();
+                row = row.child(
+                    pill_btn(
+                        "vst3-editor",
+                        if open { "Close Editor" } else { "Open Editor" },
+                        open,
+                        ACCENT_GOLD,
+                    )
+                    .on_click(move |_, _, cx| ctrl.update(cx, AppController::toggle_vst3_editor)),
+                );
+            } else {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("No native editor"),
                 );
             }
         }

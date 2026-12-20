@@ -46,6 +46,10 @@ pub use vst3_scan::write_vst3_scan_result;
 #[cfg(any(target_os = "macos", windows))]
 mod vst3_events;
 #[cfg(any(target_os = "macos", windows))]
+mod vst3_editor;
+#[cfg(any(target_os = "macos", windows))]
+mod vst3_stream;
+#[cfg(any(target_os = "macos", windows))]
 mod vst3_host;
 #[cfg(any(target_os = "macos", windows))]
-pub use vst3_host::{Vst3Instrument, service_vst3_instances};
+pub use vst3_host::{Vst3EditorHandle, Vst3Instrument, service_vst3_instances};

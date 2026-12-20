@@ -1,7 +1,8 @@
 //! VST3 instrument lifetime and audio-thread processing.
 #![allow(unsafe_code)] // Native COM calls and SDK buffer layouts are isolated in this adapter.
 
-use crate::vst3_events::BlockEvents;
+use crate::vst3_editor::NativeEditor;
+use crate::vst3_events::{BlockEvents, BlockOutputs};
 use crate::vst3_scan::native::{
     Initialized, Module, ScannerHost, check, class_uid, create_instance, initialize,
 };
@@ -80,6 +81,8 @@ struct Signals {
 // controllers and the component before the factory, host and native module.
 struct Instance {
     active: bool,
+    editor: Option<NativeEditor>,
+    feedback: Vec<crate::Vst3ParamEdit>,
     connections: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
     _controller_guard: Option<Initialized>,
     controller: Option<ComPtr<IEditController>>,
@@ -95,6 +98,7 @@ struct Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        drop(self.editor.take());
         // SAFETY: All references remain alive, and the audio endpoint has
         // retired or setup failed before ownership was published.
         unsafe {
@@ -141,13 +145,14 @@ pub fn service_vst3_instances() -> bool {
     INSTANCES.with(|registry| {
         // Never hold a RefCell borrow across native code that could re-enter the host.
         let mut instances = registry.take();
-        instances.retain(|entry| {
-            let Some(instance) = &entry.0 else {
+        instances.retain_mut(|entry| {
+            let Some(instance) = &mut entry.0 else {
                 return false;
             };
             if instance.signals.retired.load(Ordering::Acquire) {
                 return false;
             }
+            instance.sync_parameters();
             if instance
                 .handler
                 .latency_changed
@@ -208,6 +213,24 @@ fn midi_mappings(controller: &ComPtr<IEditController>) -> Vst3MidiMappingCache {
 }
 
 impl Instance {
+    fn sync_parameters(&mut self) {
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        self.feedback.clear();
+        if let Ok(mut ui) = self.handler.ui.try_lock() {
+            ui.drain_audio_updates(&mut self.feedback);
+        }
+        // Never hold the endpoint lock while entering vendor code. A controller
+        // may immediately call performEdit from setParamNormalized.
+        for edit in &self.feedback {
+            // SAFETY: The controller stays initialized on this UI thread.
+            unsafe {
+                controller.setParamNormalized(edit.param_id, edit.normalized_value);
+            }
+        }
+    }
+
     fn open(desc: &PluginDescriptor, ui: Vst3UiParamEndpoint) -> Result<Self, PluginError> {
         if desc.format != PluginFormat::Vst3 || desc.category != PluginCategory::Instrument {
             return Err(error("select a VST3 instrument"));
@@ -279,9 +302,18 @@ impl Instance {
                         a.disconnect(b.as_ptr());
                     }
                 }
+                // Some instruments decline initial state transfer. Keep their
+                // controller usable and let the plug-in supply its own defaults.
+                if controller_guard.is_some()
+                    && let Err(err) = crate::vst3_stream::sync_controller(&component, c)
+                {
+                    eprintln!("{} controller state sync: {err}", desc.name);
+                }
             }
             Ok(Self {
                 active: false,
+                editor: None,
+                feedback: Vec::with_capacity(DEFAULT_VST3_PARAM_QUEUE_CAPACITY),
                 connections,
                 _controller_guard: controller_guard,
                 controller,
@@ -413,12 +445,14 @@ fn process_context(t: &ProcessTransportContext) -> ProcessContext {
 /// Create it on the UI thread and call [`service_vst3_instances`] there periodically.
 pub struct Vst3Instrument {
     name: String,
+    has_controller: bool,
     processor: *mut IAudioProcessor,
     signals: Arc<Signals>,
     inputs: Buses,
     outputs: Buses,
     setup: ProcessSetup,
     events: BlockEvents,
+    feedback: BlockOutputs,
     mapping: Box<Vst3MidiMappingCache>,
     edits: Vst3AudioParamEndpoint,
     gui: Box<[SampleAccurateEvent]>,
@@ -429,7 +463,88 @@ pub struct Vst3Instrument {
 // pointers refer to stable, owned audio allocations only used in process().
 unsafe impl Send for Vst3Instrument {}
 
+/// Main-thread controls for the specific loaded instrument. A handle never
+/// retains native plug-in code and cannot target a replacement instance.
+pub struct Vst3EditorHandle {
+    signals: Arc<Signals>,
+    title: String,
+}
+
+impl Vst3EditorHandle {
+    fn with_instance<T>(&self, f: impl FnOnce(&mut Instance) -> T) -> Option<T> {
+        INSTANCES.with(|registry| {
+            // Release the registry borrow before sending AppKit/Win32 messages.
+            let mut entry = {
+                let mut instances = registry.borrow_mut();
+                let index = instances.iter().position(|entry| {
+                    entry
+                        .0
+                        .as_ref()
+                        .is_some_and(|i| Arc::ptr_eq(&i.signals, &self.signals))
+                })?;
+                instances.swap_remove(index)
+            };
+            let result = entry.0.as_mut().map(f);
+            registry.borrow_mut().push(entry);
+            result
+        })
+    }
+
+    /// Shows the controller's native editor without creating another instrument.
+    pub fn open(&self) -> Result<(), PluginError> {
+        self.with_instance(|instance| {
+            if instance.signals.retired.load(Ordering::Acquire) {
+                return Err(error("instrument has retired"));
+            }
+            if instance.editor.as_mut().is_some_and(NativeEditor::poll) {
+                return Ok(());
+            }
+            drop(instance.editor.take());
+            instance.sync_parameters();
+            let controller = instance
+                .controller
+                .as_ref()
+                .ok_or_else(|| error("no edit controller"))?;
+            instance.editor = Some(NativeEditor::open(controller, &self.title)?);
+            Ok(())
+        })
+        .unwrap_or_else(|| Err(error("editor unavailable on this thread")))
+    }
+
+    /// Applies processor feedback and tracks native close and focus changes.
+    /// Returns true while the window remains open.
+    pub fn poll(&self) -> bool {
+        self.with_instance(|instance| {
+            if instance.signals.retired.load(Ordering::Acquire)
+                || !instance.editor.as_mut().is_some_and(NativeEditor::poll)
+            {
+                drop(instance.editor.take());
+                return false;
+            }
+            instance.sync_parameters();
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Detaches the editor and leaves the audio processor running.
+    pub fn close(&self) {
+        self.with_instance(|instance| drop(instance.editor.take()));
+    }
+}
+
 impl Vst3Instrument {
+    /// Save this handle on the UI thread before moving the instrument to audio.
+    #[must_use]
+    pub fn editor_handle(&self) -> Option<Vst3EditorHandle> {
+        // The isolated scanner may run without a window server or an active
+        // component. Only the connected controller can answer createView reliably.
+        self.has_controller.then(|| Vst3EditorHandle {
+            signals: Arc::clone(&self.signals),
+            title: format!("{} — midiseokey", self.name),
+        })
+    }
+
     /// Opens the exact class identified by a successful quarantine scan.
     pub fn open(
         desc: &PluginDescriptor,
@@ -488,12 +603,14 @@ impl Vst3Instrument {
             .unwrap_or_default();
         let endpoint = Self {
             name: desc.name.clone(),
+            has_controller: instance.controller.is_some(),
             processor: instance.processor.as_ptr(),
             signals: instance.signals.clone(),
             inputs,
             outputs,
             setup,
             events: BlockEvents::new(),
+            feedback: BlockOutputs::new(),
             mapping: Box::new(mapping),
             edits,
             gui: vec![
@@ -579,7 +696,7 @@ impl RealtimeAudioProcessor for Vst3Instrument {
             inputEvents: self.events.event_ptr(),
             inputParameterChanges: self.events.params_ptr(),
             outputEvents: ptr::null_mut(),
-            outputParameterChanges: ptr::null_mut(),
+            outputParameterChanges: self.feedback.begin(),
             processContext: &mut context,
         };
         // SAFETY: The UI retains the processor until Drop. All channel buffers
@@ -600,6 +717,7 @@ impl RealtimeAudioProcessor for Vst3Instrument {
                 return;
             }
         }
+        self.feedback.finish(&mut self.edits);
         if let Some((main, count)) = self.outputs.main {
             left[..frames].copy_from_slice(&self.outputs.channels[main][..frames]);
             let r = main + usize::from(count > 1);

@@ -1,6 +1,9 @@
-//! Reusable, sample-accurate VST3 input lists for a single process block.
+//! Reusable VST3 event and parameter lists for a single process block.
 
 #![allow(unsafe_code)]
+
+mod output_parameters;
+pub(crate) use output_parameters::BlockOutputs;
 
 use std::cell::UnsafeCell;
 use std::ops::Range;

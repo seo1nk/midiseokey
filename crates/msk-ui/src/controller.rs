@@ -364,6 +364,10 @@ pub struct AppController {
     available_au_instruments: Arc<[PluginDescriptor]>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_catalog: Vst3Catalog,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    vst3_editor: Option<msk_plugin::Vst3EditorHandle>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    editor_poll: Option<Task<()>>,
     selected_instrument: InstrumentSelection,
     reverb_enabled: bool,
     high_pdc_fx_added: bool,
@@ -461,6 +465,10 @@ impl AppController {
             available_au_instruments: available_au_instruments.into(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_catalog: Vst3Catalog::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            vst3_editor: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            editor_poll: None,
             selected_instrument: InstrumentSelection::BuiltInPiano,
             reverb_enabled: online,
             high_pdc_fx_added: false,
@@ -512,6 +520,8 @@ impl AppController {
             let (done, collector) = owner.update(cx, |controller, cx| {
                 controller.midi_input = None;
                 controller.release_pc_keys(cx);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                controller.clear_vst3_editor();
                 let collector = controller.audio.take().map(|(handle, stream)| {
                     drop(handle);
                     let worker = stream.stop();
@@ -1361,9 +1371,12 @@ impl AppController {
         };
         match msk_plugin::Vst3Instrument::open(desc, self.sample_rate, MAX_PLUGIN_BLOCK_FRAMES) {
             Ok(instrument) => {
+                let editor = instrument.editor_handle();
                 if let Err(err) = handle.insert_processor(0, Box::new(instrument), None) {
                     self.status_message = format!("VST3 insert failed ({}). {err}", desc.name);
                 } else {
+                    self.clear_vst3_editor();
+                    self.vst3_editor = editor;
                     self.selected_instrument = InstrumentSelection::Vst3 {
                         uid: desc.uid.clone(),
                         name: desc.name.clone(),
@@ -1377,6 +1390,64 @@ impl AppController {
                 self.status_message = format!("VST3 open failed ({}). {err}", desc.name);
             }
         }
+        cx.notify();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn clear_vst3_editor(&mut self) {
+        self.editor_poll = None;
+        if let Some(editor) = self.vst3_editor.take() {
+            editor.close();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn vst3_editor_open(&self) -> Option<bool> {
+        self.vst3_editor
+            .as_ref()
+            .map(|_| self.editor_poll.is_some())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn toggle_vst3_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.vst3_editor else {
+            return;
+        };
+        if self.editor_poll.take().is_some() {
+            editor.close();
+            cx.notify();
+            return;
+        }
+        if let Err(err) = editor.open() {
+            self.status_message = err.to_string();
+            cx.notify();
+            return;
+        }
+        self.release_pc_keys(cx);
+        // Only poll while visible. The native window receives its own keyboard
+        // events and repaint requests, independent of the two GPUI windows.
+        self.editor_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let visible = this.update(cx, |ctrl, cx| {
+                    if ctrl
+                        .vst3_editor
+                        .as_ref()
+                        .is_some_and(msk_plugin::Vst3EditorHandle::poll)
+                    {
+                        return true;
+                    }
+                    ctrl.editor_poll = None;
+                    cx.notify();
+                    false
+                });
+                if !matches!(visible, Ok(true)) {
+                    break;
+                }
+            }
+        }));
         cx.notify();
     }
 
@@ -1396,6 +1467,8 @@ impl AppController {
         if let Err(err) = handle.insert_processor(0, piano, None) {
             self.status_message = format!("Instrument switch failed: {err}");
         } else {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.clear_vst3_editor();
             self.selected_instrument = InstrumentSelection::BuiltInPiano;
             self.status_message = String::from("Slot 0: Built-in Grand Piano");
         }
@@ -1419,6 +1492,7 @@ impl AppController {
                     } else if let Err(err) = handle.insert_processor(0, Box::new(au), None) {
                         self.status_message = format!("AU insert failed: {err}");
                     } else {
+                        self.clear_vst3_editor();
                         self.selected_instrument = InstrumentSelection::AudioUnit {
                             uid: desc.uid.clone(),
                             name: desc.name.clone(),

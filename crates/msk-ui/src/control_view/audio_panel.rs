@@ -1,6 +1,8 @@
 //! Audio output settings live only in the control window.
 use super::*;
-use msk_audio::{AudioOutputDeviceInfo, OutputSettings, list_output_devices};
+use msk_audio::{
+    AudioOutputDeviceInfo, AudioTelemetrySnapshot, OutputSettings, list_output_devices,
+};
 
 #[derive(Default)]
 pub(super) struct AudioPanel {
@@ -9,6 +11,7 @@ pub(super) struct AudioPanel {
     error: Option<String>,
     applied: bool,
     scan: Option<gpui::Task<()>>,
+    _monitor: Option<gpui::Task<()>>,
 }
 
 impl AudioPanel {
@@ -80,8 +83,40 @@ impl ControlWindowView {
                 }
             });
         });
+        // Poll only while the panel is open. Exclude the continuously moving
+        // transport and meters so an idle panel does not redraw every tick.
+        let monitor = cx.spawn(async move |this, cx| {
+            let mut previous = None;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        let t = view.controller.read(cx).telemetry();
+                        let values = (
+                            t.has_measured_buffer,
+                            t.buffer_frames,
+                            t.raw_pdc_samples,
+                            t.instrument_pdc_samples,
+                            t.effective_pdc_samples,
+                            t.deadline_miss_count,
+                            t.event_drop_count,
+                            t.overflow_count,
+                        );
+                        if previous.replace(values) != Some(values) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         self.audio_panel = Some(AudioPanel {
             scan: Some(task),
+            _monitor: Some(monitor),
             ..Default::default()
         });
         cx.notify();
@@ -102,14 +137,6 @@ impl ControlWindowView {
                 panel.error = crate::audio_preferences::save(settings)
                     .err()
                     .map(|e| format!("Output active, but settings could not be saved ({e})"));
-                // Re-read the measured callback size after the first block, even when idle.
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(200))
-                        .await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
             }
             Err(err) => panel.error = Some(format!("Could not switch output. {err}")),
         }
@@ -119,17 +146,13 @@ impl ControlWindowView {
     pub(super) fn render_audio(&self, panel: &AudioPanel, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let active = ctrl.audio_settings();
-        let t = ctrl.telemetry();
-        let current = if active.is_some() {
-            format!(
-                "{}   ·   {} Hz   ·   {} frames measured   ·   {:.1} ms estimated output latency",
-                ctrl.audio_device_name(),
-                t.sample_rate,
-                t.buffer_frames,
-                t.total_output_latency_us() as f64 / 1000.
-            )
-        } else {
-            ctrl.audio_device_name().to_owned()
+        let current = match active.as_ref() {
+            Some(settings) => {
+                output_readout(settings, ctrl.telemetry(), ctrl.driver_latency_known())
+            }
+            None => div()
+                .text_color(rgb(ACCENT_AMBER))
+                .child(ctrl.audio_device_name().to_owned()),
         };
         let mut card = div()
             .flex()
@@ -168,7 +191,7 @@ impl ControlWindowView {
                     .rounded_md()
                     .p_3()
                     .text_sm()
-                    .text_color(rgb(ACCENT_GREEN))
+                    .text_color(rgb(TEXT_PRIMARY))
                     .child(current),
             )
             .child(
@@ -353,6 +376,67 @@ impl ControlWindowView {
     }
 }
 
+pub(super) fn estimated_latency(t: AudioTelemetrySnapshot, driver_known: bool) -> String {
+    if t.has_measured_buffer && t.sample_rate != 0 && driver_known {
+        format!("{:.1} ms", t.total_output_latency_us() as f64 / 1000.)
+    } else {
+        "Unknown".into()
+    }
+}
+
+fn buffer_readout(requested: u32, t: AudioTelemetrySnapshot) -> String {
+    let request = if requested == 0 {
+        "Auto".into()
+    } else {
+        requested.to_string()
+    };
+    let measured = if t.has_measured_buffer {
+        t.buffer_frames.to_string()
+    } else {
+        "Unknown".into()
+    };
+    format!("Buffer (frames)   {request} requested   ·   {measured} measured")
+}
+
+fn output_readout(settings: &OutputSettings, t: AudioTelemetrySnapshot, driver_known: bool) -> Div {
+    let estimate = estimated_latency(t, driver_known);
+    let frames = |n: u32, known: bool| {
+        if known {
+            n.to_string()
+        } else {
+            "Unknown".into()
+        }
+    };
+    let driver = frames(t.driver_out_latency_frames, driver_known);
+    let instrument = frames(t.instrument_pdc_samples, t.has_measured_buffer);
+    let fx = frames(
+        t.raw_pdc_samples.saturating_sub(t.instrument_pdc_samples),
+        t.has_measured_buffer,
+    );
+    let bypass = if t.has_measured_buffer && t.raw_pdc_samples > t.effective_pdc_samples {
+        " (bypassed)"
+    } else {
+        ""
+    };
+    let count = |label, value| {
+        div()
+            .text_color(rgb(if value > 0 { ACCENT_AMBER } else { TEXT_MUTED }))
+            .child(format!("{label}  {value}"))
+    };
+    column().gap_1()
+        .child(row().gap_3().justify_between()
+            .child(div().flex_1().min_w_0().truncate().text_color(rgb(ACCENT_GREEN))
+                .child(format!("{}   ·   {} Hz", settings.device_name, t.sample_rate)))
+            .child(format!("Estimated output   {estimate}")))
+        .child(buffer_readout(settings.buffer_frames, t))
+        .child(format!("Reported delay (frames)   Driver {driver}   ·   Instrument {instrument}   ·   FX {fx}{bypass}"))
+        .child(row().flex_wrap().gap_3().text_xs()
+            .child(label("This session"))
+            .child(count("Late callbacks", t.deadline_miss_count))
+            .child(count("Dropped MIDI events", t.event_drop_count))
+            .child(count("Stream errors", t.overflow_count)))
+}
+
 fn choices() -> Div {
     div().flex().flex_wrap().gap_2()
 }
@@ -364,6 +448,23 @@ fn label(text: &'static str) -> Div {
 mod tests {
     use super::*;
     use msk_audio::OutputMode;
+    #[test]
+    fn estimates_require_a_measured_buffer_and_known_driver_delay() {
+        let mut t = msk_audio::AudioTelemetry::new(48_000, 128).snapshot();
+        assert_eq!(estimated_latency(t, true), "Unknown");
+        assert!(buffer_readout(128, t).contains("Unknown measured"));
+        t.has_measured_buffer = true;
+        t.buffer_frames = 144;
+        assert_eq!(estimated_latency(t, false), "Unknown");
+        assert_eq!(estimated_latency(t, true), "3.0 ms");
+        assert!(buffer_readout(0, t).contains("Auto requested   ·   144 measured"));
+        t.driver_out_latency_frames = 48;
+        t.raw_pdc_samples = 2144;
+        t.instrument_pdc_samples = 96;
+        t.effective_pdc_samples = 96;
+        assert_eq!(estimated_latency(t, true), "6.0 ms");
+    }
+
     fn device(name: &str, rate: u32, buffers: Vec<u32>) -> AudioOutputDeviceInfo {
         AudioOutputDeviceInfo {
             name: name.into(),

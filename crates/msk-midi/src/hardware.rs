@@ -270,6 +270,32 @@ impl HardwareMidiInput {
         port_index: usize,
         port_id: u16,
         clock: MonotonicClock,
+        on_event: F,
+    ) -> Result<Self, MidiError>
+    where
+        F: FnMut(TimestampedMidiEvent) + Send + 'static,
+    {
+        Self::connect(port_index, None, port_id, clock, on_event)
+    }
+
+    /// Open the selected endpoint even if another device has moved into its list position.
+    pub fn connect_endpoint<F>(
+        selected: &MidiPortInfo,
+        port_id: u16,
+        clock: MonotonicClock,
+        on_event: F,
+    ) -> Result<Self, MidiError>
+    where
+        F: FnMut(TimestampedMidiEvent) + Send + 'static,
+    {
+        Self::connect(selected.index, Some(&selected.id), port_id, clock, on_event)
+    }
+
+    fn connect<F>(
+        port_index: usize,
+        endpoint: Option<&str>,
+        port_id: u16,
+        clock: MonotonicClock,
         mut on_event: F,
     ) -> Result<Self, MidiError>
     where
@@ -280,9 +306,17 @@ impl HardwareMidiInput {
         midi_in.ignore(Ignore::SysexAndTime);
 
         let ports = midi_in.ports();
-        let port = ports
-            .get(port_index)
-            .ok_or_else(|| MidiError::PortNotFound(format!("port index {port_index}")))?;
+        let port = if let Some(id) = endpoint {
+            let mut matches = ports.iter().filter(|p| p.id() == id);
+            let found = matches.next().ok_or_else(|| MidiError::PortNotFound(id.to_owned()))?;
+            if id.is_empty() || matches.next().is_some() {
+                return Err(MidiError::MidiConnect("Ambiguous MIDI endpoint".into()));
+            }
+            found
+        } else {
+            ports.get(port_index)
+                .ok_or_else(|| MidiError::PortNotFound(format!("port index {port_index}")))?
+        };
         let port_name = midi_in
             .port_name(port)
             .unwrap_or_else(|_| format!("MIDI Input #{port_index}"));
@@ -326,7 +360,7 @@ impl HardwareMidiInput {
             .iter()
             .find(|p| p.name.contains(name_substring))
             .ok_or_else(|| MidiError::PortNotFound(name_substring.to_owned()))?;
-        Self::connect_by_index_with_callback(found.index, port_id, clock, on_event)
+        Self::connect_endpoint(found, port_id, clock, on_event)
     }
 
     /// Connects to `port_index` and pushes stamped events into a wait-free SPSC `rtrb::Producer`.

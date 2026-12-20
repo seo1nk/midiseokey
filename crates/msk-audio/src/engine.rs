@@ -1128,13 +1128,16 @@ fn resolve_device_latency(
     stream_rate: u32,
 ) -> Result<OutputDeviceLatency, AudioError> {
     let mut latency = match query_output_device_latency(Some(opened_name)) {
-        Err(_) if opened_default => query_output_device_latency(None),
+        Err(AudioError::OutputDeviceNotFound { .. }) if opened_default => {
+            query_output_device_latency(None)
+        }
         other => other,
     }?;
     // CoreAudio may convert the client stream without changing the device clock.
-    if let Ok(native) = device.default_output_config() {
-        latency.info = latency_in_stream_frames(latency.info, native.sample_rate().0, stream_rate);
-    }
+    let native = device
+        .default_output_config()
+        .map_err(|err| AudioError::HardwareLatencyQuery(err.to_string()))?;
+    latency.info = latency_in_stream_frames(latency.info, native.sample_rate().0, stream_rate);
     Ok(latency)
 }
 
@@ -1204,6 +1207,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+                let started = std::time::Instant::now();
                 let Some(mut kernel) = slot.kernel.take() else {
                     data.fill(T::from_sample(0.0_f32));
                     slot.ready.store(true, Ordering::Release);
@@ -1231,6 +1235,9 @@ where
                     }
                     offset += aligned;
                 }
+                kernel
+                    .telemetry
+                    .finish_callback(n / channels, started.elapsed());
                 slot.kernel.store(Some(kernel));
             },
             err_fn,
@@ -1298,6 +1305,7 @@ mod tests {
         handle.set_live_bypass_high_pdc(true)?;
         kernel.process_stereo(&mut [0.0; 17], &mut [0.0; 17], 0);
         let snap = handle.telemetry_snapshot();
+        assert_eq!(snap.instrument_pdc_samples, 96);
         assert_eq!(snap.raw_pdc_samples, 2144);
         assert_eq!(snap.effective_pdc_samples, 96);
         assert_eq!(snap.effective_pdc_ms(), 2.0);
@@ -1551,10 +1559,12 @@ mod tests {
             123,
         )?;
         assert!(old.kernel.take().is_none());
+        assert!(!handle.telemetry_snapshot().has_measured_buffer);
         let mut kernel = second.kernel.take().ok_or(AudioError::Offline)?;
         kernel.process_stereo(&mut [0.; 256], &mut [0.; 256], 5000);
         let playing = handle.telemetry_snapshot();
         assert!(playing.is_playing && playing.song_position_us > position);
+        assert!(playing.has_measured_buffer);
         assert_eq!(playing.driver_out_latency_frames, 123);
         second.kernel.store(Some(kernel));
         let third = CallbackSlot::default();

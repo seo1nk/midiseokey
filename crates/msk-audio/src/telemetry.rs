@@ -28,10 +28,14 @@ pub struct AudioTelemetrySnapshot {
     pub callback_anchor_us: u64,
     /// Active audio stream sample rate in Hz.
     pub sample_rate: u32,
-    /// Actual audio callback buffer size in frames.
+    /// True after the first rendered block on this output, including same-rate switches.
+    pub has_measured_buffer: bool,
+    /// Callback size in frames, seeded with the request until the first block.
     pub buffer_frames: u32,
     /// OS driver + hardware output latency in frames (CoreAudio / ASIO / WASAPI).
     pub driver_out_latency_frames: u32,
+    /// Instrument latency in samples, unaffected by the live FX bypass.
+    pub instrument_pdc_samples: u32,
     /// Total un-bypassed chain PDC in samples.
     pub raw_pdc_samples: u32,
     /// Effective active chain PDC in samples (reduced when Live Low-Latency FX Bypass is ON).
@@ -46,8 +50,12 @@ pub struct AudioTelemetrySnapshot {
     pub peak_left: f32,
     /// Current right-channel linear peak amplitude (`0.0..=1.0+`).
     pub peak_right: f32,
-    /// Number of dropped MIDI events, including lower-priority events displaced by releases.
+    /// Session counters are independent of block publication so errors remain
+    /// visible even when the output device stops delivering callbacks.
+    /// Counts dropped MIDI events, including events displaced by releases.
     pub event_drop_count: u64,
+    /// Device callbacks whose processing exceeded their audio duration this session.
+    pub deadline_miss_count: u64,
     /// Stream errors and other non-MIDI overflows.
     pub overflow_count: u64,
 }
@@ -113,13 +121,14 @@ pub(crate) struct BlockTelemetry {
 #[derive(Debug)]
 pub struct AudioTelemetry {
     generation: AtomicU64,
+    deadline_miss_count: AtomicU64,
+    instrument_pdc_samples: AtomicU32,
+    has_measured_buffer: AtomicBool,
     processed_commands: AtomicU64,
     panic_generation: AtomicU64,
     anchor_frame: AtomicU64,
     anchor_song_us: AtomicU64,
     speed_bits: AtomicU64,
-    pending_overflows: AtomicU64,
-    pending_event_drops: AtomicU64,
     total_frames_processed: AtomicU64,
     song_position_us: AtomicU64,
     callback_anchor_us: AtomicU64,
@@ -143,13 +152,14 @@ impl AudioTelemetry {
     pub fn new(sample_rate: u32, buffer_frames: u32) -> Self {
         Self {
             generation: AtomicU64::new(0),
+            deadline_miss_count: AtomicU64::new(0),
+            instrument_pdc_samples: AtomicU32::new(0),
+            has_measured_buffer: AtomicBool::new(false),
             processed_commands: AtomicU64::new(0),
             panic_generation: AtomicU64::new(0),
             anchor_frame: AtomicU64::new(0),
             anchor_song_us: AtomicU64::new(0),
             speed_bits: AtomicU64::new(1.0_f64.to_bits()),
-            pending_overflows: AtomicU64::new(0),
-            pending_event_drops: AtomicU64::new(0),
             total_frames_processed: AtomicU64::new(0),
             song_position_us: AtomicU64::new(0),
             callback_anchor_us: AtomicU64::new(0),
@@ -168,7 +178,7 @@ impl AudioTelemetry {
         }
     }
 
-    /// Reads an atomic snapshot of all audio engine telemetry fields.
+    /// Reads a consistent block snapshot plus independent session counters.
     #[must_use]
     pub fn snapshot(&self) -> AudioTelemetrySnapshot {
         loop {
@@ -179,6 +189,9 @@ impl AudioTelemetry {
             }
             let snapshot = AudioTelemetrySnapshot {
                 processed_commands: self.processed_commands.load(Ordering::SeqCst),
+                deadline_miss_count: self.deadline_miss_count.load(Ordering::SeqCst),
+                instrument_pdc_samples: self.instrument_pdc_samples.load(Ordering::SeqCst),
+                has_measured_buffer: self.has_measured_buffer.load(Ordering::SeqCst),
                 panic_generation: self.panic_generation.load(Ordering::SeqCst),
                 anchor_frame: self.anchor_frame.load(Ordering::SeqCst),
                 anchor_song_us: self.anchor_song_us.load(Ordering::SeqCst),
@@ -217,6 +230,7 @@ impl AudioTelemetry {
             self.peak_right_bits.store(0, Ordering::SeqCst);
             self.publish_pdc(pdc);
         }
+        self.has_measured_buffer.store(false, Ordering::SeqCst);
         self.buffer_frames.store(buffer, Ordering::SeqCst);
         self.set_driver_out_latency_frames(latency);
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -249,16 +263,18 @@ impl AudioTelemetry {
             .store(block.callback_anchor_us, Ordering::SeqCst);
         self.buffer_frames
             .store(block.buffer_frames, Ordering::SeqCst);
+        self.has_measured_buffer
+            .store(block.buffer_frames != 0, Ordering::SeqCst);
         self.is_playing.store(block.is_playing, Ordering::SeqCst);
         self.peak_left_bits.store(block.peaks[0].to_bits(), Ordering::SeqCst);
         self.peak_right_bits.store(block.peaks[1].to_bits(), Ordering::SeqCst);
         self.publish_pdc(block.pdc);
-        self.overflow_count.store(self.pending_overflows.load(Ordering::Relaxed), Ordering::SeqCst);
-        self.event_drop_count.store(self.pending_event_drops.load(Ordering::Relaxed), Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn publish_pdc(&self, pdc: PdcStatus) {
+        self.instrument_pdc_samples
+            .store(pdc.instrument_pdc_samples, Ordering::SeqCst);
         self.raw_pdc_samples
             .store(pdc.raw_total_pdc_samples, Ordering::SeqCst);
         self.effective_pdc_samples
@@ -269,16 +285,25 @@ impl AudioTelemetry {
             .store(pdc.live_bypass_active, Ordering::SeqCst);
     }
 
+    // Once per full device buffer, including splitting and sample conversion.
+    // Compare in integer nanoseconds without rounding the period to whole milliseconds.
+    pub(crate) fn finish_callback(&self, frames: usize, elapsed: std::time::Duration) {
+        let rate = self.sample_rate.load(Ordering::Relaxed);
+        if frames != 0 && elapsed.as_nanos() * u128::from(rate) > frames as u128 * 1_000_000_000 {
+            self.deadline_miss_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn record_event_drops(&self, count: u64) {
         if count != 0 {
-            self.pending_event_drops.fetch_add(count, Ordering::Relaxed);
+            self.event_drop_count.fetch_add(count, Ordering::Relaxed);
         }
     }
 
     /// Increments the stream overflow diagnostic counter.
     #[inline]
     pub fn record_overflow(&self, count: u64) {
-        self.pending_overflows.fetch_add(count, Ordering::Relaxed);
+        self.overflow_count.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -345,6 +370,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostics_survive_a_stopped_callback() {
+        let hub = AudioTelemetry::new(48_000, 128);
+        hub.record_event_drops(3);
+        hub.record_overflow(1);
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.event_drop_count, 3);
+        assert_eq!(snapshot.overflow_count, 1);
+        assert!(!snapshot.has_measured_buffer);
+    }
+
+    #[test]
+    fn deadlines_use_the_full_callback_and_actual_rate() {
+        use std::time::Duration;
+        let hub = AudioTelemetry::new(48_000, 128);
+        assert!(!hub.snapshot().has_measured_buffer);
+        hub.finish_callback(0, Duration::from_millis(5));
+        hub.finish_callback(240, Duration::from_millis(5));
+        hub.finish_callback(512, Duration::from_millis(10));
+        assert_eq!(hub.snapshot().deadline_miss_count, 0);
+        hub.finish_callback(240, Duration::from_nanos(5_000_001));
+        hub.finish_callback(64, Duration::from_millis(2));
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.deadline_miss_count, 2);
+        assert_eq!(snapshot.overflow_count, 0);
+        assert_eq!(snapshot.event_drop_count, 0);
+    }
+
+    #[test]
     fn concurrent_readers_never_mix_pdc_peaks_and_clock_generations() {
         let hub = AudioTelemetry::new(48_000, 0);
         std::thread::scope(|scope| {
@@ -363,6 +416,7 @@ mod tests {
                         is_playing: n % 2 == 1,
                         peaks: [n as f32, -(n as f32)],
                         pdc: PdcStatus {
+                            instrument_pdc_samples: n,
                             raw_total_pdc_samples: n * 2, effective_pdc_samples: n,
                             raw_pdc_ms: 0.0, effective_pdc_ms: 0.0,
                             warning_active: n % 2 == 1, live_bypass_active: false,
@@ -373,6 +427,7 @@ mod tests {
             loop {
                 let snap = hub.snapshot();
                 let n = snap.total_frames_processed;
+                assert_eq!(u64::from(snap.instrument_pdc_samples), n);
                 assert_eq!(snap.processed_commands, n);
                 assert_eq!(snap.panic_generation, n);
                 assert_eq!(snap.song_position_us, n * 2);
@@ -414,6 +469,7 @@ mod tests {
             is_playing: true,
             peaks: [0.72, 0.68],
             pdc: PdcStatus {
+                instrument_pdc_samples: 0,
                 raw_total_pdc_samples: 2048,
                 effective_pdc_samples: 2048,
                 raw_pdc_ms: 42.67,

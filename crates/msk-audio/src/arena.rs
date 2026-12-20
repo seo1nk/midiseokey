@@ -124,6 +124,8 @@ impl RoutingPlan {
 /// Summary of chain Plugin Delay Compensation (PDC), high-PDC warning, and Live Bypass state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdcStatus {
+    /// Instrument contribution to both raw and effective PDC.
+    pub instrument_pdc_samples: u32,
     /// Sum of PDC samples across all non-user-bypassed slots in the routing plan (ignoring Live Bypass).
     pub raw_total_pdc_samples: u32,
     /// Actual active PDC samples after applying Live Low-Latency FX Bypass.
@@ -164,6 +166,7 @@ impl SlotArena {
             live_bypass_high_pdc: false,
             active_effects: 0,
             pdc_status: PdcStatus {
+                instrument_pdc_samples: 0,
                 raw_total_pdc_samples: 0,
                 effective_pdc_samples: 0,
                 raw_pdc_ms: 0.0,
@@ -389,6 +392,7 @@ impl SlotArena {
 
     fn recompute_pdc(&mut self) {
         let mut active_effects = 0_u16;
+        let mut instrument_pdc = 0_u32;
         let mut raw_pdc = 0_u32;
         let mut effective_pdc = 0_u32;
         let order_len = usize::from(self.routing.len).min(MAX_SLOTS);
@@ -400,6 +404,9 @@ impl SlotArena {
             };
             if slot.bypassed {
                 continue;
+            }
+            if slot.processor.category() == PluginCategory::Instrument {
+                instrument_pdc = instrument_pdc.saturating_add(slot.latency_samples);
             }
             raw_pdc = raw_pdc.saturating_add(slot.latency_samples);
             let bypassed_by_live = self.live_bypass_high_pdc
@@ -430,6 +437,7 @@ impl SlotArena {
 
         self.routing.total_pdc_samples = effective_pdc;
         self.pdc_status = PdcStatus {
+            instrument_pdc_samples: instrument_pdc,
             raw_total_pdc_samples: raw_pdc,
             effective_pdc_samples: effective_pdc,
             raw_pdc_ms: raw_ms,

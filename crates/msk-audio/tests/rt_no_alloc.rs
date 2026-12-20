@@ -19,6 +19,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
+#[path = "rt_no_alloc/live_load.rs"]
+mod live_load;
+
 struct CountingAlloc;
 
 thread_local! {

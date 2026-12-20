@@ -100,6 +100,8 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 Open **Audio settings…** above the sound controls. Select a device, stream sample rate and buffer size, then choose **Apply**. **Refresh** rescans the connected devices. **Back** or **Esc** closes the panel without applying pending edits.
 
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
+- The top panel shows the active output. **Estimated output** adds the measured buffer, driver latency and active instrument and effect delays. It shows **Unknown** until the first callback or if driver latency is unavailable. A bypassed FX delay is listed separately and excluded from the estimate.
+- **Late callbacks** counts blocks that took longer to render than the duration of their audio. **Dropped MIDI events** counts losses on the audio path. Check the change in these session counters while playing. See the [measurement procedure](docs/latency-measurement.md) for timing from MIDI input to analog output.
 - Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
 - The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
 
@@ -126,6 +128,13 @@ cargo test --workspace
 
 # Optional silent output switch and restart test using the default hardware device
 cargo test --locked -p msk-audio --test output_switch -- --ignored
+
+# Probe the default output silently at 48 kHz and check the WAV analyzer
+cargo test --release --locked -p msk-audio --test output_probe -- --ignored --nocapture
+python3 -B tools/test_measure_latency.py
+
+# macOS only. Verify two independent, identically named virtual CoreMIDI inputs
+cargo test --locked -p msk-midi --test virtual_inputs -- --ignored
 
 # Strict Clippy lint check (no unwrap/expect/panic/unsafe outside FFI boundaries)
 cargo clippy --workspace --all-targets -- -D warnings

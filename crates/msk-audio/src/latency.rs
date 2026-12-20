@@ -116,11 +116,10 @@ pub fn query_output_device_latency(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(OutputDeviceLatency {
-            device_id: 0,
-            device_name: device_name.unwrap_or_default().to_owned(),
-            info: HardwareLatencyInfo::default(),
-        })
+        let _ = device_name;
+        Err(AudioError::HardwareLatencyQuery(
+            "driver latency is unavailable on this platform".into(),
+        ))
     }
 }
 
@@ -311,31 +310,22 @@ mod macos {
             .collect())
     }
 
-    fn query_device(device: AudioObjectID) -> HardwareLatencyInfo {
-        let device_latency = get_u32(
-            device,
-            kAudioDevicePropertyLatency,
-            kAudioDevicePropertyScopeOutput,
-        )
-        .unwrap_or(0);
-        let safety_offset = get_u32(
-            device,
-            kAudioDevicePropertySafetyOffset,
-            kAudioDevicePropertyScopeOutput,
-        )
-        .unwrap_or(0);
-        let stream_latency = output_streams(device)
-            .first()
-            .and_then(|&stream| {
-                get_u32(
-                    stream,
-                    kAudioStreamPropertyLatency,
-                    kAudioObjectPropertyScopeGlobal,
-                )
-                .ok()
+    fn query_device(device: AudioObjectID) -> Result<HardwareLatencyInfo, AudioError> {
+        let property = |object, selector, scope| {
+            get_u32(object, selector, scope).map_err(|status| {
+                AudioError::HardwareLatencyQuery(format!(
+                    "property {selector} on {object} failed with OSStatus {status}"
+                ))
             })
-            .unwrap_or(0);
-        HardwareLatencyInfo::from_parts(device_latency, safety_offset, stream_latency)
+        };
+        let stream = output_streams(device).first().copied().ok_or_else(|| {
+            AudioError::HardwareLatencyQuery("missing CoreAudio output stream".into())
+        })?;
+        Ok(HardwareLatencyInfo::from_parts(
+            property(device, kAudioDevicePropertyLatency, kAudioDevicePropertyScopeOutput)?,
+            property(device, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyScopeOutput)?,
+            property(stream, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal)?,
+        ))
     }
 
     pub(super) fn query_output_device_latency(
@@ -359,7 +349,7 @@ mod macos {
         Ok(OutputDeviceLatency {
             device_id,
             device_name,
-            info: query_device(device_id),
+            info: query_device(device_id)?,
         })
     }
 }
@@ -413,7 +403,7 @@ mod tests {
             "{result:?}"
         );
         #[cfg(not(target_os = "macos"))]
-        assert!(result.is_ok_and(|found| found.info == HardwareLatencyInfo::default()));
+        assert!(matches!(result, Err(AudioError::HardwareLatencyQuery(_))));
     }
 
     #[cfg(target_os = "macos")]

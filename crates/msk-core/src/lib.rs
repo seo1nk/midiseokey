@@ -13,6 +13,7 @@ pub mod cc88;
 pub mod color;
 pub mod error;
 pub mod midi;
+pub mod part;
 pub mod pedal;
 pub mod piano_envelope;
 pub mod tempo;

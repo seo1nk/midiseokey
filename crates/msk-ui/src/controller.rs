@@ -28,6 +28,7 @@ use msk_audio::{
     AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot, CpalAudioStream,
     OutputSettings, PluginSlot, PreparedSmfPlayback,
 };
+use msk_core::part::{Part, ensure_keyboard};
 use msk_core::{
     CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, SmfNoteSpan,
     TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset,
@@ -328,6 +329,7 @@ pub struct AppController {
     sample_rate: u32,
 
     // Hardware MIDI & PC keyboard test input
+    keyboard_parts: Vec<Part>,
     midi_ports: Vec<MidiPortInfo>,
     selected_midi_port: Option<usize>,
     midi_input: Option<HardwareMidiInput>,
@@ -438,6 +440,7 @@ impl AppController {
             audio_device_name,
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
+            keyboard_parts: Vec::new(),
             midi_ports,
             selected_midi_port: None,
             midi_input: None,
@@ -1333,6 +1336,9 @@ impl AppController {
         port_index: usize,
         cx: &mut Context<Self>,
     ) -> Result<(), UiError> {
+        let selected = self.midi_ports.get(port_index).cloned().ok_or_else(|| {
+            msk_midi::MidiError::PortNotFound(format!("port index {port_index}"))
+        })?;
         let port = port_index as u16;
         let mut audio = self
             .audio
@@ -1350,8 +1356,8 @@ impl AppController {
             recording,
             2048,
         );
-        let input = match HardwareMidiInput::connect_by_index_with_callback(
-            port_index,
+        let input = match HardwareMidiInput::connect_endpoint(
+            &selected,
             port,
             self.clock,
             move |event| fanout.push(event),
@@ -1362,6 +1368,13 @@ impl AppController {
                 return Err(err.into());
             }
         };
+        // Use the endpoint we actually opened. Port indices can change during a scan.
+        // Keep assignments when disconnecting or switching the active keyboard.
+        ensure_keyboard(
+            &mut self.keyboard_parts,
+            input.endpoint_id(),
+            input.port_name(),
+        );
         self.status_message = format!("MIDI In connected: {}", input.port_name());
         self.midi_wake_task = Some(spawn_midi_wake_task(rx.notification(), cx));
         self.midi_input = Some(input);
@@ -1409,6 +1422,12 @@ impl AppController {
 
     pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
         self.audio.as_ref().map(|(_, stream)| stream.settings())
+    }
+
+    pub(crate) fn driver_latency_known(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|(_, output)| output.hardware_latency_error.is_none())
     }
 
     pub(crate) fn apply_audio_settings(

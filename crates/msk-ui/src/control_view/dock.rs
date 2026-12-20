@@ -172,10 +172,7 @@ impl ControlWindowView {
                         .truncate()
                         .child(ctrl.audio_device_name().to_owned()),
                 )
-                .child(format!(
-                    "{:.1} ms",
-                    t.total_output_latency_us() as f32 / 1000.
-                )),
+                .child(audio_panel::estimated_latency(t, ctrl.driver_latency_known())),
         )
     }
 

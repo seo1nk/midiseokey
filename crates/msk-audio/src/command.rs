@@ -12,6 +12,8 @@ use crate::scheduler::{PreparedAbLoop, PreparedSeek, PreparedSmfPlayback};
 pub enum AudioCommand {
     /// Switches to the new hardware input at a block boundary.
     HardwareMidi(rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
+    /// Replaces only the specified hardware input (0..16).
+    HardwareMidiAt(usize, rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
     /// Non-destructively inserts or replaces a single prepared slot (`0..MAX_SLOTS`).
     InsertSlot {
         /// Target slot index (`0..MAX_SLOTS`).

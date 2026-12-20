@@ -6,6 +6,7 @@
 mod audio_panel;
 mod dock;
 mod icons;
+mod inputs;
 mod sound;
 mod transport;
 
@@ -114,6 +115,7 @@ pub struct ControlWindowView {
     capture_edit: Option<(CaptureField, String)>,
     picking_midi: bool,
     audio_panel: Option<audio_panel::AudioPanel>,
+    assignments: Option<inputs::Assignments>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -157,6 +159,7 @@ impl ControlWindowView {
             capture_edit: None,
             picking_midi: false,
             audio_panel: None,
+            assignments: None,
             _subscriptions: vec![sub, display, activation, blur],
         }
     }
@@ -202,6 +205,10 @@ impl ControlWindowView {
             return;
         }
         let key = event.keystroke.key.to_lowercase();
+        if self.assignments.is_some() {
+            self.assignment_key(&key, cx);
+            return;
+        }
         if self.audio_panel.is_some() {
             if key == "escape" {
                 self.audio_panel = None;
@@ -288,7 +295,8 @@ impl ControlWindowView {
             return;
         }
         let shift_down =
-            event.modifiers.shift && self.capture_edit.is_none() && self.audio_panel.is_none();
+            event.modifiers.shift && self.capture_edit.is_none() && self.audio_panel.is_none()
+            && self.assignments.is_none();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
     }
@@ -560,6 +568,9 @@ impl Render for ControlWindowView {
             .flex_col()
             .relative();
 
+        if let Some(panel) = &self.assignments {
+            return root.child(self.render_assignments(panel, cx));
+        }
         if let Some(panel) = &self.audio_panel {
             return root.child(self.render_audio(panel, cx));
         }

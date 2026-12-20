@@ -8,7 +8,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 
 [Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
 
-The current app selects one hardware MIDI input at a time. The [multi-keyboard plan](docs/implementation.md#midi) covers independent keyboards, including devices that both send on channel 1. Separate monitor and broadcast mixes, WAV recording and video export are also planned.
+Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. [Per-part MIDI tracks](docs/implementation.md#midi) are planned. Separate monitor and broadcast mixes, WAV recording and video export are also planned.
 
 ## Key Features
 
@@ -73,7 +73,7 @@ The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexan
 
 The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
 
-- In **MIDI input**, use **Refresh** and **Connect** to connect a keyboard. **Next device** cycles through the remaining inputs. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
+- In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
 - In **Display**, choose a theme, color notes by velocity, track or channel, and adjust the visual response and audio/visual offset.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
 - **Record** starts a full MIDI take. **Stop recording** saves it to `./recordings/`.
@@ -94,6 +94,16 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 - Choose **Color by → Track** for separate tracks or **Channel** for multiple parts in a single track. Circles, squares and diamonds repeat in track or channel order. Overlapping parts on one pitch share the key width in separate lanes.
 - Under **Envelope**, use the arrows to select **All channels** or one MIDI channel. **Piano** uses the built-in piano's register-dependent decay and continuous damper pedal (CC64). **Organ** holds, **Strings** swells and **Bass** decays quickly.
 - These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. Live and file inputs keep separate pedal and expression histories.
+
+### Play multiple keyboards and assign pedals
+
+1. Open **MIDI input → Set up inputs…**. The app initially opens the first available input. Choose **Refresh** after connecting new devices.
+2. Select **Keyboard** for each independent keyboard, including ones that transmit on the same channel. **Apply** connects the selected inputs. Reopen the panel and play a key to identify matching device names by the **Playing** indicator.
+3. Set **Channel** to **All** or 1–16. **Low** and **High** include both endpoints. Click a note, type 0–127 and press Enter. **Split** divides a range at middle C (60) when possible. The numbered keyboard buttons reassign a part to a device.
+4. Choose **Pedal only** for a separate pedal controller. Under **Pedal to**, select one or more parts. Each part has one pedal source for sustain, sostenuto and soft pedal. Choosing a new source replaces the previous one.
+5. Choose **Apply** between takes. Changed routes release held keys and pedals. **Cancel** discards edits. **Off** removes a device's assignments. Unplugging keeps its assignments in memory. Reconnect, refresh and apply to resume. Settings last until you quit.
+
+The current limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels. External instruments may merge them. Both regular and recent recordings still use a single Format 0 track.
 
 ### Choose an audio output
 

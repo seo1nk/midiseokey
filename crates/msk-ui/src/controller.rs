@@ -28,7 +28,10 @@ use msk_audio::{
     AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot, CpalAudioStream,
     OutputSettings, PluginSlot, PreparedSmfPlayback,
 };
-use msk_core::part::{Part, ensure_keyboard};
+mod inputs;
+use inputs::LiveInput;
+use msk_core::part::ensure_keyboard;
+use msk_core::routing::InputLayout;
 use msk_core::{
     CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, SmfNoteSpan,
     TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset,
@@ -329,13 +332,11 @@ pub struct AppController {
     sample_rate: u32,
 
     // Hardware MIDI & PC keyboard test input
-    keyboard_parts: Vec<Part>,
+    pub(crate) input_layout: InputLayout,
     midi_ports: Vec<MidiPortInfo>,
-    selected_midi_port: Option<usize>,
-    midi_input: Option<HardwareMidiInput>,
-    midi_rx: Option<VisualMidiReceiver>,
+    inputs: Vec<LiveInput>,
+    input_revision: u64,
     midi_wake_task: Option<Task<()>>,
-    visual_held: HeldMidi,
     pc_held: HeldMidi,
 
     // Retrospective buffer, explicit recording, & crash-safe WAL
@@ -440,13 +441,11 @@ impl AppController {
             audio_device_name,
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
-            keyboard_parts: Vec::new(),
+            input_layout: InputLayout::default(),
             midi_ports,
-            selected_midi_port: None,
-            midi_input: None,
-            midi_rx: None,
+            inputs: Vec::new(),
+            input_revision: 0,
             midi_wake_task: None,
-            visual_held: HeldMidi::default(),
             pc_held: HeldMidi::default(),
             recorder,
             crash_recovery: None,
@@ -526,10 +525,12 @@ impl AppController {
             if let Some(path) = initial_midi_path {
                 controller.load_smf_from_path(path, cx);
             }
-            if !controller.midi_ports.is_empty()
-                && let Err(err) = controller.connect_midi_port_internal(0, cx)
-            {
-                controller.status_message = err.to_string();
+            if let Some(port) = controller.midi_ports.first() {
+                let mut layout = InputLayout::default();
+                ensure_keyboard(&mut layout.parts, &port.id, &port.name);
+                if let Err(err) = controller.apply_inputs(layout, cx) {
+                    controller.status_message = err;
+                }
             }
             cx.notify();
             controller
@@ -540,7 +541,7 @@ impl AppController {
         let owner = entity.clone();
         cx.on_app_quit(move |cx| {
             let (done, collector) = owner.update(cx, |controller, cx| {
-                controller.midi_input = None;
+                controller.inputs.clear();
                 controller.release_pc_keys(cx);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 controller.clear_vst3_editor();
@@ -743,31 +744,6 @@ impl AppController {
             self.cached_telemetry = self.telemetry();
             self.refresh_app_nap_guard();
         }
-    }
-
-    /// Consumes only the drawing branch. Audio and recording have their own receivers.
-    pub fn drain_hardware_midi_ring(&mut self) -> bool {
-        let Some(rx) = &mut self.midi_rx else {
-            return false;
-        };
-        let mut batch = std::mem::take(&mut self.hardware_scratch);
-        batch.clear();
-        let overflow = rx.drain(&mut batch);
-        let changed = overflow || !batch.is_empty();
-        if overflow {
-            self.delay_queue.clear();
-            self.live_tracker.clear();
-            self.last_pedal_target = 0.0;
-            self.visual_held = HeldMidi::default();
-            self.status_message = "MIDI drawing queue overflow".into();
-            batch.clear();
-        }
-        for ev in batch.drain(..) {
-            self.visual_held.apply(ev);
-            self.draw_live_event(ev);
-        }
-        self.hardware_scratch = batch;
-        changed
     }
 
     /// Sends PC keyboard input through its separate audio and recording endpoints.
@@ -1012,7 +988,9 @@ impl AppController {
         if !self.send_audio(cx, AudioEngineHandle::panic) {
             return;
         }
-        self.visual_held = HeldMidi::default();
+        for input in &mut self.inputs {
+            input.held = HeldMidi::default();
+        }
         self.live_tracker.clear();
         self.delay_queue.clear();
         self.pc_held = HeldMidi::default();
@@ -1260,135 +1238,11 @@ impl AppController {
     }
 
     // -------------------------------------------------------------------------
-    // Hardware MIDI Selection
-    // -------------------------------------------------------------------------
-
-    fn update_ports(&mut self, ports: Vec<MidiPortInfo>) -> Result<bool, UiError> {
-        self.midi_ports = ports;
-        if let Some(input) = &self.midi_input {
-            self.selected_midi_port = self
-                .midi_ports
-                .iter()
-                .position(|p| p.id == input.endpoint_id());
-            if self.selected_midi_port.is_none() {
-                self.disconnect_midi()?;
-                self.status_message = "Hardware MIDI disconnected".into();
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Refreshes available hardware ports, releasing a removed endpoint.
-    pub fn refresh_midi_ports(&mut self, cx: &mut Context<Self>) {
-        match list_input_ports()
-            .map_err(UiError::from)
-            .and_then(|ports| self.update_ports(ports))
-        {
-            Ok(false) => {
-                self.status_message = format!("Found {} MIDI input port(s)", self.midi_ports.len())
-            }
-            Ok(true) => {}
-            Err(err) => self.status_message = err.to_string(),
-        }
-        cx.notify();
-    }
-
-    /// Cycles to the next hardware input, disconnecting after the last port.
-    pub fn cycle_midi_port(&mut self, cx: &mut Context<Self>) {
-        let result = list_input_ports().map_err(UiError::from).and_then(|ports| {
-            self.update_ports(ports)?;
-            let next = self.selected_midi_port.map_or(0, |i| i + 1);
-            if next < self.midi_ports.len() {
-                self.connect_midi_port_internal(next, cx)
-            } else {
-                self.disconnect_midi()?;
-                self.status_message = "Hardware MIDI disconnected (use PC keys)".into();
-                Ok(())
-            }
-        });
-        if let Err(err) = result {
-            self.status_message = format!("MIDI connect error: {err}");
-        }
-        cx.notify();
-    }
-
-    fn disconnect_midi(&mut self) -> Result<(), UiError> {
-        let Some(input) = self.midi_input.take() else {
-            return Ok(());
-        };
-        let port = input.port_id();
-        // Stop the producer first. Its abandoned audio ring triggers releases
-        // at the next block boundary, even if the command queue is saturated.
-        drop(input);
-        self.midi_wake_task = None;
-        self.drain_hardware_midi_ring();
-        self.midi_rx = None;
-        self.selected_midi_port = None;
-        let now = self.clock.now_us();
-        std::mem::take(&mut self.visual_held).release(now, port, |e| self.draw_live_event(e));
-        self.recorder.disconnect(now)?;
-        Ok(())
-    }
-
-    fn connect_midi_port_internal(
-        &mut self,
-        port_index: usize,
-        cx: &mut Context<Self>,
-    ) -> Result<(), UiError> {
-        let selected = self.midi_ports.get(port_index).cloned().ok_or_else(|| {
-            msk_midi::MidiError::PortNotFound(format!("port index {port_index}"))
-        })?;
-        let port = port_index as u16;
-        let mut audio = self
-            .audio
-            .as_mut()
-            .map(|(handle, _)| handle.connect_hardware_midi())
-            .transpose()?;
-        self.disconnect_midi()?;
-        let recording = self.recorder.connect(port, self.clock.now_us())?;
-        let (mut fanout, rx) = HardwareMidiFanout::new(
-            move |event| {
-                if let Some(push) = &mut audio {
-                    push(event);
-                }
-            },
-            recording,
-            2048,
-        );
-        let input = match HardwareMidiInput::connect_endpoint(
-            &selected,
-            port,
-            self.clock,
-            move |event| fanout.push(event),
-        ) {
-            Ok(input) => input,
-            Err(err) => {
-                self.recorder.disconnect(self.clock.now_us())?;
-                return Err(err.into());
-            }
-        };
-        // Use the endpoint we actually opened. Port indices can change during a scan.
-        // Keep assignments when disconnecting or switching the active keyboard.
-        ensure_keyboard(
-            &mut self.keyboard_parts,
-            input.endpoint_id(),
-            input.port_name(),
-        );
-        self.status_message = format!("MIDI In connected: {}", input.port_name());
-        self.midi_wake_task = Some(spawn_midi_wake_task(rx.notification(), cx));
-        self.midi_input = Some(input);
-        self.midi_rx = Some(rx);
-        self.selected_midi_port = Some(port_index);
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
     // Audio output, instrument & FX rack
     // -------------------------------------------------------------------------
 
     pub(crate) fn hardware_midi_connected(&self) -> bool {
-        self.midi_input.is_some()
+        !self.inputs.is_empty()
     }
 
     pub(crate) fn sound_level(&self, level: SoundLevel) -> u8 {
@@ -1473,8 +1327,8 @@ impl AppController {
             self.audio = Some((handle, stream));
             self.reverb_enabled = true;
             // An input opened while offline had no audio destination.
-            if let Some(port) = self.selected_midi_port
-                && let Err(err) = self.connect_midi_port_internal(port, cx)
+            if !self.inputs.is_empty()
+                && let Err(err) = self.apply_inputs(self.input_layout.clone(), cx)
             {
                 warning = Some(format!("Output active. Reconnect MIDI input ({err})"));
             }
@@ -2171,18 +2025,6 @@ impl AppController {
         &self.midi_ports
     }
 
-    /// Returns the active MIDI port display name or connection status.
-    #[must_use]
-    pub fn active_midi_port_label(&self) -> String {
-        if let Some(ref input) = self.midi_input {
-            input.port_name().to_owned()
-        } else if self.midi_ports.is_empty() {
-            String::from("No device found")
-        } else {
-            String::from("Disconnected")
-        }
-    }
-
     /// Returns scanned macOS AUv2 instruments.
     #[must_use]
     pub fn available_au_instruments(&self) -> &Arc<[PluginDescriptor]> {
@@ -2300,62 +2142,28 @@ fn spawn_recording_task(
     })
 }
 
-fn spawn_midi_wake_task(ready: Arc<AtomicBool>, cx: &mut Context<AppController>) -> Task<()> {
-    cx.spawn(async move |this, cx| {
-        loop {
-            let executor = cx.background_executor().clone();
-            let signal = ready.clone();
-            cx.background_spawn(async move {
-                while !signal.load(Ordering::Acquire) {
-                    executor.timer(Duration::from_millis(4)).await;
-                }
-            })
-            .await;
-            if this
-                .update(cx, |controller, cx| {
-                    if controller.drain_hardware_midi_ring() {
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
-    })
-}
-
 fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let connected = this.update(cx, |controller, _| {
-                controller
-                    .midi_input
-                    .as_ref()
-                    .map(|p| p.endpoint_id().to_owned())
+                (!controller.inputs.is_empty()).then_some(controller.input_revision)
             });
-            let ports = if let Ok(Some(id)) = connected {
-                cx.background_spawn(async move { list_input_ports().ok().map(|ports| (id, ports)) })
+            let ports = if let Ok(Some(revision)) = connected {
+                cx.background_spawn(async move { list_input_ports().ok().map(|ports| (revision, ports)) })
                     .await
             } else {
                 None
             };
             let alive = this.update(cx, |controller, cx| {
-                if let Some((id, ports)) = ports
-                    && controller
-                        .midi_input
-                        .as_ref()
-                        .is_some_and(|p| p.endpoint_id() == id)
+                if let Some((revision, ports)) = ports
+                    && controller.input_revision == revision
+                    && ports != controller.midi_ports
                 {
-                    match controller.update_ports(ports) {
-                        Ok(true) => cx.notify(),
-                        Ok(false) => {}
-                        Err(err) => {
-                            controller.status_message = err.to_string();
-                            cx.notify();
-                        }
+                    if let Err(err) = controller.update_ports(ports, cx) {
+                        controller.status_message = err.to_string();
                     }
+                    cx.notify();
                 }
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();

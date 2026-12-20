@@ -16,6 +16,7 @@ pub mod midi;
 pub mod part;
 pub mod pedal;
 pub mod piano_envelope;
+pub mod routing;
 pub mod tempo;
 pub mod velocity;
 

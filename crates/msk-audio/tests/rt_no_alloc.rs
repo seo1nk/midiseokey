@@ -253,3 +253,60 @@ fn hardware_plays_and_checkpoints_while_visual_consumer_is_stalled()
     assert_eq!(std::fs::read_dir(dir)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn all_hardware_inputs_drain_and_retire_without_rt_allocations() -> Result<(), AudioError> {
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig {
+        command_capacity: 16,
+        ..AudioEngineConfig::default()
+    })?;
+    handle.check_hardware_capacity(16)?;
+    let mut inputs = Vec::new();
+    for channel in 0_u8..16 {
+        let mut send = handle.connect_hardware_midi_at(usize::from(channel))?;
+        send(TimestampedMidiEvent::note_on(1, channel, 60, 100, 1, 0));
+        inputs.push(send);
+    }
+    assert!(matches!(
+        handle.check_hardware_capacity(1),
+        Err(AudioError::CommandQueueFull)
+    ));
+    assert_no_rt_alloc("16 hardware receivers", || {
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 2);
+    });
+    drop(inputs);
+    let _replacement = handle.connect_hardware_midi_at(15)?;
+    assert_no_rt_alloc("hardware disconnect and replacement", || {
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
+    });
+    Ok(())
+}
+
+#[test]
+fn split_routing_and_velocity_prefix_use_no_heap_on_midi_thread() -> Result<(), String> {
+    use msk_core::{part::ensure_keyboard, routing::InputLayout};
+    let mut layout = InputLayout::default();
+    for port in ["a", "b", "c"] {
+        ensure_keyboard(&mut layout.parts, port, "Keyboard");
+    }
+    layout.parts[1].input.device_id = "a".into();
+    layout.parts[0].input.key_range = [0, 59];
+    layout.parts[1].input.key_range = [60, 127];
+    let mut router = layout.router("a")?;
+    let mut sent = 0;
+    assert_no_rt_alloc("route split keys and pedals", || {
+        for event in [
+            TimestampedMidiEvent::control_change(0, 0, 88, 82, 1, 1),
+            TimestampedMidiEvent::note_on(1, 0, 60, 100, 1, 1),
+            TimestampedMidiEvent::control_change(2, 0, 64, 127, 1, 1),
+            TimestampedMidiEvent::note_off(3, 0, 60, 50, 1, 1),
+        ] {
+            router.route(event, |e| {
+                std::hint::black_box(e);
+                sent += 1;
+            });
+        }
+    });
+    assert_eq!(sent, 5);
+    Ok(())
+}

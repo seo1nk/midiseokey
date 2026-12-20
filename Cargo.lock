@@ -3032,6 +3032,7 @@ name = "msk-ui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "crossbeam-utils",
  "dirs",
  "gpui",
  "gpui_platform",

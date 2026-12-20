@@ -1,6 +1,6 @@
 //! Single owner of the retrospective buffer, explicit takes and session journal.
-//! The callback publishes only fixed-size events. Control requests carry a
-//! producer position so a delayed worker still cuts takes at the right event.
+//! The callback publishes only fixed-size events. Control requests carry all
+//! producer positions so a delayed worker still cuts takes at the right event.
 
 mod export;
 use crate::session::{self, Candidate, Journal};
@@ -45,7 +45,6 @@ pub enum RecordingUpdate {
 #[derive(Default)]
 struct Position {
     published: AtomicUsize,
-    requests: AtomicUsize,
     dropped: AtomicUsize,
 }
 
@@ -70,10 +69,11 @@ struct Source {
     position: Arc<Position>,
     consumed: usize,
     port: u16,
+    held: HeldMidi,
 }
 
 enum Command {
-    Attach(Option<Source>, u64),
+    Attach(usize, Option<Box<Source>>, u64),
     Pc(TimestampedMidiEvent),
     Start,
     Stop,
@@ -82,12 +82,15 @@ enum Command {
     Shutdown(u64),
 }
 
-type Request = (usize, Command);
+const INPUTS: usize = 16;
+type Boundary = [usize; INPUTS];
+type Request = (Boundary, Command);
 
 /// Non-blocking control endpoint. Dropping it without shutdown preserves the WAL.
 pub struct RecordingWorker {
     requests: mpsc::Sender<Request>,
-    position: Arc<Position>,
+    positions: [Option<Arc<Position>>; INPUTS],
+    pending: Arc<AtomicUsize>,
     count: Arc<AtomicUsize>,
     done: Receiver<()>,
 }
@@ -103,6 +106,8 @@ impl RecordingWorker {
         let (finish, done) = async_channel::bounded(1);
         let count = Arc::new(AtomicUsize::new(0));
         let exporter = Exporter::start(recordings.clone(), updates.clone())?;
+        let pending = Arc::new(AtomicUsize::new(0));
+        let worker_pending = pending.clone();
         let worker_count = count.clone();
         std::thread::Builder::new()
             .name("msk-recording".into())
@@ -110,14 +115,15 @@ impl RecordingWorker {
                 let dir = recovery
                     .or_else(|| dirs::data_local_dir().map(|p| p.join("midiseokey/recovery")));
                 let mut worker = Recorder::new(dir, recordings, updates, worker_count, exporter);
-                worker.run(rx);
+                worker.run(rx, &worker_pending);
                 drop(worker);
                 let _ = finish.try_send(());
             })?;
         Ok((
             Self {
                 requests,
-                position: Arc::default(),
+                positions: Default::default(),
+                pending,
                 count,
                 done,
             },
@@ -128,8 +134,11 @@ impl RecordingWorker {
     fn send(&self, command: Command) -> Result<(), MidiError> {
         // Reserve the boundary before reading the hardware cursor. Otherwise
         // a preemption between load and send can let the worker drain past it.
-        self.position.requests.fetch_add(1, Ordering::SeqCst);
-        let boundary = self.position.published.load(Ordering::SeqCst);
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let boundary = self
+            .positions
+            .each_ref()
+            .map(|p| p.as_ref().map_or(0, |p| p.published.load(Ordering::SeqCst)));
         self.requests
             .send((boundary, command))
             .map_err(|_| MidiError::RecorderOffline)
@@ -137,25 +146,48 @@ impl RecordingWorker {
 
     /// Installs a fresh hardware input after the previous callback has stopped.
     pub fn connect(&mut self, port: u16, now: u64) -> Result<RecordingInput, MidiError> {
+        self.connect_at(0, port, now)
+    }
+
+    /// Replaces one stopped hardware callback in slots 0 through 15.
+    pub fn connect_at(
+        &mut self,
+        slot: usize,
+        port: u16,
+        now: u64,
+    ) -> Result<RecordingInput, MidiError> {
+        if slot >= INPUTS {
+            return Err(MidiError::PortNotFound(format!("recording slot {slot}")));
+        }
         let (tx, rx) = RingBuffer::new(16384);
         let position = Arc::new(Position::default());
         self.send(Command::Attach(
-            Some(Source {
+            slot,
+            Some(Box::new(Source {
+                held: HeldMidi::default(),
                 rx,
                 position: position.clone(),
                 consumed: 0,
                 port,
-            }),
+            })),
             now,
         ))?;
-        self.position = position.clone();
+        self.positions[slot] = Some(position.clone());
         Ok(RecordingInput { tx, position })
     }
 
     /// Drains the stopped input and closes held notes and pedals.
     pub fn disconnect(&mut self, now: u64) -> Result<(), MidiError> {
-        self.send(Command::Attach(None, now))?;
-        self.position = Arc::default();
+        self.disconnect_at(0, now)
+    }
+
+    /// Drains and releases only the specified hardware slot (0 through 15).
+    pub fn disconnect_at(&mut self, slot: usize, now: u64) -> Result<(), MidiError> {
+        if slot >= INPUTS {
+            return Err(MidiError::PortNotFound(format!("recording slot {slot}")));
+        }
+        self.send(Command::Attach(slot, None, now))?;
+        self.positions[slot] = None;
         Ok(())
     }
 
@@ -215,8 +247,7 @@ struct Recorder {
     recordings: PathBuf,
     updates: Sender<RecordingUpdate>,
     count: Arc<AtomicUsize>,
-    source: Option<Source>,
-    held: HeldMidi,
+    sources: [Option<Box<Source>>; INPUTS],
     retrospective: RetrospectiveMidiBuffer,
     explicit: Option<Take>,
     exporter: Option<Exporter>,
@@ -238,8 +269,7 @@ impl Recorder {
             recordings,
             updates,
             count,
-            source: None,
-            held: HeldMidi::default(),
+            sources: Default::default(),
             retrospective: RetrospectiveMidiBuffer::new(),
             explicit: None,
             journal: Journal::default(),
@@ -280,7 +310,7 @@ impl Recorder {
         self.journal.checkpoint(dir)
     }
 
-    fn run(&mut self, rx: mpsc::Receiver<Request>) {
+    fn run(&mut self, rx: mpsc::Receiver<Request>, pending: &AtomicUsize) {
         let mut next = Instant::now();
         loop {
             if Instant::now() >= next {
@@ -290,9 +320,9 @@ impl Recorder {
                 next = Instant::now() + Duration::from_secs(1);
             }
             let mut wait = next.saturating_duration_since(Instant::now());
-            if let Some(source) = &self.source {
-                let published = source.position.published.load(Ordering::SeqCst);
-                if source.position.requests.load(Ordering::SeqCst) == 0 {
+            if self.sources.iter().any(Option::is_some) {
+                let published = self.boundary();
+                if pending.load(Ordering::SeqCst) == 0 {
                     self.drain(published);
                 }
                 wait = wait.min(Duration::from_millis(4));
@@ -302,9 +332,7 @@ impl Recorder {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // Unclean exit: retain the journal for the next launch.
-                    if let Some(source) = &self.source {
-                        self.drain(source.position.published.load(Ordering::Acquire));
-                    }
+                    self.drain(self.boundary());
                     if let Err(err) = self.checkpoint() {
                         self.status(format!("Last WAL checkpoint failed: {err}"));
                     }
@@ -312,12 +340,12 @@ impl Recorder {
                     break;
                 }
             };
-            if let Some(source) = &self.source {
-                source.position.requests.fetch_sub(1, Ordering::SeqCst);
-            }
+            pending.fetch_sub(1, Ordering::SeqCst);
             self.drain(request.0);
             if let Command::Shutdown(now) = request.1 {
-                self.release(now);
+                for slot in 0..INPUTS {
+                    self.release(slot, now);
+                }
                 if let Err(err) = self.finish() {
                     self.status(format!("Recording shutdown failed: {err}"));
                 }
@@ -329,26 +357,50 @@ impl Recorder {
         }
     }
 
-    fn drain(&mut self, boundary: usize) {
-        let Some(mut source) = self.source.take() else {
-            return;
-        };
-        while source.consumed < boundary {
-            let Ok(event) = source.rx.pop() else { break };
-            source.consumed += 1;
-            self.held.apply(event);
-            self.capture(event);
-        }
-        let lost = source.position.dropped.swap(0, Ordering::Relaxed);
-        if lost != 0 {
-            self.status(format!("Recording input overflow: {lost} events lost"));
-        }
-        self.source = Some(source);
+    fn boundary(&self) -> Boundary {
+        self.sources.each_ref().map(|s| {
+            s.as_ref()
+                .map_or(0, |s| s.position.published.load(Ordering::SeqCst))
+        })
     }
 
-    fn release(&mut self, now: u64) {
-        if let Some(source) = self.source.take() {
-            std::mem::take(&mut self.held).release(now, source.port, |event| self.capture(event));
+    fn drain(&mut self, boundary: Boundary) {
+        // Each producer is chronological. Break ties by slot, preserving FIFO order.
+        while let Some(slot) = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, source)| {
+                let source = source.as_ref()?;
+                if source.consumed == boundary[slot] {
+                    return None;
+                }
+                Some((source.rx.peek().ok()?.monotonic_us, slot))
+            })
+            .min()
+            .map(|(_, slot)| slot)
+        {
+            let Some(source) = &mut self.sources[slot] else {
+                break;
+            };
+            let Ok(event) = source.rx.pop() else { break };
+            source.consumed = source.consumed.wrapping_add(1);
+            source.held.apply(event);
+            self.capture(event);
+        }
+        for source in self.sources.iter().flatten() {
+            let lost = source.position.dropped.swap(0, Ordering::Relaxed);
+            if lost != 0 {
+                self.status(format!("Recording input overflow: {lost} events lost"));
+            }
+        }
+    }
+
+    fn release(&mut self, slot: usize, now: u64) {
+        if let Some(mut source) = self.sources[slot].take() {
+            source
+                .held
+                .release(now, source.port, |event| self.capture(event));
         }
     }
 
@@ -364,9 +416,9 @@ impl Recorder {
 
     fn handle(&mut self, command: Command) -> Result<(), MidiError> {
         match command {
-            Command::Attach(source, now) => {
-                self.release(now);
-                self.source = source;
+            Command::Attach(slot, source, now) => {
+                self.release(slot, now);
+                self.sources[slot] = source;
             }
             Command::Pc(event) => self.capture(event),
             Command::Start => {
@@ -447,6 +499,53 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     const ON: TimestampedMidiEvent = TimestampedMidiEvent::note_on(10, 3, 62, 100, 5, 1);
     const OFF: TimestampedMidiEvent = TimestampedMidiEvent::note_off(200_000, 3, 62, 0, 5, 1);
+
+    #[test]
+    fn reconnect_releases_only_its_slot_and_shutdown_closes_the_rest() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (mut worker, updates) =
+            RecordingWorker::start(Some(root.path().join("wal")), root.path().join("mid"))?;
+        assert!(worker.connect_at(16, 5, 0).is_err());
+        assert!(worker.disconnect_at(16, 0).is_err());
+        let mut a = worker.connect(5, 0)?;
+        let mut b = worker.connect_at(1, 6, 0)?;
+        let mut pedal = worker.connect_at(15, 7, 0)?;
+        worker.set_recording(true)?;
+        a.push(ON);
+        b.push(TimestampedMidiEvent::note_on(50_000, 4, 62, 90, 6, 1));
+        pedal.push(TimestampedMidiEvent::control_change(
+            100_000, 4, 64, 127, 7, 1,
+        ));
+        drop(a);
+        let mut replacement = worker.connect_at(0, 8, 200_000)?;
+        replacement.push(TimestampedMidiEvent::note_on(300_000, 3, 67, 80, 8, 1));
+        drop(pedal);
+        worker.disconnect_at(15, 400_000)?;
+        worker.shutdown(500_000)?;
+        worker.completion().recv_blocking()?;
+        assert_eq!(worker.event_count(), 8);
+        while let Ok(update) = updates.try_recv() {
+            if let RecordingUpdate::Saved(path) = update {
+                let take = load_smf_file(path)?;
+                let bytes: Vec<_> = take.events.iter().map(|e| e.event.bytes).collect();
+                assert_eq!(
+                    bytes,
+                    [
+                        ON.bytes,
+                        [0x94, 62, 90],
+                        [0xb4, 64, 127],
+                        OFF.bytes,
+                        [0x93, 67, 80],
+                        [0xb4, 64, 0],
+                        [0x83, 67, 0],
+                        [0x84, 62, 0]
+                    ]
+                );
+                return Ok(());
+            }
+        }
+        Err("missing explicit recording".into())
+    }
 
     fn prior_session(dir: &Path) -> Result<PathBuf, MidiError> {
         let path = dir.join("session_1000_42.wal");

@@ -8,7 +8,7 @@ use crate::error::MidiError;
 use crate::{ActiveVoiceBitset, recording::RecordingInput};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use msk_core::{
-    CC_SOSTENUTO, CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT, EVENT_FLAG_SYNTHETIC, ParsedMidiMessage,
+    CC_SOFT, CC_SOSTENUTO, CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT, EVENT_FLAG_SYNTHETIC, ParsedMidiMessage,
     TimestampedMidiEvent,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -202,7 +202,7 @@ impl VisualMidiReceiver {
 #[derive(Clone, Default)]
 pub struct HeldMidi {
     notes: ActiveVoiceBitset,
-    pedals: [[bool; 16]; 2],
+    pedals: [[bool; 16]; 3],
 }
 
 impl HeldMidi {
@@ -228,6 +228,7 @@ impl HeldMidi {
             match controller {
                 CC_SUSTAIN => self.pedals[0][channel as usize] = value != 0,
                 CC_SOSTENUTO => self.pedals[1][channel as usize] = value != 0,
+                CC_SOFT => self.pedals[2][channel as usize] = value != 0,
                 _ => {}
             }
         }
@@ -237,7 +238,7 @@ impl HeldMidi {
     pub fn release(&mut self, now: u64, port: u16, mut emit: impl FnMut(TimestampedMidiEvent)) {
         let flags = EVENT_FLAG_LIVE_INPUT | EVENT_FLAG_SYNTHETIC;
         for ch in 0..16 {
-            for (index, cc) in [CC_SUSTAIN, CC_SOSTENUTO].into_iter().enumerate() {
+            for (index, cc) in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT].into_iter().enumerate() {
                 if std::mem::take(&mut self.pedals[index][ch as usize]) {
                     emit(TimestampedMidiEvent::control_change(
                         now, ch, cc, 0, port, flags,
@@ -408,6 +409,19 @@ impl HardwareMidiInput {
 mod tests {
     use super::*;
     use msk_core::ParsedMidiMessage;
+
+    #[test]
+    fn unplug_releases_all_three_pedals_only_once() {
+        let mut held = HeldMidi::default();
+        for controller in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT] {
+            held.apply(TimestampedMidiEvent::control_change(10, 3, controller, 40, 2, 1));
+        }
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            held.release(50, 2, |event| releases.push(event.bytes));
+        }
+        assert_eq!(releases, [[0xb3, 64, 0], [0xb3, 66, 0], [0xb3, 67, 0]]);
+    }
 
     #[test]
     fn stamp_raw_midi_message_handles_short_messages_and_ignores_sysex() {

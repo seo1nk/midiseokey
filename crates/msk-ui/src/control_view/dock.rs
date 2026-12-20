@@ -179,13 +179,11 @@ impl ControlWindowView {
     fn input_panel(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         row().gap_6().child(column().gap_2().flex_1().min_w_0()
-            .child(caption("MIDI device")).child(row().gap_2()
+            .child(caption("MIDI inputs")).child(row().gap_2()
                 .child(div().min_w_0().truncate().child(ctrl.active_midi_port_label()))
-                .when(!ctrl.midi_ports().is_empty(), |d| d.child(pill_btn("cycle",if ctrl.hardware_midi_connected() {"Next device"} else {"Connect"},false,ACCENT_GOLD)
-                    .tooltip(hint("Cycle through inputs. After the last device, disconnect MIDI."))
-                    .on_click(cx.listener(|v,_,_,cx|v.controller.update(cx,AppController::cycle_midi_port)))))
-                .child(pill_btn("refresh","Refresh",false,ACCENT_GOLD)
-                    .on_click(cx.listener(|v,_,_,cx|v.controller.update(cx,AppController::refresh_midi_ports))))))
+                .child(pill_btn("assign-inputs", "Set up inputs…", true, ACCENT_GOLD)
+                    .flex_none()
+                    .on_click(cx.listener(|v,_,_,cx|v.open_assignments(cx))))))
             .child(divider().h(px(56.)))
             .child(column().gap_2().child(caption("Computer keyboard"))
                 .child(row().gap_3().child("Z–M   C3–B3      Q–P   C4–E5      Shift   Sustain")

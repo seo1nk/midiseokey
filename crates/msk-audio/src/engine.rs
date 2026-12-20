@@ -148,13 +148,32 @@ impl AudioEngineHandle {
         )
     }
 
+    /// Checks whether the command queue can accept a batch of input replacements.
+    pub fn check_hardware_capacity(&self, count: usize) -> Result<(), AudioError> {
+        self.ensure_connected()?;
+        if self.command_tx.slots() < count {
+            return Err(AudioError::CommandQueueFull);
+        }
+        Ok(())
+    }
+
     /// Installs a fresh hardware ring and returns its sole producer for midir.
     /// Dropping the producer releases its notes even if the command FIFO is full.
     pub fn connect_hardware_midi(
         &mut self,
     ) -> Result<impl FnMut(TimestampedMidiEvent) + Send + use<>, AudioError> {
+        self.connect_hardware_midi_at(0)
+    }
+
+    /// Replaces one of 16 independent hardware inputs at the next block boundary.
+    /// Dropping the producer drains pending events before releasing its keys and pedals.
+    pub fn connect_hardware_midi_at(
+        &mut self,
+        slot: usize,
+    ) -> Result<impl FnMut(TimestampedMidiEvent) + Send + use<>, AudioError> {
+        validate_input(slot)?;
         let (mut tx, rx) = RingBuffer::new(self.hardware_capacity);
-        self.send_command(AudioCommand::HardwareMidi(rx))?;
+        self.send_command(AudioCommand::HardwareMidiAt(slot, rx))?;
         let generation = self.panic_generation.clone();
         let telemetry = self.telemetry.clone();
         Ok(move |event| {
@@ -174,6 +193,9 @@ impl AudioEngineHandle {
     /// Sends a raw [`AudioCommand`] over the lock-free SPSC command ring.
     pub fn send_command(&mut self, cmd: AudioCommand) -> Result<(), AudioError> {
         self.ensure_connected()?;
+        if let AudioCommand::HardwareMidiAt(slot, _) = &cmd {
+            validate_input(*slot)?;
+        }
         if matches!(cmd, AudioCommand::Panic) {
             // The generation is also the pending request. It cannot be blocked by either FIFO.
             self.panic_generation.fetch_add(1, Ordering::Release);
@@ -351,6 +373,116 @@ fn drain_garbage(rx: &mut Consumer<AudioGarbage>) -> usize {
     count
 }
 
+const HARDWARE_INPUTS: usize = 16;
+
+fn validate_input(slot: usize) -> Result<(), AudioError> {
+    if slot >= HARDWARE_INPUTS {
+        return Err(AudioError::SlotOutOfRange {
+            slot_id: slot,
+            max_slots: HARDWARE_INPUTS,
+        });
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct HardwareInput {
+    rx: Option<Consumer<(u64, TimestampedMidiEvent)>>,
+    held: HeldMidi,
+    port: Option<u16>,
+    switched: bool,
+}
+
+impl HardwareInput {
+    fn reset(&mut self) {
+        self.held = HeldMidi::default();
+        self.port = None;
+    }
+
+    fn replace(&mut self, rx: Consumer<(u64, TimestampedMidiEvent)>) -> Option<AudioGarbage> {
+        self.switched = true;
+        self.rx.replace(rx).map(AudioGarbage::HardwareMidi)
+    }
+
+    fn pop_current(
+        &mut self,
+        generation: u64,
+        remaining: &mut usize,
+    ) -> Option<TimestampedMidiEvent> {
+        let rx = self.rx.as_mut()?;
+        while *remaining > 0 {
+            if rx.peek().ok()?.0 > generation {
+                // Defer both the event and disconnect until its panic generation applies.
+                return None;
+            }
+            let (epoch, event) = rx.pop().ok()?;
+            *remaining -= 1;
+            if epoch == generation {
+                self.port = Some(event.port_id);
+                self.held.apply(event);
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+fn drain_hardware(
+    inputs: &mut [HardwareInput; HARDWARE_INPUTS],
+    now: u64,
+    generation: u64,
+    mut emit: impl FnMut(TimestampedMidiEvent),
+) {
+    // Finish old routes before a new input can play the same channel and key.
+    for input in &mut *inputs {
+        if std::mem::take(&mut input.switched)
+            && let Some(port) = input.port.take()
+        {
+            input.held.release(now, port, &mut emit);
+        }
+    }
+
+    // Cache only nonempty FIFO heads. Each producer contributes at most its
+    // initial queue depth, even if it continues writing during the merge.
+    let mut heads = [(0, TimestampedMidiEvent::default(), 0); HARDWARE_INPUTS];
+    let mut count = 0;
+    for (slot, input) in inputs.iter_mut().enumerate() {
+        let Some(rx) = &input.rx else { continue };
+        let closed = rx.is_abandoned();
+        let mut remaining = rx.slots();
+        if closed {
+            while let Some(event) = input.pop_current(generation, &mut remaining) {
+                emit(event);
+            }
+            // Retire the allocation via the GC queue on replacement.
+            if remaining == 0
+                && let Some(port) = input.port.take()
+            {
+                input.held.release(now, port, &mut emit);
+            }
+        } else if let Some(event) = input.pop_current(generation, &mut remaining) {
+            heads[count] = (slot, event, remaining);
+            count += 1;
+        }
+    }
+    while count > 0 {
+        let mut next = 0;
+        for i in 1..count {
+            if (heads[i].1.monotonic_us, heads[i].0) < (heads[next].1.monotonic_us, heads[next].0) {
+                next = i;
+            }
+        }
+        let (slot, event, remaining) = &mut heads[next];
+        emit(*event);
+        if let Some(head) = inputs[*slot].pop_current(generation, remaining) {
+            *event = head;
+        } else {
+            count -= 1;
+            heads[next] = heads[count];
+        }
+    }
+}
+
 /// Real-time audio thread processing kernel.
 ///
 /// Strictly lock-free and zero-allocation inside [`Self::process_stereo`] and
@@ -362,9 +494,7 @@ pub struct AudioEngineKernel {
     scheduler: SampleAccurateScheduler,
     processed_commands: u64,
     command_rx: Consumer<(u64, AudioCommand)>,
-    hw_midi_rx: Option<Consumer<(u64, TimestampedMidiEvent)>>,
-    hw_held: HeldMidi,
-    hw_port: Option<u16>,
+    hardware: [HardwareInput; HARDWARE_INPUTS],
     ui_midi_rx: Consumer<(u64, TimestampedMidiEvent)>,
     garbage_tx: Producer<AudioGarbage>,
     panic_generation: Arc<AtomicU64>,
@@ -435,41 +565,25 @@ impl AudioEngineKernel {
         let live_events = self.ui_midi_rx.slots();
         let generation = self.panic_generation.load(Ordering::Acquire);
         if generation != self.applied_generation {
-            self.hw_held = HeldMidi::default();
-            self.hw_port = None;
+            for input in &mut self.hardware {
+                input.reset();
+            }
             self.scheduler.reset_panic();
             self.arena.reset_all();
             self.applied_generation = generation;
         }
-        let switched = self.drain_commands(commands);
+        self.drain_commands(commands);
 
         let velocity_curve = *self.velocity_cons.latest();
-        let disconnected = self.hw_midi_rx.as_ref().is_some_and(Consumer::is_abandoned);
-        if (switched || disconnected)
-            && let Some(port) = self.hw_port.take()
-        {
-            self.hw_held.release(callback_monotonic_us, port, |event| {
+        drain_hardware(
+            &mut self.hardware,
+            callback_monotonic_us,
+            generation,
+            |event| {
                 self.scheduler
                     .push_live_event(event, &velocity_curve, &mut self.event_scratch);
-            });
-        }
-        if !disconnected && let Some(rx) = &mut self.hw_midi_rx {
-            // The receiver may have changed during command processing. Leave
-            // post-panic events for the block applying their generation.
-            for _ in 0..rx.slots() {
-                if rx.peek().is_ok_and(|(epoch, _)| *epoch > generation) {
-                    break;
-                }
-                if let Ok((epoch, event)) = rx.pop()
-                    && epoch == generation
-                {
-                    self.hw_port = Some(event.port_id);
-                    self.hw_held.apply(event);
-                    self.scheduler
-                        .push_live_event(event, &velocity_curve, &mut self.event_scratch);
-                }
-            }
-        }
+            },
+        );
         for _ in 0..live_events {
             if let Ok((epoch, event)) = self.ui_midi_rx.pop()
                 && epoch == generation
@@ -624,14 +738,16 @@ impl AudioEngineKernel {
         self.interleaved_right = right;
     }
 
-    fn drain_commands(&mut self, pending: usize) -> bool {
-        let mut switched = false;
+    fn drain_commands(&mut self, pending: usize) {
         for _ in 0..pending {
             let Ok((_, next)) = self.command_rx.peek() else {
                 break;
             };
             let required = match next {
-                AudioCommand::HardwareMidi(_) => usize::from(self.hw_midi_rx.is_some()),
+                AudioCommand::HardwareMidi(_) => usize::from(self.hardware[0].rx.is_some()),
+                AudioCommand::HardwareMidiAt(slot, _) => {
+                    usize::from(self.hardware[*slot].rx.is_some())
+                }
                 AudioCommand::LoadSmf(_) => self.scheduler.load_retirements(),
                 AudioCommand::SetAbLoop(_) => self.scheduler.loop_retirements(),
                 AudioCommand::Seek(_) => 1,
@@ -656,8 +772,10 @@ impl AudioEngineKernel {
             let mut retired = [None, None];
             match cmd {
                 AudioCommand::HardwareMidi(rx) => {
-                    retired[0] = self.hw_midi_rx.replace(rx).map(AudioGarbage::HardwareMidi);
-                    switched = true;
+                    retired[0] = self.hardware[0].replace(rx);
+                }
+                AudioCommand::HardwareMidiAt(slot, rx) => {
+                    retired[0] = self.hardware[slot].replace(rx);
                 }
                 AudioCommand::InsertSlot {
                     slot_id,
@@ -731,7 +849,6 @@ impl AudioEngineKernel {
             }
             reservation.fill_from_iter(retired.into_iter().flatten());
         }
-        switched
     }
 }
 
@@ -780,9 +897,7 @@ pub fn create_audio_engine(
         processed_commands: 0,
         command_rx,
         ui_midi_rx,
-        hw_midi_rx: None,
-        hw_held: HeldMidi::default(),
-        hw_port: None,
+        hardware: std::array::from_fn(|_| HardwareInput::default()),
         garbage_tx,
         panic_generation,
         applied_generation: 0,
@@ -874,8 +989,9 @@ impl CallbackSlot {
             kernel.arena = arena;
             kernel.sample_rate = config.sample_rate;
             kernel.scheduler.reset_panic();
-            kernel.hw_held = HeldMidi::default();
-            kernel.hw_port = None;
+            for input in &mut kernel.hardware {
+                input.reset();
+            }
             kernel.total_frames_processed = 0;
         }
         kernel.clock_dll.reset();
@@ -1313,6 +1429,66 @@ mod tests {
     }
 
     #[test]
+    fn hardware_merges_pedal_and_keys_by_time_then_slot_then_fifo() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let mut keys = handle.connect_hardware_midi_at(1)?;
+        let mut pedal = handle.connect_hardware_midi_at(15)?;
+        keys(TimestampedMidiEvent::note_on(2, 0, 60, 100, 1, 0));
+        keys(TimestampedMidiEvent::note_on(2, 0, 62, 100, 1, 0));
+        pedal(TimestampedMidiEvent::control_change(1, 0, 66, 127, 2, 0));
+        pedal(TimestampedMidiEvent::control_change(2, 0, 66, 0, 2, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
+        let events = &kernel.event_scratch;
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[0],
+            SampleAccurateEvent::control_change(0, 0, 66, 127)
+        );
+        assert!(matches!(
+            events[1].kind,
+            msk_plugin::PluginEventKind::NoteOn { pitch: 60, .. }
+        ));
+        assert!(matches!(
+            events[2].kind,
+            msk_plugin::PluginEventKind::NoteOn { pitch: 62, .. }
+        ));
+        assert_eq!(events[3], SampleAccurateEvent::control_change(0, 0, 66, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_slots_release_independently_and_drain_on_disconnect() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        assert!(matches!(
+            handle.connect_hardware_midi_at(16),
+            Err(AudioError::SlotOutOfRange { .. })
+        ));
+        let mut first = handle.connect_hardware_midi()?;
+        let mut other = handle.connect_hardware_midi_at(15)?;
+        let mut pedal = handle.connect_hardware_midi_at(2)?;
+        first(TimestampedMidiEvent::note_on(1, 0, 60, 100, 1, 0));
+        other(TimestampedMidiEvent::note_on(1, 1, 60, 100, 2, 0));
+        pedal(TimestampedMidiEvent::control_change(1, 1, 64, 127, 3, 0));
+        drop(pedal);
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 2);
+        assert_eq!(kernel.scheduler.live_active_voices().active_count(), 2);
+        assert!(kernel.event_scratch.windows(2).any(|pair| pair
+            == [
+                SampleAccurateEvent::control_change(0, 1, 64, 127),
+                SampleAccurateEvent::control_change(0, 1, 64, 0),
+            ]));
+        let _replacement = handle.connect_hardware_midi_at(15)?;
+        first(TimestampedMidiEvent::note_on(3, 1, 60, 100, 1, 0));
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
+        let active = kernel.scheduler.live_active_voices();
+        assert!(active.is_active(0, 60));
+        assert!(active.is_active(1, 60));
+        assert_eq!(active.active_count(), 2);
+        assert_eq!(handle.collect_garbage(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn port_switch_releases_hardware_and_keeps_ui_and_new_generation() -> Result<(), AudioError> {
         let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
         let mut first = handle.connect_hardware_midi()?;
@@ -1394,7 +1570,7 @@ mod tests {
         ));
         kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 0);
         assert!(kernel.scheduler.is_playing());
-        assert!(kernel.hw_midi_rx.is_none());
+        assert!(kernel.hardware[0].rx.is_none());
         Ok(())
     }
 

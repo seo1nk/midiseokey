@@ -48,7 +48,10 @@ impl WindowProjection {
         surface.projector.project_with_controls(
             frame.song_notes.iter().copied().map(ProjectableNote::from),
             frame.song_time,
-            frame.live_notes.iter().copied().map(ProjectableNote::from),
+            frame.live_notes.iter()
+                .filter(|note| note.port_id == 0 || frame.visible_channels & (1 << note.channel) != 0)
+                .copied()
+                .map(ProjectableNote::from),
             frame.live_time,
             frame.pedal,
             frame.timing,
@@ -477,6 +480,7 @@ mod tests {
     {
         let config = VisualizerConfig::default();
         let live = [LiveNoteSpan {
+            port_id: 1,
             start_us: 100,
             end_us: None,
             physical_start_us: 100,
@@ -489,6 +493,7 @@ mod tests {
             config: &config,
             song_notes: &[],
             song_time: None,
+            visible_channels: u16::MAX,
             live_notes: &live,
             live_time: 500_100,
             pedal: 0.6,
@@ -502,7 +507,7 @@ mod tests {
         WindowProjection::update(&mut obs, wide, frame())?;
         WindowProjection::update(&mut control, tall, frame())?;
         assert!(control.is_some() && obs.is_some());
-        if let (Some(c), Some(o)) = (control, obs) {
+        if let (Some(c), Some(o)) = (&control, &obs) {
             assert_eq!(ptr, Some(c.scene.note_bars.as_ptr()));
             assert_eq!(c.scene.viewport, tall);
             assert_eq!(o.scene.viewport, wide);
@@ -512,6 +517,14 @@ mod tests {
                 c.scene.note_bars[0].rect.height,
                 2.0 * o.scene.note_bars[0].rect.height
             );
+        }
+        for (window, viewport) in [(&mut control, tall), (&mut obs, wide)] {
+            let mut hidden = frame();
+            hidden.visible_channels = 0;
+            WindowProjection::update(window, viewport, hidden)?;
+            assert!(window.as_ref().is_some_and(|w| w.scene.note_bars.is_empty()));
+            WindowProjection::update(window, viewport, frame())?;
+            assert!(window.as_ref().is_some_and(|w| w.scene.note_bars.len() == 1));
         }
         Ok(())
     }

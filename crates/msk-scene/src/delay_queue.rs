@@ -233,6 +233,8 @@ impl LiveVisualDelayQueue {
 /// Sustain pedal (`CC64`) NEVER extends `end_us`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveNoteSpan {
+    /// Input port. Zero is reserved for the computer keyboard.
+    pub port_id: u16,
     /// Visual onset timestamp in microseconds.
     pub start_us: u64,
     /// Visual release timestamp derived from the physical duration.
@@ -255,6 +257,8 @@ pub struct LiveNoteStateTracker {
     cc88: Cc88StateMachine,
     spans: Vec<LiveNoteSpan>,
     controls: crate::StringControls,
+    pc_pedal: u8,
+    hardware_pedals: [u8; 16],
 }
 
 impl LiveNoteStateTracker {
@@ -268,6 +272,19 @@ impl LiveNoteStateTracker {
     pub fn apply_event(&mut self, ready: impl Into<ScheduledVisualEvent>) {
         let ScheduledVisualEvent { emit_us, event } = ready.into();
         self.controls.push(emit_us, event);
+        if let ParsedMidiMessage::ControlChange {
+            channel,
+            controller: cc @ (64 | 121),
+            value,
+        } = event.parse()
+        {
+            let pedal = if cc == 121 { 0 } else { value };
+            if event.port_id == 0 {
+                self.pc_pedal = pedal;
+            } else {
+                self.hardware_pedals[usize::from(channel)] = pedal;
+            }
+        }
         match self.cc88.process_event(event) {
             ResolvedMidiEvent::NoteOn {
                 monotonic_us,
@@ -276,9 +293,10 @@ impl LiveNoteStateTracker {
                 velocity_norm,
                 ..
             } => {
-                // Close any lingering open span on the same (channel, pitch) before opening a new one.
-                self.close_oldest_open(channel, pitch, monotonic_us);
+                // Retriggering on the same input closes its previous span.
+                self.close_oldest_open(event.port_id, channel, pitch, monotonic_us);
                 self.spans.push(LiveNoteSpan {
+                    port_id: event.port_id,
                     start_us: emit_us,
                     physical_start_us: monotonic_us,
                     physical_end_us: None,
@@ -295,7 +313,7 @@ impl LiveNoteStateTracker {
                 ..
             } => {
                 // Physical key release closes the bar immediately regardless of CC64 sustain pedal!
-                self.close_oldest_open(channel, pitch, monotonic_us);
+                self.close_oldest_open(event.port_id, channel, pitch, monotonic_us);
             }
             ResolvedMidiEvent::Cc88PrefixLatched { .. } | ResolvedMidiEvent::PassThrough { .. } => {
             }
@@ -328,18 +346,31 @@ impl LiveNoteStateTracker {
         self.controls.max_pedal()
     }
 
+    /// Sustain contribution to the background from visible parts and computer keys.
+    pub fn visible_sustain(&self, channels: u16) -> u8 {
+        self.hardware_pedals
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| channels & (1 << i) != 0)
+            .fold(self.pc_pedal, |max, (_, &depth)| max.max(depth))
+    }
+
     /// Clears all tracked notes and resets `CC88` and pedal state.
     pub fn clear(&mut self) {
         self.cc88.reset();
         self.spans.clear();
         self.controls = crate::StringControls::default();
+        self.pc_pedal = 0;
+        self.hardware_pedals.fill(0);
     }
 
-    fn close_oldest_open(&mut self, channel: u8, pitch: u8, end_us: u64) {
+    fn close_oldest_open(&mut self, port_id: u16, channel: u8, pitch: u8, end_us: u64) {
         if let Some(span) = self
             .spans
             .iter_mut()
-            .find(|s| s.end_us.is_none() && s.channel == channel && s.pitch == pitch)
+            .find(|s| {
+                s.end_us.is_none() && s.port_id == port_id && s.channel == channel && s.pitch == pitch
+            })
         {
             span.physical_end_us = Some(end_us);
             let held = end_us.saturating_sub(span.physical_start_us);
@@ -351,6 +382,24 @@ impl LiveNoteStateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hiding_hardware_preserves_computer_keys_and_pedal_on_the_same_channel() {
+        let mut tracker = LiveNoteStateTracker::new();
+        for (port, pedal) in [(0, 44), (1, 127)] {
+            tracker.apply_event(TimestampedMidiEvent::note_on(0, 0, 60, 80, port, 0));
+            tracker.apply_event(TimestampedMidiEvent::control_change(1, 0, 64, pedal, port, 0));
+        }
+        tracker.apply_event(TimestampedMidiEvent::note_off(2, 0, 60, 0, 1, 0));
+        assert_eq!(tracker.spans()[0].end_us, None);
+        assert_eq!(tracker.spans()[1].end_us, Some(2));
+        assert_eq!(tracker.visible_sustain(0), 44);
+        assert_eq!(tracker.visible_sustain(1), 127);
+        tracker.apply_event(TimestampedMidiEvent::control_change(3, 0, 121, 0, 1, 0));
+        assert_eq!(tracker.visible_sustain(1), 44);
+        tracker.clear();
+        assert_eq!(tracker.visible_sustain(u16::MAX), 0);
+    }
 
     #[test]
     fn pdc_drop_preserves_twenty_ms_physical_and_visual_duration() -> Result<(), SceneError> {

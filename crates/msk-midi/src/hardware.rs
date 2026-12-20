@@ -216,6 +216,28 @@ impl HeldMidi {
         self.pedals[0][(channel & 0x0f) as usize]
     }
 
+    pub(crate) fn holds_release(&self, event: TimestampedMidiEvent) -> bool {
+        match event.parse() {
+            ParsedMidiMessage::NoteOff { channel, pitch, .. }
+            | ParsedMidiMessage::NoteOn {
+                channel,
+                pitch,
+                velocity: 0,
+            } => self.key_down(channel, pitch),
+            ParsedMidiMessage::ControlChange {
+                channel,
+                controller,
+                value: 0,
+            } => match controller {
+                CC_SUSTAIN => self.sustain_down(channel),
+                CC_SOSTENUTO => self.pedals[1][channel as usize],
+                CC_SOFT => self.pedals[2][channel as usize],
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Tracks physical keys, including velocity-zero releases and half pedals.
     pub fn apply(&mut self, event: TimestampedMidiEvent) {
         self.notes.apply_event(event);
@@ -235,9 +257,23 @@ impl HeldMidi {
     }
 
     /// Emits releases without allocating, including on the audio thread.
-    pub fn release(&mut self, now: u64, port: u16, mut emit: impl FnMut(TimestampedMidiEvent)) {
+    pub fn release(&mut self, now: u64, port: u16, emit: impl FnMut(TimestampedMidiEvent)) {
+        self.release_channels(u16::MAX, now, port, emit);
+    }
+
+    /// Releases only channels selected by the mask (bit zero is channel 1).
+    pub(crate) fn release_channels(
+        &mut self,
+        mask: u16,
+        now: u64,
+        port: u16,
+        mut emit: impl FnMut(TimestampedMidiEvent),
+    ) {
         let flags = EVENT_FLAG_LIVE_INPUT | EVENT_FLAG_SYNTHETIC;
         for ch in 0..16 {
+            if mask & (1 << ch) == 0 {
+                continue;
+            }
             for (index, cc) in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT].into_iter().enumerate() {
                 if std::mem::take(&mut self.pedals[index][ch as usize]) {
                     emit(TimestampedMidiEvent::control_change(

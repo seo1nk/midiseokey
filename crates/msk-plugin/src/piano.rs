@@ -51,6 +51,10 @@ fn piano_bank() -> Result<&'static SoundFont, PluginError> {
 struct PianoVoice {
     active: bool,
     channel: u8,
+    hardware: bool,
+    gain: [f32; 2],
+    target: [f32; 2],
+    ramp: u8,
     pitch: u8,
     age_counter: u64,
     key_held: bool,
@@ -154,8 +158,14 @@ impl PianoVoice {
             let sample = self.interpolate();
             self.filtered += tone * (sample - self.filtered);
             let signal = self.filtered * self.sustain_body_env * (1.45 / 32768.0);
-            *l += signal * self.pan_left;
-            *r += signal * self.pan_right;
+            if self.ramp > 0 {
+                for (value, target) in self.gain.iter_mut().zip(self.target) {
+                    *value += (target - *value) / f32::from(self.ramp);
+                }
+                self.ramp -= 1;
+            }
+            *l += signal * self.pan_left * self.gain[0];
+            *r += signal * self.pan_right * self.gain[1];
             self.position += step;
             if self.position >= self.loop_end {
                 self.position = self.loop_start
@@ -182,6 +192,7 @@ pub struct BuiltInPianoProcessor {
     soft_cc67: [f32; 16],
     pitch_bend_mult: [f32; 16],
     master_gain: f32,
+    hardware_mix: [[f32; 2]; 16],
 }
 
 impl Default for BuiltInPianoProcessor {
@@ -203,6 +214,7 @@ impl BuiltInPianoProcessor {
             sostenuto_cc66_down: [false; 16],
             soft_cc67: [0.0; 16],
             pitch_bend_mult: [1.0; 16],
+            hardware_mix: [[1.0; 2]; 16],
             master_gain: DEFAULT_VOLUME_PERCENT as f32 / 100.0,
         }
     }
@@ -234,17 +246,15 @@ impl BuiltInPianoProcessor {
         self.soft_cc67[(channel & 0x0F) as usize]
     }
 
-    fn allocate_voice_slot(&self, channel: u8, pitch: u8) -> usize {
+    fn allocate_voice_slot(&self, channel: u8, pitch: u8, hardware: bool) -> usize {
         // 1. Prefer reusing an inactive slot.
         if let Some(idx) = self.voices.iter().position(|v| !v.active) {
             return idx;
         }
         // 2. If the same (channel, pitch) is already ringing, steal it to avoid duplicate unison pileup.
-        if let Some(idx) = self
-            .voices
-            .iter()
-            .position(|v| v.active && v.channel == channel && v.pitch == pitch)
-        {
+        if let Some(idx) = self.voices.iter().position(|v| {
+            v.active && v.hardware == hardware && v.channel == channel && v.pitch == pitch
+        }) {
             return idx;
         }
         // 3. Steal quietest released (not physically held) voice first.
@@ -272,7 +282,7 @@ impl BuiltInPianoProcessor {
         oldest_idx
     }
 
-    fn apply_event(&mut self, kind: PluginEventKind) {
+    fn apply_event(&mut self, kind: PluginEventKind, hardware: bool) {
         match kind {
             PluginEventKind::NoteOn {
                 channel,
@@ -282,22 +292,36 @@ impl BuiltInPianoProcessor {
             } => {
                 let ch = channel & 0x0F;
                 if velocity_norm <= 0.0 {
-                    self.release_note(ch, pitch & 0x7F);
+                    self.release_note(ch, pitch & 0x7F, hardware);
                     return;
                 }
                 let Some(bank) = self.bank else { return };
                 // When striking the same string again under the sustain pedal,
                 // let the old tail recede instead of stacking identical loops.
                 for v in &mut self.voices {
-                    if v.active && !v.key_held && v.channel == ch && v.pitch == pitch & 0x7F {
+                    if v.active
+                        && !v.key_held
+                        && v.hardware == hardware
+                        && v.channel == ch
+                        && v.pitch == pitch & 0x7F
+                    {
                         v.restruck = true;
                     }
                 }
-                let slot = self.allocate_voice_slot(ch, pitch & 0x7F);
+                let slot = self.allocate_voice_slot(ch, pitch & 0x7F, hardware);
                 self.voice_age_seq = self.voice_age_seq.wrapping_add(1);
                 let soft = self.soft_cc67[ch as usize];
-                self.voices[slot].age_counter = self.voice_age_seq;
-                self.voices[slot].trigger(
+                let voice = &mut self.voices[slot];
+                voice.hardware = hardware;
+                voice.gain = if hardware {
+                    self.hardware_mix[ch as usize]
+                } else {
+                    [1.0; 2]
+                };
+                voice.target = voice.gain;
+                voice.ramp = 0;
+                voice.age_counter = self.voice_age_seq;
+                voice.trigger(
                     bank,
                     ch,
                     pitch & 0x7F,
@@ -307,7 +331,7 @@ impl BuiltInPianoProcessor {
                 );
             }
             PluginEventKind::NoteOff { channel, pitch, .. } => {
-                self.release_note(channel & 0x0F, pitch & 0x7F);
+                self.release_note(channel & 0x0F, pitch & 0x7F, hardware);
             }
             PluginEventKind::ControlChange {
                 channel,
@@ -382,9 +406,14 @@ impl BuiltInPianoProcessor {
     }
 
     #[inline]
-    fn release_note(&mut self, channel: u8, pitch: u8) {
+    fn release_note(&mut self, channel: u8, pitch: u8, hardware: bool) {
         for v in &mut self.voices {
-            if v.active && v.channel == channel && v.pitch == pitch && v.key_held {
+            if v.active
+                && v.hardware == hardware
+                && v.channel == channel
+                && v.pitch == pitch
+                && v.key_held
+            {
                 v.key_held = false;
             }
         }
@@ -406,6 +435,19 @@ impl BuiltInPianoProcessor {
 }
 
 impl RealtimeAudioProcessor for BuiltInPianoProcessor {
+    fn set_hardware_mix(&mut self, gains: &[[f32; 2]; 16]) {
+        if self.hardware_mix == *gains {
+            return;
+        }
+        self.hardware_mix = *gains;
+        for voice in &mut self.voices {
+            if voice.active && voice.hardware && voice.target != gains[voice.channel as usize] {
+                voice.target = gains[voice.channel as usize];
+                voice.ramp = 64;
+            }
+        }
+    }
+
     fn name(&self) -> &str {
         "Built-In Concert Grand Piano"
     }
@@ -445,7 +487,7 @@ impl RealtimeAudioProcessor for BuiltInPianoProcessor {
                 self.render_range(&mut left[cursor..offset], &mut right[cursor..offset]);
                 cursor = offset;
             }
-            self.apply_event(ev.kind);
+            self.apply_event(ev.kind, ev.hardware_note);
         }
         if cursor < frames {
             self.render_range(&mut left[cursor..frames], &mut right[cursor..frames]);
@@ -534,6 +576,7 @@ mod tests {
             p.reset();
             p.apply_event(
                 SampleAccurateEvent::note_on_14bit(0, 0, 60, f32::from(v) / 16383.0, v).kind,
+                false,
             );
             p.voices[0]
         };

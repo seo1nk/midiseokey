@@ -57,6 +57,7 @@ impl Vst3ParamEdit {
     #[must_use]
     pub const fn to_sample_accurate_event(self) -> SampleAccurateEvent {
         SampleAccurateEvent {
+            hardware_note: false,
             sample_offset: self.sample_offset,
             kind: PluginEventKind::ParameterChange {
                 param_id: self.param_id,

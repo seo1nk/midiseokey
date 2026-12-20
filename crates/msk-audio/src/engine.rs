@@ -92,6 +92,7 @@ pub struct AudioEngineHandle {
     garbage_rx: Option<Consumer<AudioGarbage>>,
     panic_generation: Arc<AtomicU64>,
     velocity_pub: VelocityCurvePublisher,
+    mix_pub: triple_buffer::Input<[[f32; 2]; 16]>,
     telemetry: Arc<AudioTelemetry>,
     current_smf: Option<PreparedSmfPlayback>,
 }
@@ -155,6 +156,11 @@ impl AudioEngineHandle {
             return Err(AudioError::CommandQueueFull);
         }
         Ok(())
+    }
+
+    /// Publishes the latest stereo gains without consuming command queue capacity.
+    pub fn set_hardware_mix(&mut self, gains: [[f32; 2]; 16]) {
+        self.mix_pub.write(gains);
     }
 
     /// Installs a fresh hardware ring and returns its sole producer for midir.
@@ -500,6 +506,7 @@ pub struct AudioEngineKernel {
     panic_generation: Arc<AtomicU64>,
     applied_generation: u64,
     velocity_cons: VelocityCurveConsumer,
+    mix_cons: triple_buffer::Output<[[f32; 2]; 16]>,
     telemetry: Arc<AudioTelemetry>,
     clock_dll: AudioClockDll,
     total_frames_processed: u64,
@@ -574,6 +581,7 @@ impl AudioEngineKernel {
         }
         self.drain_commands(commands);
 
+        self.arena.set_hardware_mix(self.mix_cons.read());
         let velocity_curve = *self.velocity_cons.latest();
         drain_hardware(
             &mut self.hardware,
@@ -581,7 +589,7 @@ impl AudioEngineKernel {
             generation,
             |event| {
                 self.scheduler
-                    .push_live_event(event, &velocity_curve, &mut self.event_scratch);
+                    .push_hardware_event(event, &velocity_curve, &mut self.event_scratch);
             },
         );
         for _ in 0..live_events {
@@ -869,6 +877,7 @@ pub fn create_audio_engine(
     let (command_tx, command_rx) = RingBuffer::new(config.command_capacity.max(16));
     let (ui_midi_tx, ui_midi_rx) = RingBuffer::new(config.live_midi_capacity.max(64));
     let (garbage_tx, garbage_rx) = RingBuffer::new(config.garbage_capacity.max(16));
+    let (mix_pub, mix_cons) = triple_buffer::TripleBuffer::new(&[[1.0; 2]; 16]).split();
     let (velocity_pub, velocity_cons) =
         create_velocity_curve_bridge(&VelocityCurve::from_preset(VelocityCurvePreset::Linear));
     let telemetry = Arc::new(AudioTelemetry::new(
@@ -885,6 +894,7 @@ pub fn create_audio_engine(
         garbage_rx: Some(garbage_rx),
         panic_generation: Arc::clone(&panic_generation),
         velocity_pub,
+        mix_pub,
         telemetry: Arc::clone(&telemetry),
         current_smf: None,
     };
@@ -902,6 +912,7 @@ pub fn create_audio_engine(
         panic_generation,
         applied_generation: 0,
         velocity_cons,
+        mix_cons,
         telemetry,
         clock_dll: AudioClockDll::default(),
         total_frames_processed: 0,
@@ -1429,6 +1440,40 @@ mod tests {
     }
 
     #[test]
+    fn hardware_mix_follows_held_notes_and_leaves_ui_on_same_key_audible() -> Result<(), AudioError> {
+        let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig::default())?;
+        kernel.arena.set_slot_bypass(1, true);
+        let mut keys = handle.connect_hardware_midi()?;
+        let mut gains = [[1.0; 2]; 16];
+        gains[4] = [0.0; 2];
+        handle.set_hardware_mix(gains);
+        let strike = TimestampedMidiEvent::note_on(1, 4, 60, 100, 1, 0);
+        keys(strike);
+        let mut left = [0.; 256];
+        let mut right = [0.; 256];
+        kernel.process_stereo(&mut left, &mut right, 2);
+        assert!(left.iter().chain(&right).all(|v| *v == 0.0));
+        assert!(kernel.scheduler.live_active_voices().is_active(4, 60));
+
+        gains[4] = [0.0, 1.0];
+        handle.set_hardware_mix(gains);
+        kernel.process_stereo(&mut left, &mut right, 3);
+        assert!(left.iter().all(|v| *v == 0.0));
+        assert!(right[64..].iter().any(|v| v.abs() > 1e-5));
+
+        gains[4] = [0.0; 2];
+        handle.set_hardware_mix(gains);
+        kernel.process_stereo(&mut left, &mut right, 4);
+        assert!(right[..63].iter().any(|v| v.abs() > 1e-5));
+        assert!(right[64..].iter().all(|v| *v == 0.0));
+        handle.push_live_midi(strike)?;
+        kernel.process_stereo(&mut left, &mut right, 5);
+        assert!(left.iter().any(|v| v.abs() > 1e-5));
+        assert!(right.iter().any(|v| v.abs() > 1e-5));
+        Ok(())
+    }
+
+    #[test]
     fn hardware_merges_pedal_and_keys_by_time_then_slot_then_fifo() -> Result<(), AudioError> {
         let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
         let mut keys = handle.connect_hardware_midi_at(1)?;
@@ -1513,7 +1558,10 @@ mod tests {
         assert!(
             kernel
                 .event_scratch
-                .contains(&SampleAccurateEvent::note_off(0, 4, 60, 0.0))
+                .contains(&SampleAccurateEvent {
+                    hardware_note: true,
+                    ..SampleAccurateEvent::note_off(0, 4, 60, 0.0)
+                })
         );
         assert_eq!(handle.collect_garbage(), 1);
 

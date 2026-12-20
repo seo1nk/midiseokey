@@ -274,10 +274,14 @@ fn all_hardware_inputs_drain_and_retire_without_rt_allocations() -> Result<(), A
     assert_no_rt_alloc("16 hardware receivers", || {
         kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 2);
     });
+    assert_no_rt_alloc("mix 16 held hardware notes", || {
+        handle.set_hardware_mix([[0.25, 0.0]; 16]);
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
+    });
     drop(inputs);
     let _replacement = handle.connect_hardware_midi_at(15)?;
     assert_no_rt_alloc("hardware disconnect and replacement", || {
-        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 3);
+        kernel.process_stereo(&mut [0.; 64], &mut [0.; 64], 4);
     });
     Ok(())
 }

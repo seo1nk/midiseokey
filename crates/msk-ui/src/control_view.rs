@@ -7,6 +7,8 @@ mod audio_panel;
 mod dock;
 mod icons;
 mod inputs;
+mod part_name;
+mod mixer;
 mod sound;
 mod transport;
 
@@ -107,6 +109,7 @@ pub struct ControlWindowView {
     tab: Tab,
     response_channel: Option<usize>,
     show_keys: Option<bool>,
+    part_drag: Option<mixer::PartDrag>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
     #[cfg(target_os = "macos")]
     au_page: usize,
@@ -138,6 +141,7 @@ impl ControlWindowView {
             if !window.is_window_active() {
                 view.capture_edit = None;
                 view.dragging = None;
+                view.part_drag = None;
                 view.controller.update(cx, AppController::release_pc_keys);
             }
         });
@@ -151,6 +155,7 @@ impl ControlWindowView {
             tab: Tab::Sound,
             response_channel: None,
             show_keys: None,
+            part_drag: None,
             dragging: None,
             #[cfg(target_os = "macos")]
             au_page: 0,
@@ -206,7 +211,7 @@ impl ControlWindowView {
         }
         let key = event.keystroke.key.to_lowercase();
         if self.assignments.is_some() {
-            self.assignment_key(&key, cx);
+            self.assignment_key(&key, window, cx);
             return;
         }
         if self.audio_panel.is_some() {
@@ -535,11 +540,11 @@ impl Render for ControlWindowView {
             .on_mouse_move(cx.listener(Self::drag_level))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|v, _, _, _| v.dragging = None),
+                cx.listener(|v, _, _, _| { v.dragging = None; v.part_drag = None; }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|v, _, _, _| v.dragging = None),
+                cx.listener(|v, _, _, _| { v.dragging = None; v.part_drag = None; }),
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))

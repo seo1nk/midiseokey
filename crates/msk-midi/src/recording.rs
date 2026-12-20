@@ -10,7 +10,9 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use export::{Exporter, Take};
-use msk_core::{DEFAULT_TEMPO_US_PER_QUARTER, TimestampedMidiEvent};
+use msk_core::{
+    CC_HIGH_RES_VELOCITY, DEFAULT_TEMPO_US_PER_QUARTER, ParsedMidiMessage, TimestampedMidiEvent,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::fs;
 use std::io;
@@ -70,11 +72,14 @@ struct Source {
     consumed: usize,
     port: u16,
     held: HeldMidi,
+    physical: HeldMidi,
+    prefixes: [Option<TimestampedMidiEvent>; 16],
 }
 
 enum Command {
     Attach(usize, Option<Box<Source>>, u64),
     Pc(TimestampedMidiEvent),
+    Channels(u16, u64),
     Start,
     Stop,
     Retrospective(Option<u64>),
@@ -165,6 +170,8 @@ impl RecordingWorker {
             slot,
             Some(Box::new(Source {
                 held: HeldMidi::default(),
+                physical: HeldMidi::default(),
+                prefixes: [None; 16],
                 rx,
                 position: position.clone(),
                 consumed: 0,
@@ -194,6 +201,13 @@ impl RecordingWorker {
     /// Sends a keyboard event in order with control requests.
     pub fn push_pc(&self, event: TimestampedMidiEvent) -> Result<(), MidiError> {
         self.send(Command::Pc(event))
+    }
+
+    /// Selects hardware channels (bit zero is channel 1) at the current input
+    /// boundary. Disabled channels release their keys and pedals at `now` in µs.
+    /// All channels start enabled. PC keyboard events always pass through.
+    pub fn set_recorded_channels(&self, mask: u16, now: u64) -> Result<(), MidiError> {
+        self.send(Command::Channels(mask, now))
     }
 
     /// Starts an explicit recording or stops and exports it.
@@ -247,6 +261,7 @@ struct Recorder {
     recordings: PathBuf,
     updates: Sender<RecordingUpdate>,
     count: Arc<AtomicUsize>,
+    channels: u16,
     sources: [Option<Box<Source>>; INPUTS],
     retrospective: RetrospectiveMidiBuffer,
     explicit: Option<Take>,
@@ -269,6 +284,7 @@ impl Recorder {
             recordings,
             updates,
             count,
+            channels: u16::MAX,
             sources: Default::default(),
             retrospective: RetrospectiveMidiBuffer::new(),
             explicit: None,
@@ -385,7 +401,40 @@ impl Recorder {
             };
             let Ok(event) = source.rx.pop() else { break };
             source.consumed = source.consumed.wrapping_add(1);
+            // InputRouter emits CC88 immediately before its note, with the
+            // same timestamp. Commit both at the note's capture boundary.
+            let prefix = match event.parse() {
+                ParsedMidiMessage::ControlChange {
+                    channel,
+                    controller: CC_HIGH_RES_VELOCITY,
+                    ..
+                } => {
+                    source.prefixes[usize::from(channel)] = Some(event);
+                    continue;
+                }
+                ParsedMidiMessage::NoteOn { channel, .. }
+                | ParsedMidiMessage::NoteOff { channel, .. } => source.prefixes
+                    [usize::from(channel)]
+                .take()
+                .filter(|cc| cc.monotonic_us == event.monotonic_us),
+                _ => None,
+            };
+            // Keep tracking physical keys while excluded so their eventual
+            // releases cannot cut another input's note after re-enabling.
+            let excluded_release =
+                source.physical.holds_release(event) && !source.held.holds_release(event);
+            source.physical.apply(event);
+            if excluded_release
+                || event
+                    .channel()
+                    .is_some_and(|ch| self.channels & (1 << ch) == 0)
+            {
+                continue;
+            }
             source.held.apply(event);
+            if let Some(cc) = prefix {
+                self.capture(cc);
+            }
             self.capture(event);
         }
         for source in self.sources.iter().flatten() {
@@ -421,6 +470,22 @@ impl Recorder {
                 self.sources[slot] = source;
             }
             Command::Pc(event) => self.capture(event),
+            Command::Channels(mask, now) => {
+                let disabled = self.channels & !mask;
+                self.channels = mask;
+                if disabled != 0 {
+                    for slot in 0..INPUTS {
+                        if let Some(mut source) = self.sources[slot].take() {
+                            source
+                                .held
+                                .release_channels(disabled, now, source.port, |event| {
+                                    self.capture(event)
+                                });
+                            self.sources[slot] = Some(source);
+                        }
+                    }
+                }
+            }
             Command::Start => {
                 self.explicit.get_or_insert_default();
             }
@@ -499,6 +564,78 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     const ON: TimestampedMidiEvent = TimestampedMidiEvent::note_on(10, 3, 62, 100, 5, 1);
     const OFF: TimestampedMidiEvent = TimestampedMidiEvent::note_off(200_000, 3, 62, 0, 5, 1);
+
+    #[test]
+    fn channel_changes_cut_hardware_only_in_both_exports_and_journal() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("wal");
+        let (mut worker, updates) =
+            RecordingWorker::start(Some(dir.clone()), root.path().join("mid"))?;
+        let mut input = worker.connect(5, 0)?;
+        worker.set_recording(true)?;
+        input.push(ON);
+        input.push(TimestampedMidiEvent::control_change(20, 3, 64, 127, 5, 1));
+        input.push(TimestampedMidiEvent::note_on(30, 15, 65, 90, 5, 1));
+        worker.set_recorded_channels(1 << 15, 100_000)?;
+        input.push(TimestampedMidiEvent::note_on(110_000, 3, 66, 90, 5, 1));
+        input.push(TimestampedMidiEvent::control_change(
+            120_000, 3, 1, 75, 5, 1,
+        ));
+        worker.push_pc(TimestampedMidiEvent::note_on(130_000, 3, 70, 80, 0, 1))?;
+        worker.push_pc(TimestampedMidiEvent::note_off(140_000, 3, 70, 0, 0, 1))?;
+        worker.set_recorded_channels(u16::MAX, 150_000)?;
+        input.push(TimestampedMidiEvent::control_change(
+            200_000, 3, 88, 98, 5, 1,
+        ));
+        input.push(OFF);
+        input.push(TimestampedMidiEvent::note_on(210_000, 3, 66, 0, 5, 1));
+        input.push(TimestampedMidiEvent::control_change(
+            220_000, 3, 64, 0, 5, 1,
+        ));
+        input.push(TimestampedMidiEvent::note_off(230_000, 15, 65, 0, 5, 1));
+        input.push(TimestampedMidiEvent::control_change(
+            240_000, 3, 88, 12, 5, 1,
+        ));
+        input.push(TimestampedMidiEvent::note_on(240_000, 3, 62, 80, 5, 1));
+        input.push(TimestampedMidiEvent::note_off(250_000, 3, 62, 0, 5, 1));
+        worker.set_recording(false)?;
+        worker.save_recent(260_000)?;
+        let done = worker.completion();
+        drop(worker);
+        done.recv_blocking()?;
+        let wal = recover_wal_file(fs::read_dir(dir)?.next().ok_or("missing WAL")??.path())?;
+        assert_eq!(wal.events.len(), 11);
+        assert_eq!(wal.events[3].monotonic_us, 100_000);
+        assert_eq!(wal.events[4].monotonic_us, 100_000);
+        let expected: Vec<_> = wal.events.iter().map(|e| e.bytes).collect();
+        assert_eq!(
+            expected,
+            [
+                ON.bytes,
+                [0xb3, 64, 127],
+                [0x9f, 65, 90],
+                [0xb3, 64, 0],
+                OFF.bytes,
+                [0x93, 70, 80],
+                [0x83, 70, 0],
+                [0x8f, 65, 0],
+                [0xb3, 88, 12],
+                [0x93, 62, 80],
+                OFF.bytes
+            ]
+        );
+        let mut saved = 0;
+        while let Ok(update) = updates.try_recv() {
+            if let RecordingUpdate::Saved(path) = update {
+                let take = load_smf_file(path)?;
+                let bytes: Vec<_> = take.events.iter().map(|e| e.event.bytes).collect();
+                assert_eq!(bytes, expected);
+                saved += 1;
+            }
+        }
+        assert_eq!(saved, 2);
+        Ok(())
+    }
 
     #[test]
     fn reconnect_releases_only_its_slot_and_shutdown_closes_the_rest() -> TestResult {

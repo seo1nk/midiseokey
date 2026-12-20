@@ -1,4 +1,5 @@
 //! Draft keyboard and pedal assignments. The live setup changes only on Apply.
+use super::part_name::PartName;
 use super::*;
 use msk_core::{
     part::{PartId, ensure_keyboard},
@@ -23,6 +24,7 @@ pub(super) struct Assignments {
     layout: InputLayout,
     error: Option<String>,
     editing: Option<(usize, usize, String)>,
+    renaming: Option<(usize, Entity<PartName>)>,
     _activity: gpui::Task<()>,
 }
 
@@ -78,40 +80,13 @@ fn split(layout: &mut InputLayout, index: usize) {
     } else {
         low + (high - low).div_ceil(2)
     };
-    let mut upper = layout.parts[index].clone();
-    let mut suffix = 1;
-    let id = loop {
-        let id = PartId(format!("split:{}:{suffix}", upper.input.device_id));
-        if !layout
-            .parts
-            .iter()
-            .any(|p| p.id == id || p.chain_id == id.0)
-        {
-            break id;
-        }
-        suffix += 1;
-    };
-    layout.parts[index].input.key_range[1] = cut - 1;
-    upper.input.key_range[0] = cut;
-    upper.chain_id.clone_from(&id.0);
-    upper.name = format!("{} · {}", upper.input.device_name, pitch(cut));
-    upper.pedal_targets.clear();
-    for p in &mut layout.parts {
-        if p.pedal_targets.contains(&upper.id) {
-            if p.id == upper.id {
-                upper.pedal_targets.push(id.clone());
-            } else {
-                p.pedal_targets.push(id.clone());
-            }
+    if layout.add_layer(index).is_ok() {
+        layout.parts[index].input.key_range[1] = cut - 1;
+        if let Some(upper) = layout.parts.last_mut() {
+            upper.input.key_range[0] = cut;
+            upper.name = format!("{} · {}", upper.input.device_name, pitch(cut));
         }
     }
-    for p in &mut layout.pedals {
-        if p.targets.contains(&upper.id) {
-            p.targets.push(id.clone());
-        }
-    }
-    upper.id = id;
-    layout.parts.push(upper);
 }
 
 fn toggle_target(layout: &mut InputLayout, source: Source, target: usize) {
@@ -140,7 +115,7 @@ fn step_channel(current: Option<u8>, direction: i16) -> Option<u8> {
     (n != 0).then_some(n)
 }
 
-fn pitch(n: u8) -> String {
+pub(super) fn pitch(n: u8) -> String {
     let name = [
         "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
     ][usize::from(n % 12)];
@@ -193,6 +168,7 @@ impl ControlWindowView {
             layout,
             error,
             editing: None,
+            renaming: None,
             _activity: activity,
         });
         cx.notify();
@@ -200,6 +176,11 @@ impl ControlWindowView {
 
     fn edit_assignment(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut InputLayout)) {
         if let Some(panel) = &mut self.assignments {
+            if panel.renaming.is_some() {
+                panel.error = Some("Finish editing the part name first.".into());
+                cx.notify();
+                return;
+            }
             panel.editing = None;
             let mut next = panel.layout.clone();
             edit(&mut next);
@@ -211,10 +192,57 @@ impl ControlWindowView {
         }
     }
 
-    pub(super) fn assignment_key(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn start_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_name(true, window, cx)
+            && let Some(panel) = &mut self.assignments
+        {
+            panel.editing = None;
+            panel.error = None;
+            let name = panel.layout.parts[i].name.clone();
+            let field = cx.new(|cx| PartName::new(name, window, cx));
+            panel.renaming = Some((i, field));
+            cx.notify();
+        }
+    }
+
+    fn finish_name(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = &mut self.assignments else {
+            return false;
+        };
+        let Some((i, field)) = &panel.renaming else {
+            return true;
+        };
+        if save {
+            let name = field.read(cx).value().trim();
+            if name.is_empty() {
+                panel.error = Some("Enter a part name or press Esc to cancel.".into());
+                cx.notify();
+                return false;
+            }
+            panel.layout.parts[*i].name = name.to_owned();
+        }
+        panel.renaming = None;
+        panel.error = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn assignment_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = &mut self.assignments else {
             return;
         };
+        if let Some((_, field)) = &panel.renaming {
+            if !field.read(cx).composing() && matches!(key, "escape" | "enter" | "return") {
+                self.finish_name(key != "escape", window, cx);
+            }
+            return;
+        }
         if let Some((i, edge, text)) = &mut panel.editing {
             match key {
                 "escape" => {
@@ -332,7 +360,9 @@ impl ControlWindowView {
                     .text_center()
                     .tooltip(hint("Enter a MIDI note number (0–127), then press Enter."))
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(panel) = &mut v.assignments {
+                        if let Some(panel) = &mut v.assignments
+                            && panel.renaming.is_none()
+                        {
                             panel.editing = Some((i, edge, String::new()));
                             cx.notify();
                         }
@@ -422,27 +452,25 @@ impl ControlWindowView {
                         .child("MIDI inputs"),
                 )
                 .child(
-                    pill_btn("refresh-inputs", "Refresh", false, ACCENT_CYAN).on_click(
-                        cx.listener(|v, _, _, cx| {
-                            let result = v.controller.update(cx, AppController::refresh_inputs);
-                            if let Some(panel) = &mut v.assignments {
-                                panel.error = result.err().map(|e| e.to_string());
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
                     pill_btn("cancel-inputs", "Cancel  ·  Esc", false, ACCENT_CYAN).on_click(
-                        cx.listener(|v, _, _, cx| {
+                        cx.listener(|v, _, window, cx| {
                             v.assignments = None;
+                            window.focus(&v.focus_handle, cx);
                             cx.notify();
                         }),
                     ),
                 )
                 .child(
-                    pill_btn("apply-inputs", "Apply", true, ACCENT_GREEN)
-                        .on_click(cx.listener(|v, _, _, cx| v.apply_assignments(cx))),
+                    pill_btn("apply-inputs", "Apply", true, ACCENT_GOLD)
+                        .px_4()
+                        .bg(rgb(ACCENT_GOLD))
+                        .text_color(rgb(BG_APP))
+                        .hover(|s| s.bg(rgb(0xF7CD87)))
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            if v.finish_name(true, window, cx) {
+                                v.apply_assignments(cx);
+                            }
+                        })),
                 ),
         );
         if let Some(error) = &panel.error {
@@ -459,13 +487,29 @@ impl ControlWindowView {
                 "Choose one role per device. Apply connects your selection for this session.",
             ));
         }
-        let mut devices = column().gap_2().p_3().rounded_lg().bg(rgb(BG_CARD));
+        let heading =
+            |label: &'static str| div().font_weight(gpui::FontWeight::SEMIBOLD).child(label);
+        let mut devices = column().gap_2().child(
+            row()
+                .h(px(32.))
+                .justify_between()
+                .child(heading("Devices"))
+                .child(
+                    pill_btn("refresh-inputs", "Refresh", false, ACCENT_CYAN).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            let result = v.controller.update(cx, AppController::refresh_inputs);
+                            if let Some(panel) = &mut v.assignments {
+                                panel.error = result.err().map(|e| e.to_string());
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
         if ports.is_empty() {
-            devices = devices.child(
-                row()
-                    .h(px(48.))
-                    .child("Connect a MIDI keyboard or pedal, then choose Refresh."),
-            );
+            devices = devices.child(caption(
+                "Connect a MIDI keyboard or pedal, then choose Refresh.",
+            ));
         }
         for (i, port) in ports.iter().enumerate() {
             let active = role(layout, &port.id);
@@ -475,22 +519,17 @@ impl ControlWindowView {
                 None if port.index == usize::MAX => ("Offline", ACCENT_AMBER),
                 None => ("Available", TEXT_MUTED),
             };
-            let mut line = row()
+            let info = row()
                 .gap_2()
-                .child(
-                    div()
-                        .w(px(82.))
-                        .text_xs()
-                        .text_color(rgb(color))
-                        .child(status),
-                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .child(port_name(&port.id)),
-                );
+                )
+                .child(caption(status).text_color(rgb(color)));
+            let mut line = row().gap_1();
             for (mode, label) in [
                 (Role::Off, "Off"),
                 (Role::Keyboard, "Keyboard"),
@@ -509,50 +548,117 @@ impl ControlWindowView {
                     })),
                 );
             }
-            devices = devices.child(line);
+            devices = devices.child(
+                column()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(BG_CARD))
+                    .child(info)
+                    .child(line),
+            );
         }
-        let mut body = column().gap_3().child(devices);
-        if !layout.parts.is_empty() {
+        let mut body = column().gap_2().child(
+            row()
+                .h(px(32.))
+                .gap_3()
+                .child(heading("Keyboard parts"))
+                .child(caption(
+                    "Split divides a range. A layer plays the same keys.",
+                )),
+        );
+        if layout.parts.is_empty() {
             body = body.child(
-                row().gap_3().pt_2().child("Keyboard parts")
-                    .child(caption("Click a note to type 0–127. Split creates an upper range starting at C4 when possible.")),
+                column()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(BG_CARD))
+                    .child("Choose Keyboard for a device to create a part.")
+                    .child(caption(
+                        "After applying, open Parts to adjust sound, display and MIDI recording.",
+                    )),
             );
         }
         for (i, part) in layout.parts.iter().enumerate() {
             let source = Source::Keys(i);
-            let mut title = row()
-                .gap_3()
-                .child(
-                    div()
-                        .text_color(rgb(ACCENT_GOLD))
-                        .child(format!("Part {}", i + 1)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(port_name(&part.input.device_id)),
-                );
-            if part.input.key_range[0] < part.input.key_range[1] && layout.parts.len() < 16 {
+            let mut title = row().gap_2().child(
+                div()
+                    .text_color(rgb(ACCENT_GOLD))
+                    .child(format!("Part {}", i + 1)),
+            );
+            if let Some((_, field)) = panel.renaming.as_ref().filter(|(n, _)| *n == i) {
+                title =
+                    title
+                        .child(div().min_w_0().flex_1().child(field.clone()))
+                        .child(pill_btn(("done", i), "Done", true, ACCENT_GOLD).on_click(
+                            cx.listener(|v, _, window, cx| {
+                                v.finish_name(true, window, cx);
+                            }),
+                        ))
+                        .child(
+                            pill_btn(("undo", i), "Cancel", false, ACCENT_GOLD).on_click(
+                                cx.listener(|v, _, window, cx| {
+                                    v.finish_name(false, window, cx);
+                                }),
+                            ),
+                        );
+            } else {
+                title = title
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(part.name.clone()),
+                    )
+                    .child(
+                        pill_btn(("rename", i), "Rename", false, ACCENT_GOLD).on_click(
+                            cx.listener(move |v, _, window, cx| {
+                                v.start_name(i, window, cx);
+                            }),
+                        ),
+                    );
+                if layout.parts.len() < 16 {
+                    title = title.child(
+                        pill_btn(("layer", i), "Add layer", false, ACCENT_GOLD).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                if let Some(panel) = &mut v.assignments
+                                    && panel.renaming.is_none()
+                                {
+                                    panel.editing = None;
+                                    panel.error = panel.layout.add_layer(i).err();
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    );
+                    if part.input.key_range[0] < part.input.key_range[1] {
+                        title = title.child(
+                            pill_btn(("split", i), "Split", false, ACCENT_GOLD)
+                                .tooltip(hint("Start the upper range at C4 when possible."))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.edit_assignment(cx, |l| split(l, i))
+                                })),
+                        );
+                    }
+                }
                 title = title.child(
-                    pill_btn(("split", i), "Split", false, ACCENT_GOLD).on_click(
-                        cx.listener(move |v, _, _, cx| v.edit_assignment(cx, |l| split(l, i))),
+                    pill_btn(("remove", i), "Remove", false, ACCENT_AMBER).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.edit_assignment(cx, |l| remove_part(l, i))
+                        }),
                     ),
                 );
             }
-            title = title.child(
-                pill_btn(("remove", i), "Remove", false, ACCENT_AMBER).on_click(
-                    cx.listener(move |v, _, _, cx| v.edit_assignment(cx, |l| remove_part(l, i))),
-                ),
-            );
             let mut card = column()
                 .p_3()
                 .gap_3()
                 .bg(rgb(BG_CARD))
                 .rounded_lg()
                 .child(title);
-            if ports.len() > 1 {
+            {
                 let mut choices = row().flex_wrap().gap_2().child(caption("Keyboard"));
                 for (n, port) in ports
                     .iter()
@@ -577,7 +683,8 @@ impl ControlWindowView {
                         })),
                     );
                 }
-                card = card.child(choices);
+                card =
+                    card.child(choices.child(caption(part.input.device_name.clone()).truncate()));
             }
             card = card
                 .child(
@@ -592,7 +699,7 @@ impl ControlWindowView {
             body = body.child(card);
         }
         if !layout.pedals.is_empty() {
-            body = body.child(div().pt_2().child("Separate pedals"));
+            body = body.child(heading("Separate pedals").pt_2());
         }
         for (i, pedal) in layout.pedals.iter().enumerate() {
             let source = Source::Pedal(i);
@@ -617,7 +724,15 @@ impl ControlWindowView {
         if layout.parts.len() > 1 || !layout.pedals.is_empty() {
             body=body.child(caption("Sound, display and MIDI recording use the part number as the output channel. All parts share the current instrument."));
         }
-        let frame = || column().max_w(px(820.)).w_full().px_5().py_4().text_sm();
+        let frame = || {
+            div()
+                .flex()
+                .max_w(px(1160.))
+                .w_full()
+                .px_5()
+                .py_4()
+                .text_sm()
+        };
         column()
             .size_full()
             .child(
@@ -625,15 +740,29 @@ impl ControlWindowView {
                     .flex()
                     .justify_center()
                     .bg(rgb(BG_BAR))
-                    .child(frame().child(header)),
+                    .child(frame().child(header.w_full())),
             )
             .child(
-                div()
-                    .id("inputs-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(div().flex().justify_center().child(frame().child(body))),
+                div().flex().justify_center().flex_1().min_h_0().child(
+                    frame()
+                        .gap_5()
+                        .child(
+                            div()
+                                .id("devices-scroll")
+                                .w(px(260.))
+                                .flex_none()
+                                .overflow_y_scroll()
+                                .child(devices),
+                        )
+                        .child(
+                            div()
+                                .id("inputs-scroll")
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_y_scroll()
+                                .child(body),
+                        ),
+                ),
             )
     }
 }

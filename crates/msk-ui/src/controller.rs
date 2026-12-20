@@ -29,6 +29,7 @@ use msk_audio::{
     OutputSettings, PluginSlot, PreparedSmfPlayback,
 };
 mod inputs;
+pub(crate) use inputs::PartChange;
 use inputs::LiveInput;
 use msk_core::part::ensure_keyboard;
 use msk_core::routing::InputLayout;
@@ -317,6 +318,7 @@ pub(crate) struct VisualFrame<'a> {
     pub config: &'a VisualizerConfig,
     pub song_notes: &'a [SmfNoteSpan],
     pub song_time: Option<u64>,
+    pub visible_channels: u16,
     pub live_notes: &'a [msk_scene::LiveNoteSpan],
     pub live_time: u64,
     pub pedal: f32,
@@ -681,7 +683,7 @@ impl AppController {
         let prune_cutoff = now_us.saturating_sub(span_us.max(tail_us).saturating_add(50_000));
         self.live_tracker.prune_before(prune_cutoff);
 
-        let mut cc64 = self.live_tracker.sustain_cc64();
+        let mut cc64 = self.live_tracker.visible_sustain(self.input_layout.visible_channels());
         self.visible_notes.clear();
         if self.requested_playing.is_none() {
             self.last_song_us = telemetry.song_position_us;
@@ -719,6 +721,7 @@ impl AppController {
             song_notes: &self.visible_notes,
             song_time: (self.requested_playing.is_none() && self.cached_telemetry.is_playing)
                 .then_some(self.last_song_us),
+            visible_channels: self.input_layout.visible_channels(),
             live_notes: self.live_tracker.spans(),
             live_time: self.last_frame_us,
             pedal: self.pedal_smoother.value(),

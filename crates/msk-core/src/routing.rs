@@ -39,6 +39,9 @@ impl InputLayout {
             if part.id.0.trim().is_empty() || !ids.insert(&part.id) {
                 return Err(format!("Invalid or duplicate part ID: {}", part.id.0));
             }
+            if part.volume > 100 || !(-100..=100).contains(&part.pan) {
+                return Err(format!("Invalid volume or pan for {}", part.name));
+            }
             let [low, high] = part.input.key_range;
             if low > high || high > 127 {
                 return Err(format!("Invalid key range for {}", part.name));
@@ -71,11 +74,104 @@ impl InputLayout {
         Ok(())
     }
 
+    fn preserves_channels(&self) -> bool {
+        self.parts.len() == 1 && self.pedals.is_empty()
+    }
+
+    fn output_parts(&self) -> impl Iterator<Item = Option<&Part>> {
+        let preserve = self.preserves_channels();
+        (0..16).map(move |channel| self.parts.get(if preserve { 0 } else { channel }))
+    }
+
+    /// Linear left and right gains indexed by routed MIDI channel.
+    pub fn hardware_mix(&self) -> [[f32; 2]; 16] {
+        if self.parts.is_empty() {
+            return [[1.0; 2]; 16];
+        }
+        let solo = self.parts.iter().any(|part| part.solo);
+        let mut mix = [[0.0; 2]; 16];
+        for (gain, part) in mix.iter_mut().zip(self.output_parts()) {
+            let Some(part) = part else { continue };
+            if part.muted || (solo && !part.solo) {
+                continue;
+            }
+            let volume = f32::from(part.volume) / 100.0;
+            let pan = f32::from(part.pan) / 100.0;
+            *gain = [volume * (1.0 - pan.max(0.0)), volume * (1.0 + pan.min(0.0))];
+        }
+        mix
+    }
+
+    fn channel_mask(&self, enabled: impl Fn(&Part) -> bool) -> u16 {
+        if self.parts.is_empty() {
+            return u16::MAX;
+        }
+        self.output_parts().enumerate().fold(0, |mask, (i, part)| {
+            mask | (u16::from(part.is_some_and(&enabled)) << i)
+        })
+    }
+
+    /// Routed channels shown on performance displays.
+    pub fn visible_channels(&self) -> u16 {
+        self.channel_mask(|part| part.visible)
+    }
+
+    /// Routed channels enabled for MIDI recording.
+    pub fn recorded_channels(&self) -> u16 {
+        self.channel_mask(|part| part.record_midi)
+    }
+
+    /// Append a separately editable copy and mirror incoming pedal routes.
+    pub fn add_layer(&mut self, index: usize) -> Result<(), String> {
+        if self.parts.len() >= 16 {
+            return Err("At most 16 parts are supported".into());
+        }
+        self.validate()?;
+        let source = self
+            .parts
+            .get(index)
+            .ok_or_else(|| format!("Unknown part index: {index}"))?;
+        let mut layer = source.clone();
+        let mut suffix = 2;
+        loop {
+            layer.id = PartId(format!("{}:layer:{suffix}", source.id.0));
+            layer.name = format!("{} {suffix}", source.name);
+            if !self
+                .parts
+                .iter()
+                .any(|p| p.id == layer.id || p.chain_id == layer.id.0 || p.name == layer.name)
+            {
+                break;
+            }
+            suffix += 1;
+        }
+        layer.chain_id.clone_from(&layer.id.0);
+        // Mirror the original's pedal source, never its outgoing sends to other parts.
+        let original = source.id.clone();
+        layer.pedal_targets.clear();
+        if source.pedal_targets.contains(&original) {
+            layer.pedal_targets.push(layer.id.clone());
+        }
+        let keyboard_targets = self
+            .parts
+            .iter_mut()
+            .filter(|p| p.id != original)
+            .map(|p| &mut p.pedal_targets);
+        let pedal_targets = self.pedals.iter_mut().map(|p| &mut p.targets);
+        for targets in keyboard_targets.chain(pedal_targets) {
+            if targets.contains(&original) {
+                targets.push(layer.id.clone());
+            }
+        }
+        self.parts.push(layer);
+        Ok(())
+    }
+
     /// Compile routes off the callback thread. Unassigned ports emit nothing.
     pub fn router(&self, device_id: &str) -> Result<InputRouter, String> {
         self.validate()?;
         let mut channels = Box::new([ChannelRoute::default(); 16]);
-        let preserve = self.parts.len() == 1 && self.pedals.is_empty();
+        let preserve = self.preserves_channels();
         for (ch, route) in channels.iter_mut().enumerate() {
             let matches = |id: &str, channel: Option<u8>| {
                 id == device_id && channel.is_none_or(|c| usize::from(c) == ch + 1)
@@ -193,6 +289,86 @@ impl InputRouter {
 mod tests {
     use super::*;
     use crate::part::ensure_keyboard;
+
+    #[test]
+    fn empty_and_single_part_follow_channel_preservation() -> Result<(), String> {
+        let empty = InputLayout::default();
+        assert_eq!(empty.hardware_mix(), [[1.0; 2]; 16]);
+        assert_eq!(empty.visible_channels(), u16::MAX);
+        assert_eq!(empty.recorded_channels(), u16::MAX);
+        let mut l = layout();
+        l.parts[0].volume = 50;
+        l.parts[0].pan = -50;
+        l.parts[0].visible = false;
+        assert_eq!(l.hardware_mix(), [[0.5, 0.25]; 16]);
+        assert_eq!(l.visible_channels(), 0);
+        assert_eq!(l.recorded_channels(), u16::MAX);
+        l.parts[0].pedal_targets.clear();
+        l.pedals.push(PedalInput {
+            device_id: "b".into(),
+            device_name: "Foot".into(),
+            channel: None,
+            targets: vec![l.parts[0].id.clone()],
+        });
+        assert_eq!(l.recorded_channels(), 1);
+        assert_eq!(l.hardware_mix()[1], [0.0; 2]);
+        l.add_layer(0)?;
+        assert!(l.parts.iter().all(|p| p.pedal_targets.is_empty()));
+        assert_eq!(l.pedals[0].targets[1], l.parts[1].id);
+        Ok(())
+    }
+
+    #[test]
+    fn layers_mix_independently_of_display_and_recording() -> Result<(), String> {
+        let mut l = layout();
+        l.parts[0].input.key_range = [24, 54];
+        for _ in 0..3 {
+            l.add_layer(0)?;
+        }
+        assert_eq!(l.parts[3].input, l.parts[0].input);
+        for p in &l.parts {
+            assert_eq!(p.pedal_targets, std::slice::from_ref(&p.id));
+        }
+        assert_ne!(l.parts[1].chain_id, l.parts[2].chain_id);
+        assert_ne!(l.parts[1].name, l.parts[2].name);
+        l.parts[0].pan = -100;
+        l.parts[1].pan = 100;
+        l.parts[0].visible = false;
+        l.parts[1].record_midi = false;
+        for part in &mut l.parts[..3] {
+            part.solo = true;
+        }
+        l.parts[2].muted = true;
+        assert_eq!(
+            &l.hardware_mix()[..4],
+            &[[1., 0.], [0., 1.], [0., 0.], [0., 0.]]
+        );
+        assert_eq!(l.visible_channels(), 0b1110);
+        assert_eq!(l.recorded_channels(), 0b1101);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_mix_and_layer_limits_are_rejected() -> Result<(), String> {
+        let mut l = layout();
+        assert!(l.add_layer(1).is_err());
+        l.parts[0].volume = 101;
+        assert!(l.validate().is_err());
+        l.parts[0].volume = 0;
+        for pan in [-101, 101] {
+            l.parts[0].pan = pan;
+            assert!(l.validate().is_err());
+        }
+        l.parts[0].pan = 0;
+        for _ in 1..16 {
+            l.add_layer(0)?;
+        }
+        l.validate()?;
+        let before = l.clone();
+        assert!(l.add_layer(0).is_err());
+        assert_eq!(l, before);
+        Ok(())
+    }
 
     fn layout() -> InputLayout {
         let mut layout = InputLayout::default();

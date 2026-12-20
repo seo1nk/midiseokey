@@ -335,6 +335,21 @@ impl SampleAccurateScheduler {
         }
     }
 
+    pub(crate) fn push_hardware_event(
+        &mut self,
+        event: TimestampedMidiEvent,
+        velocity_curve: &RtVelocityCurve,
+        out_events: &mut Vec<SampleAccurateEvent>,
+    ) {
+        if let Some(mut ev) = translate_midi_event(event, 0, &mut self.live_cc88, velocity_curve) {
+            ev.hardware_note = matches!(
+                ev.kind,
+                PluginEventKind::NoteOn { .. } | PluginEventKind::NoteOff { .. }
+            );
+            self.accepted.emit(Source::Live, ev, out_events);
+        }
+    }
+
     /// Advances the SMF timeline by `block_frames` at `sample_rate` Hz, emitting sample-accurate
     /// events (`0..block_frames`) into `out_events` with **zero heap allocation**.
     ///

@@ -1,8 +1,8 @@
 # midiseokey 実装チェックリスト
 
-2026-12-20 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
+2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次の実装はPART-03のPart別操作。** LAT-01・02、PART-01・02と、同時接続に必要なMIDI-01・06を実装済み。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次の実装はPART-04の設定保存・復元と機器の再割り当て。** LAT-01・02、PART-01〜03と、同時接続に必要なMIDI-01・06を実装済み。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -17,12 +17,12 @@
 
 ## 現在使える機能と確認範囲
 
-入力割り当ての実装までの確認範囲を示す。今後の変更でも次の操作を回帰テストに含める。
+Part別操作の実装までの確認範囲を示す。今後の変更でも次の操作を回帰テストに含める。
 
 | 利用場面 | 現在の確認範囲 | 残る確認・開発 |
 |---|---|---|
 | UC-2 単体録音 | Macの仮想CoreMIDI入力で2チャンネルの打鍵・離鍵・CC64を送り、通常録音と直近2分の両方を保存。再読込で6イベントが一致し、内蔵音源の出力を確認 | USB実機の遅延、長時間負荷、WAV |
-| UC-5 独立した複数のMIDIキーボード | [同名の仮想CoreMIDI入力2つ](../crates/msk-midi/tests/virtual_inputs.rs)で同音とペダルの入力元を識別。アプリで仮想鍵盤2台＋ペダル1台の同時接続を確認。鍵域分割とペダル指定を含む[入出力テスト](../crates/msk-audio/tests/part_routing.rs)で通常・直近保存を再読込 | 独立したUSB実機での演奏、障害時の分離、別トラック録音 |
+| UC-5 独立した複数のMIDIキーボード | [同名の仮想CoreMIDI入力2つ](../crates/msk-midi/tests/virtual_inputs.rs)で同音とペダルの入力元を識別。アプリで仮想鍵盤2台＋ペダル1台の同時接続を確認。鍵域分割とペダル指定を含む[入出力テスト](../crates/msk-audio/tests/part_routing.rs)で通常・直近保存を再読込。非表示・ミュートのPartだけを録音する[選択テスト](../crates/msk-audio/tests/part_mix.rs)と[16入力の発音中にゲインを変えるテスト](../crates/msk-audio/tests/rt_no_alloc.rs)も実施 | 独立したUSB実機での演奏、障害時の分離、別トラック録音 |
 | UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、トラック・チャンネル別の自動色と記号 | Partごとの上書き・保存と音源の選択 |
 | UC-4 作品出力 | MIDI保存と再生が可能 | WAVと動画の生成、完成ファイル検査 |
 | UC-1 View・配信 | Focus、ViewOnly、[Macの遮蔽・透過試験](wave4-validation.md)。Analog Lab Vはライブ入力とSMFの両方でメモリ内の発音を確認 | MonitorとMasterの分離、OBS収録を使った同期検証 |
@@ -49,7 +49,7 @@
 
 - [x] **PART-01** 永続Part ID、名前、入力条件、送り先、表示、録音対象を定義する。既定で有効なキーボード1台につき1 Partを割り当て、並べ替えてもIDと設定の対応を保つ。 [Partの定義と並べ替え・再接続テスト](../crates/msk-core/src/part.rs)
 - [x] **PART-02** 機器・チャンネル・鍵域の割り当てとペダルの送信先を編集できるようにする。独立した鍵盤A・B・Cを割り当てられる。鍵域分割や別体USBペダルも追加設定できる。 [編集画面とテスト](../crates/msk-ui/src/control_view/inputs.rs)・[ルーティングテスト](../crates/msk-core/src/routing.rs)
-- [ ] **PART-03** Partの追加・削除・名称変更、音量、パン、ミュート、ソロ、表示、録音対象を実装する。非表示やモニターミュートでも指定PartのMIDIは残る。
+- [x] **PART-03** Partの追加・削除・名称変更、内蔵ピアノの音量・パン・ミュート・ソロ、表示、MIDI録音対象を実装。非表示やミュートでも録音対象のPartは通常録音と直近保存に残る。 [Parts画面](../crates/msk-ui/src/control_view/mixer.rs)・[2入力の録音・再読込テスト](../crates/msk-audio/tests/part_mix.rs)・[途中切替とWALのテスト](../crates/msk-midi/src/recording.rs)
 - [ ] **PART-04** 設定保存・復元と機器の再割り当てを実装する。接続順を変えても同じ機器に戻り、機器不在時も元の設定を失わない。
 
 <a id="midi"></a>

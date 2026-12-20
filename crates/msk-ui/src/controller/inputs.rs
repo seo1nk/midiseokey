@@ -77,7 +77,55 @@ fn devices(layout: &InputLayout) -> Vec<&str> {
     ids
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PartChange {
+    Volume(u8),
+    Pan(i8),
+    Mute,
+    Solo,
+    Visible,
+    Record,
+}
+
 impl AppController {
+    // Keep performance controls independent of the input connection lifecycle.
+    pub(crate) fn change_part(&mut self, index: usize, change: PartChange, cx: &mut Context<Self>) {
+        let Some(part) = self.input_layout.parts.get_mut(index) else {
+            return;
+        };
+        match change {
+            PartChange::Volume(n) if part.volume != n => part.volume = n.min(100),
+            PartChange::Pan(n) if part.pan != n => part.pan = n.clamp(-100, 100),
+            PartChange::Volume(_) | PartChange::Pan(_) => return,
+            PartChange::Mute => part.muted = !part.muted,
+            PartChange::Solo => part.solo = !part.solo,
+            PartChange::Visible => {
+                part.visible = !part.visible;
+                self.advance_timeline();
+                cx.notify();
+                return;
+            }
+            PartChange::Record => {
+                part.record_midi = !part.record_midi;
+                let mask = self.input_layout.recorded_channels();
+                if let Err(err) = self
+                    .recorder
+                    .set_recorded_channels(mask, self.clock.now_us())
+                {
+                    let part = &mut self.input_layout.parts[index];
+                    part.record_midi = !part.record_midi;
+                    self.status_message = err.to_string();
+                }
+                cx.notify();
+                return;
+            }
+        }
+        if let Some((handle, _)) = &mut self.audio {
+            handle.set_hardware_mix(self.input_layout.hardware_mix());
+        }
+        cx.notify();
+    }
+
     /// Returns the active MIDI port display name or connection status.
     pub fn active_midi_port_label(&self) -> String {
         match self.inputs.as_slice() {
@@ -301,6 +349,16 @@ impl AppController {
             }
         }
 
+        // Publish selectors before enabling newly opened ports so their first
+        // event cannot be captured with the previous take's channel mapping.
+        if layout.recorded_channels() != self.input_layout.recorded_channels() {
+            self.recorder
+                .set_recorded_channels(layout.recorded_channels(), self.clock.now_us())
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some((handle, _)) = &mut self.audio {
+            handle.set_hardware_mix(layout.hardware_mix());
+        }
         for (_, slot, router, endpoint) in pending {
             let endpoint = endpoint.ok_or("MIDI endpoint is unavailable")?;
             let audio: AudioPush = if let Some((handle, _)) = &mut self.audio {

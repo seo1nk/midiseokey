@@ -105,6 +105,19 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 
 The current limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels. External instruments may merge them. Both regular and recent recordings still use a single Format 0 track.
 
+### Mix live parts during a take
+
+Open **Parts** below the keyboard. Each row uses the same number and name as **Set up inputs…**. In setup, **Rename** edits a name, **Add layer** copies the current range and pedal source, and **Remove** deletes a part. Apply these changes between takes. A layer initially doubles the sound because all parts use the same instrument.
+
+| Control | What changes immediately |
+|---|---|
+| Monitor | **Mute** silences the part. **Solo** keeps one or more parts audible. Mute takes priority. |
+| Volume and Pan | Drag a slider to adjust the built-in piano. Click its value to restore 100% volume or center pan. |
+| Display | **Shown** or **Hidden** controls keys and bars in both the main window and ViewOnly. |
+| MIDI rec | **Armed** includes incoming notes and pedals in regular recording and the recent buffer. **Off** ends held notes and pedals in the recording. Previously captured events remain available. |
+
+The piano mix applies to hardware inputs before the shared reverb. Song playback and computer keys keep their own volume. External instruments leave the monitor controls disabled. Display and MIDI recording stay independent, so you can mute and hide a part while recording it.
+
 ### Choose an audio output
 
 Open **Audio settings…** above the sound controls. Select a device, stream sample rate and buffer size, then choose **Apply**. **Refresh** rescans the connected devices. **Back** or **Esc** closes the panel without applying pending edits.

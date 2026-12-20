@@ -111,6 +111,8 @@ pub enum PluginEventKind {
 pub struct SampleAccurateEvent {
     /// Frame offset from the start of the current processing block (`0..frames`).
     pub sample_offset: u32,
+    /// Hardware note source for built-in monitoring. External hosts ignore this flag.
+    pub hardware_note: bool,
     /// Event payload.
     pub kind: PluginEventKind,
 }
@@ -122,6 +124,7 @@ impl SampleAccurateEvent {
     pub const fn new(sample_offset: u32, kind: PluginEventKind) -> Self {
         Self {
             sample_offset,
+            hardware_note: false,
             kind,
         }
     }
@@ -134,6 +137,7 @@ impl SampleAccurateEvent {
         let raw_14 = ((clamped * 16_383.0).round() as u16).clamp(1, 16_383);
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::NoteOn {
                 channel: channel & 0x0F,
                 pitch: pitch & 0x7F,
@@ -155,6 +159,7 @@ impl SampleAccurateEvent {
     ) -> Self {
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::NoteOn {
                 channel: channel & 0x0F,
                 pitch: pitch & 0x7F,
@@ -175,6 +180,7 @@ impl SampleAccurateEvent {
     ) -> Self {
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::NoteOff {
                 channel: channel & 0x0F,
                 pitch: pitch & 0x7F,
@@ -194,6 +200,7 @@ impl SampleAccurateEvent {
     ) -> Self {
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::ControlChange {
                 channel: channel & 0x0F,
                 controller: controller & 0x7F,
@@ -209,6 +216,7 @@ impl SampleAccurateEvent {
         let clamped = if value > 16_383 { 16_383 } else { value };
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::PitchBend {
                 channel: channel & 0x0F,
                 value: clamped,
@@ -222,6 +230,7 @@ impl SampleAccurateEvent {
     pub const fn program_change(sample_offset: u32, channel: u8, program: u8) -> Self {
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::ProgramChange {
                 channel: channel & 0x0F,
                 program: program & 0x7F,
@@ -235,6 +244,7 @@ impl SampleAccurateEvent {
     pub fn parameter_change(sample_offset: u32, param_id: u32, normalized_value: f64) -> Self {
         Self {
             sample_offset,
+            hardware_note: false,
             kind: PluginEventKind::ParameterChange {
                 param_id,
                 normalized_value: normalized_value.clamp(0.0, 1.0),
@@ -361,6 +371,9 @@ pub fn validate_prepare_params(
 /// or panic inside [`Self::process`] or [`Self::reset`]. All heap buffers MUST be pre-allocated
 /// in [`Self::prepare`] (off the audio thread).
 pub trait RealtimeAudioProcessor: Send {
+    /// Updates per-channel stereo gains for hardware notes on supported instruments.
+    fn set_hardware_mix(&mut self, _gains: &[[f32; 2]; 16]) {}
+
     /// Human-readable display name of this processor.
     fn name(&self) -> &str;
 

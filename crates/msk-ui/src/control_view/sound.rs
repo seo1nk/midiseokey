@@ -17,6 +17,7 @@ impl ControlWindowView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drag_part_fader(event, cx);
         if event.pressed_button != Some(MouseButton::Left) {
             self.dragging = None;
         } else if let Some((level, bounds)) = self.dragging {

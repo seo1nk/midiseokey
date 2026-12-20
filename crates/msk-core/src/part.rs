@@ -32,6 +32,10 @@ impl KeyboardInput {
     }
 }
 
+fn default_volume() -> u8 {
+    100
+}
+
 /// One independently routed, displayed and recorded performance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
@@ -45,6 +49,18 @@ pub struct Part {
     pub chain_id: String,
     /// Parts receiving pedal messages from this input.
     pub pedal_targets: Vec<PartId>,
+    /// Linear gain in percent (0–100).
+    #[serde(default = "default_volume")]
+    pub volume: u8,
+    /// Stereo balance from hard left (-100) to hard right (100).
+    #[serde(default)]
+    pub pan: i8,
+    /// Silence this part even when soloed.
+    #[serde(default)]
+    pub muted: bool,
+    /// Include this part in the solo group.
+    #[serde(default)]
+    pub solo: bool,
     /// Show notes on the performance displays.
     pub visible: bool,
     /// Optional RGB hex override, otherwise automatic.
@@ -84,6 +100,10 @@ pub fn ensure_keyboard(parts: &mut Vec<Part>, device_id: &str, device_name: &str
             channel: None,
             key_range: [0, 127],
         },
+        volume: default_volume(),
+        pan: 0,
+        muted: false,
+        solo: false,
         visible: true,
         color: None,
         marker: None,
@@ -95,6 +115,19 @@ pub fn ensure_keyboard(parts: &mut Vec<Part>, device_id: &str, device_name: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_parts_load_with_unity_mix() -> serde_json::Result<()> {
+        let mut parts = Vec::new();
+        ensure_keyboard(&mut parts, "a", "Piano");
+        let mut legacy: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::to_value(&parts[0])?)?;
+        for field in ["volume", "pan", "muted", "solo"] {
+            legacy.remove(field);
+        }
+        assert_eq!(serde_json::from_value::<Part>(legacy.into())?, parts[0]);
+        Ok(())
+    }
 
     #[test]
     fn same_model_and_channel_route_independently() {

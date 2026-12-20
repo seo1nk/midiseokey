@@ -324,6 +324,12 @@ impl SlotArena {
         self.slots.get(slot_id).is_some_and(Option::is_some)
     }
 
+    pub(crate) fn set_hardware_mix(&mut self, gains: &[[f32; 2]; 16]) {
+        if let Some(slot) = &mut self.slots[0] {
+            slot.processor.set_hardware_mix(gains);
+        }
+    }
+
     /// Resets all occupied slots immediately (used for emergency Panic or Phase 2 Export handoff).
     pub fn reset_all(&mut self) {
         for slot in self.slots.iter_mut().flatten() {

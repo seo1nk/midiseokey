@@ -7,6 +7,7 @@ pub(super) enum Tab {
     Sound,
     Instruments,
     Input,
+    Mixer,
     Display,
     Broadcast,
 }
@@ -20,6 +21,7 @@ impl ControlWindowView {
     pub(super) fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.capture_edit = None;
         self.dragging = None;
+        self.part_drag = None;
         self.tab = tab;
         cx.notify();
     }
@@ -35,6 +37,7 @@ impl ControlWindowView {
             .border_color(rgb(BORDER_SUBTLE));
         for (tab, label, mark) in [
             (Tab::Sound, "Sound", SOUND),
+            (Tab::Mixer, "Parts", MIXER),
             (Tab::Input, "MIDI input", KEYS),
             (Tab::Display, "Display", DISPLAY),
             (Tab::Broadcast, "Broadcast", BROADCAST),
@@ -78,6 +81,7 @@ impl ControlWindowView {
         let body = match self.tab {
             Tab::Sound => self.sound_panel(cx),
             Tab::Input => self.input_panel(cx),
+            Tab::Mixer => self.mixer_panel(cx),
             Tab::Display => self.display_panel(cx),
             Tab::Broadcast => self.broadcast_panel(cx),
             Tab::Instruments => self.instruments_panel(cx),
@@ -86,14 +90,18 @@ impl ControlWindowView {
             .flex_none()
             .text_size(px(13.))
             .bg(rgb(BG_CARD))
-            .child(nav)
-            .child(
+            .child(nav);
+        dock = if self.tab == Tab::Mixer {
+            dock.child(body)
+        } else {
+            dock.child(
                 div()
                     .id("dock-body")
                     .max_h(px(164.))
                     .overflow_y_scroll()
                     .child(row().min_h(px(108.)).px_6().py_3().child(body)),
-            );
+            )
+        };
         let t = ctrl.telemetry();
         if t.pdc_warning_active || ctrl.high_pdc_fx_added() || ctrl.live_bypass_high_pdc() {
             dock = dock.child(
@@ -126,6 +134,13 @@ impl ControlWindowView {
             ctrl.active_midi_port_label()
         } else {
             "Computer keyboard".into()
+        };
+        let status = if ctrl.status_message() == input {
+            let parts = &ctrl.input_layout.parts;
+            let armed = parts.iter().filter(|part| part.record_midi).count();
+            format!("MIDI rec   {armed} of {} armed", parts.len())
+        } else {
+            ctrl.status_message().to_owned()
         };
         dock.child(
             row()
@@ -161,8 +176,8 @@ impl ControlWindowView {
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(TEXT_PRIMARY))
-                        .tooltip(hint(ctrl.status_message().to_owned()))
-                        .child(ctrl.status_message().to_owned()),
+                        .tooltip(hint(status.clone()))
+                        .child(status),
                 )
                 .child(render_stereo_meter(t.peak_left, t.peak_right))
                 .child(divider())

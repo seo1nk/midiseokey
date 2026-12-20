@@ -35,3 +35,5 @@ pub(super) const GRAND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" widt
 <path d="M5 10Q4 7 8 8L74 31v4L5 13zM7 36h65v6q-1 7-15 7H27v3H4v-8h5V36zM9 54h6l-2 17h-3zm14 0h5l-2 13h-2zm36-4h6l-2 18h-3z"/>
 <path d="M14 36l4-20m18 33v10h-6m10-10v13h-6" stroke="black" stroke-width="2.5" fill="none"/>
 <path d="M4 42h18v-3H4z"/></svg>"#;
+
+pub(super) const MIXER: &[u8] = outline!("M5 3v7m0 5v6M12 3v12m0 5v1M19 3v2m0 5v11M2 10h6v5H2zM9 15h6v5H9zM16 5h6v5h-6z");

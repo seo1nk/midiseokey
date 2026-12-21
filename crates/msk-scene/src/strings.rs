@@ -1,5 +1,8 @@
 //! Light strings. All times are on the source timeline, independent of frame rate.
-use crate::{ColoringMode, FlowMode, ProjectableNote, ProjectedNoteBar};
+use crate::{ColoringMode, FlowMode, ProjectableNote};
+mod lanes;
+pub use lanes::PartContact;
+pub(crate) use lanes::{Lane, separate_parts};
 use msk_core::{CC_SUSTAIN, ParsedMidiMessage, TimestampedMidiEvent, piano_envelope};
 use std::collections::VecDeque;
 
@@ -137,6 +140,8 @@ pub struct StringTiming<'a> {
     pub song: Option<&'a StringControls>,
     /// Live control history, indexed at visual presentation time.
     pub live: Option<&'a StringControls>,
+    /// Computer keyboard pedals and expression are independent of hardware.
+    pub computer: Option<&'a StringControls>,
     /// Song microseconds per real microsecond.
     pub speed: f64,
 }
@@ -146,6 +151,7 @@ impl Default for StringTiming<'_> {
         Self {
             song: None,
             live: None,
+            computer: None,
             speed: 1.,
         }
     }
@@ -191,6 +197,10 @@ pub struct StringTrace {
     pub channel: u8,
     /// Distinguish overlapping live and file parts even on the same channel.
     pub live: bool,
+    /// Part within the playback or live source.
+    pub part_index: u16,
+    /// True for computer keyboard notes.
+    pub computer: bool,
     /// Both ends use the same part silhouette.
     pub marker: Marker,
 }
@@ -311,6 +321,8 @@ impl<'a> Envelope<'a> {
         );
         let marker = self.note.style.marker_at(index);
         StringTrace {
+            part_index: self.note.part_index,
+            computer: self.note.computer,
             marker,
             levels,
             segments,
@@ -320,55 +332,6 @@ impl<'a> Envelope<'a> {
             channel: self.note.channel,
             live,
         }
-    }
-}
-
-/// Partition only connected, overlapping intervals. Consecutive strikes on a
-/// single part keep their full lane. Sorting in place keeps dense chords bounded.
-pub(crate) fn separate_parts(bars: &mut [ProjectedNoteBar]) {
-    fn part(b: &ProjectedNoteBar) -> (bool, u16, u8) {
-        b.trace.map_or((false, b.track_index, 0), |t| {
-            (t.live, b.track_index, t.channel)
-        })
-    }
-    // Most frames have no competing parts on any one pitch.
-    let mut seen = [None; 128];
-    if !bars.iter().any(|b| {
-        let id = part(b);
-        seen[b.pitch as usize]
-            .replace(id)
-            .is_some_and(|other| other != id)
-    }) {
-        return;
-    }
-    bars.sort_unstable_by(|a, b| {
-        a.pitch
-            .cmp(&b.pitch)
-            .then_with(|| a.rect.y.total_cmp(&b.rect.y))
-    });
-    let mut start = 0;
-    while start < bars.len() {
-        let mut bottom = bars[start].rect.bottom();
-        let mut end = start + 1;
-        while end < bars.len()
-            && bars[end].pitch == bars[start].pitch
-            && bars[end].rect.y < bottom - 0.01
-        {
-            bottom = bottom.max(bars[end].rect.bottom());
-            end += 1;
-        }
-        if end > start + 1 {
-            let group = &mut bars[start..end];
-            group.sort_unstable_by_key(part);
-            let count = group.chunk_by(|a, b| part(a) == part(b)).count();
-            for (lane, notes) in group.chunk_by_mut(|a, b| part(a) == part(b)).enumerate() {
-                for note in notes {
-                    note.rect.width /= count as f32;
-                    note.rect.x += note.rect.width * lane as f32;
-                }
-            }
-        }
-        start = end;
     }
 }
 
@@ -384,7 +347,8 @@ mod tests {
     fn note(pitch: u8, channel: u8) -> ProjectableNote {
         ProjectableNote {
             style: crate::PartStyle::default(),
-            part_index: 0,
+            part_index: u16::from(channel),
+            computer: false,
             start_us: 100_000,
             end_us: Some(1_100_000),
             channel,
@@ -413,6 +377,7 @@ mod tests {
             StringTiming {
                 song: Some(controls),
                 live: None,
+                computer: None,
                 speed,
             },
             &mut scene,
@@ -556,10 +521,16 @@ mod tests {
         };
         let mut upper = note(60, 2);
         upper.track_index = 3;
-        let notes = [upper, note(60, 1), note(60, 0)];
+        let mut notes = [upper, note(60, 1), note(60, 0)];
+        // Raw spans can share a track and part number in channel coloring mode.
+        notes[1].part_index = 0;
         let controls = StringControls::default();
         let single = project(cfg.clone(), &notes[..1], 700_000, &controls, 1.)?;
-        let split = project(cfg.clone(), &notes, 700_000, &controls, 1.)?;
+        let mut split = project(cfg.clone(), &notes, 700_000, &controls, 1.)?;
+        // Buffer order is for painting white and black keys. Compare the actual lanes.
+        split
+            .note_bars
+            .sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
         assert_eq!(split.note_bars.len(), 3);
         assert!(
             split
@@ -598,6 +569,147 @@ mod tests {
     }
 
     #[test]
+    fn dense_unison_reuses_buffers_and_stays_inside_a_black_key() -> Result<(), SceneError> {
+        let viewport = Viewport::new(640., 320., 0.2)?;
+        let projector = VisualizerProjector::new(viewport, VisualizerConfig::default())?;
+        let mut scene = VisualizerScene::with_capacity(viewport, 16);
+        let buffers = (scene.note_bars.as_ptr(), scene.contacts.as_ptr());
+        for time in [100_000, 400_000, 700_000] {
+            projector.project_iter_into((0..16).rev().map(|ch| note(61, ch)), time, 0., &mut scene);
+            assert_eq!(buffers, (scene.note_bars.as_ptr(), scene.contacts.as_ptr()));
+            assert_eq!(scene.contacts.len(), 16);
+            assert_eq!(scene.note_bars.len(), if time == 100_000 { 0 } else { 16 });
+            let key = scene.keys[usize::from(61 - PIANO_MIN_PITCH)];
+            for (i, contact) in scene.contacts.iter().enumerate() {
+                assert_eq!(contact.part_index, i as u16);
+                assert!(contact.pressed && contact.width > 0.);
+                assert!(
+                    contact.x >= key.geometry.rect.x
+                        && contact.x + contact.width <= key.geometry.rect.right()
+                );
+            }
+            assert!(
+                scene
+                    .contacts
+                    .windows(2)
+                    .all(|p| p[0].x + p[0].width <= p[1].x + 0.001)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pedal_tail_keeps_its_lane_without_extending_the_physical_string() -> Result<(), SceneError> {
+        let mut released = note(60, 0);
+        released.style.marker = Some(Marker::Diamond);
+        released.style.color = Some(msk_core::Oklch::new(0.7, 0.12, 225.));
+        released.velocity_norm = 0.5;
+        let mut held = note(60, 1);
+        held.style.color = released.style.color;
+        held.style.marker = Some(Marker::Square);
+        held.end_us = Some(3_000_000);
+        let mut controls = StringControls::default();
+        for (us, cc, v) in [(0, 64, 127), (600_000, 11, 40), (1_500_000, 64, 0)] {
+            controls.push(us, TimestampedMidiEvent::control_change(us, 0, cc, v, 1, 0));
+        }
+        for flow_mode in [FlowMode::Rising, FlowMode::Falling] {
+            let cfg = VisualizerConfig {
+                flow_mode,
+                ..Default::default()
+            };
+            let scene = project(cfg.clone(), &[held, released], 1_400_000, &controls, 1.)?;
+            assert_eq!(scene.contacts.len(), 2);
+            let (tail, press) = (scene.contacts[0], scene.contacts[1]);
+            assert_eq!((tail.pressed, tail.marker), (false, Marker::Diamond));
+            assert_eq!((press.pressed, press.marker), (true, Marker::Square));
+            assert!(tail.power > 0. && tail.power < press.power);
+            assert!((tail.x + tail.width - press.x).abs() < 0.001);
+            let key = scene.keys[usize::from(60 - PIANO_MIN_PITCH)];
+            assert!(key.pressed);
+            for bar in &scene.note_bars {
+                let part = if bar.trace.is_some_and(|t| t.part_index == 0) {
+                    tail
+                } else {
+                    press
+                };
+                assert_eq!((bar.rect.x, bar.rect.width), (part.x, part.width));
+                assert_eq!(bar.fill_rgba, part.color);
+                assert_eq!(bar.trace.map(|t| t.marker), Some(part.marker));
+            }
+            if flow_mode == FlowMode::Rising {
+                assert_eq!(scene.note_bars.len(), 2);
+                assert!(
+                    scene
+                        .note_bars
+                        .iter()
+                        .any(|b| b.trace.is_some_and(|t| t.part_index == 0 && t.release)
+                            && b.rect.bottom() < scene.viewport.keyboard_top_y())
+                );
+            } else {
+                assert_eq!(scene.note_bars.len(), 1);
+                assert_eq!(scene.note_bars[0].trace.map(|t| t.part_index), Some(1));
+            }
+            let faded = project(cfg, &[released, held], 2_600_000, &controls, 1.)?;
+            assert_eq!(faded.contacts.len(), 1);
+            assert_eq!(faded.contacts[0].part_index, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_strikes_share_a_contact_and_unrelated_intervals_keep_their_width()
+    -> Result<(), SceneError> {
+        let controls = StringControls::default();
+        let cfg = VisualizerConfig::default();
+        let mut repeat = note(60, 0);
+        repeat.start_us = 1_110_000;
+        repeat.end_us = Some(2_000_000);
+        repeat.velocity_norm = 0.05;
+        let onset = project(
+            cfg.clone(),
+            &[repeat, note(60, 0)],
+            repeat.start_us,
+            &controls,
+            1.,
+        )?;
+        assert_eq!(onset.note_bars.len(), 1);
+        assert_eq!(onset.contacts.len(), 1);
+        assert!(onset.contacts[0].pressed);
+        let mut later = note(60, 1);
+        later.start_us = 1_900_000;
+        later.end_us = Some(2_500_000);
+        let separate = project(cfg, &[later, note(60, 0)], 2_200_000, &controls, 1.)?;
+        assert_eq!(separate.note_bars.len(), 2);
+        assert_eq!(separate.contacts.len(), 1);
+        assert!(
+            separate
+                .note_bars
+                .iter()
+                .all(|bar| bar.rect.width == onset.contacts[0].width)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_an_input_resets_only_expression_it_still_owns() {
+        let mut tracker = LiveNoteStateTracker::new();
+        let mut queue = crate::LiveVisualDelayQueue::with_capacity(16);
+        for (port, value) in [(0, 22), (1, 48), (2, 75)] {
+            tracker.apply_event(TimestampedMidiEvent::control_change(
+                100, 0, 11, value, port, 0,
+            ));
+        }
+        queue.discard_port(1, 200, &mut tracker);
+        tracker.prune_before(250);
+        assert_eq!(tracker.controls().at(0, 250).expression, 75);
+        queue.discard_port(2, 300, &mut tracker);
+        assert_eq!(tracker.controls().at(0, 300).expression, 127);
+        assert_eq!(tracker.computer_controls().at(0, 300).expression, 22);
+        queue.discard_port(0, 400, &mut tracker);
+        assert_eq!(tracker.computer_controls().at(0, 400).expression, 127);
+    }
+
+    #[test]
     fn live_controller_pruning_keeps_current_values_and_reset_clears_them() {
         let mut tracker = LiveNoteStateTracker::new();
         for (us, ch, cc, v) in [
@@ -610,12 +722,12 @@ mod tests {
         }
         tracker.prune_before(450);
         assert_eq!(tracker.sustain_cc64(), 127);
-        let state = tracker.controls().at(0, 500);
+        let state = tracker.computer_controls().at(0, 500);
         assert_eq!(state.expression, 50);
         assert_eq!(state.lifted_us, 400.);
         tracker.clear();
         assert_eq!(tracker.sustain_cc64(), 0);
-        assert_eq!(tracker.controls().at(0, 500).expression, 127);
+        assert_eq!(tracker.computer_controls().at(0, 500).expression, 127);
     }
 
     #[test]
@@ -626,6 +738,7 @@ mod tests {
         let timing = StringTiming {
             song: Some(&song),
             live: Some(&live),
+            computer: None,
             speed: 1.,
         };
         let viewport = Viewport::new(1360., 600., 0.2)?;

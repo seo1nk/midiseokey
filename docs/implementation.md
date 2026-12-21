@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次の実装はVIS-02の同音Partの描き分けと強弱・余韻の確認。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次の実装はVIS-03の曲ごとのPart表示設定の保存と復元。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -79,7 +79,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 設計書 [第7.2節](architecture.md#sec-7-2)。PART-01とMIDI-05の対応を利用する。
 
 - [x] **VIS-01** ライブ入力と再生ファイルの各Partに[色・記号の設定画面](../crates/msk-ui/src/control_view/part_style.rs)を追加。色と記号を別々に自動設定に戻せる。[テーマ切替と同色の異なる記号](../crates/msk-scene/src/strings.rs)、[ライブ設定の保存・再読込と録音元の照合](../crates/msk-ui/src/controller/appearance.rs)、[両画面の一致](../crates/msk-ui/src/visualizer.rs)をテスト。曲ごとの設定保存はVIS-03で扱う。
-- [ ] **VIS-02** 同音の複数Partを鍵幅内で描き分ける。打鍵・離鍵、強弱、CC11、ペダルと減衰を保ち、手元とViewOnlyで同じPartの見た目が一致する。
+- [x] **VIS-02** 「光の弦」で同音を弾くPartごとに[弦と鍵盤際の光を分離](../crates/msk-scene/src/strings/lanes.rs)。[打鍵・離鍵・連打・強弱・CC11・ペダルの余韻・黒鍵の16パート同時押し](../crates/msk-scene/src/strings.rs)、[PC鍵盤と外部鍵盤のペダル履歴](../crates/msk-scene/src/delay_queue.rs)、[再生とライブが重なるときの両画面の投影](../crates/msk-ui/src/visualizer.rs)を自動テストで確認。
 - [ ] **VIS-03** 曲ごとにPartの表示とトラック対応を保存する。再読込時に上書きを復元し、設定なしの既存MIDIも自動表示できる。
 
 <a id="out"></a>

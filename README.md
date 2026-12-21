@@ -99,9 +99,10 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 
 **Display → Light strings** is the default for both the control window and ViewOnly. A filled point marks the strike and a hollow point marks physical release. A thin core stays visible throughout the hold. The changing width and brightness show the visual envelope, including MIDI expression (CC11). The keyboard edge glows separately for up to three seconds after release. **Bars** restores the previous key-width view.
 
-- Choose **Color by → Track** for separate tracks or **Channel** for multiple parts in a single track. Circles, squares and diamonds repeat in track or channel order. Overlapping parts on one pitch share the key width in separate lanes.
+- Choose **Color by → Part** to follow the order in **Parts**, **Track** for original track numbers, or **Channel** to distinguish channels within one track.
+- When parts play the same key, each string gets its own lane. Look at the keyboard edge to see who is still holding the key. A bright marker means a physical press. A fading patch of color without a marker is a released note. Sustain can prolong the glow without stretching the string.
 - Under **Envelope**, use the arrows to select **All channels** or one MIDI channel. **Piano** uses the built-in piano's register-dependent decay and continuous damper pedal (CC64). **Organ** holds, **Strings** swells and **Bass** decays quickly.
-- These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. Live and file inputs keep separate pedal and expression histories.
+- These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. File playback, connected MIDI inputs and the computer keyboard use separate pedal and expression histories.
 
 ### Set a part’s color and marker
 

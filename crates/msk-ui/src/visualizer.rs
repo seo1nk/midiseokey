@@ -514,6 +514,7 @@ mod tests {
             ..Default::default()
         };
         let notes = [0, 1].map(|part_index| ProjectableNote {
+            computer: false,
             style: Default::default(),
             start_us: 0,
             end_us: Some(1_000_000),
@@ -550,6 +551,74 @@ mod tests {
             appearances.push(bars);
         }
         assert_eq!(appearances[0], appearances[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn song_midi_and_computer_lanes_agree_across_windows() -> Result<(), SceneError> {
+        use crate::controller::Appearance;
+        use msk_scene::{LiveNoteStateTracker, StringTiming, strings::Marker};
+        let config = VisualizerConfig::default();
+        let mut styles = [Appearance::default()];
+        styles[0].style.marker = Some(Marker::Diamond);
+        let mut live = [0, 1].map(|port_id| LiveNoteSpan {
+            port_id,
+            start_us: 100_000,
+            end_us: None,
+            physical_start_us: 100_000,
+            physical_end_us: None,
+            channel: 0,
+            pitch: 60,
+            velocity_norm: 0.8,
+        });
+        let mut song = ProjectableNote::from(live[1]);
+        song.style.marker = Some(Marker::Square);
+        song.end_us = Some(1_000_000);
+        let mut tracker = LiveNoteStateTracker::new();
+        tracker.apply_event(msk_core::TimestampedMidiEvent::control_change(200_000, 0, 11, 32, 1, 0));
+        let mut windows = Vec::new();
+        for (width, height) in [(960., 720.), (1920., 360.)] {
+            live.reverse();
+            let frame = VisualFrame {
+                config: &config,
+                song_notes: &[song],
+                song_time: Some(500_000),
+                visible_channels: u16::MAX,
+                live_styles: &styles,
+                live_notes: &live,
+                live_time: 500_000,
+                pedal: 0.,
+                timing: StringTiming {
+                    live: Some(tracker.controls()),
+                    computer: Some(tracker.computer_controls()),
+                    ..Default::default()
+                },
+            };
+            let mut surface = None;
+            WindowProjection::update(&mut surface, Viewport::new(width, height, 0.2)?, frame)?;
+            let scene = surface.as_ref().map(|s| &s.scene);
+            assert!(scene.is_some());
+            if let Some(scene) = scene {
+                let parts = &scene.contacts;
+                assert_eq!(parts.len(), 3);
+                assert_eq!(scene.note_bars.len(), 3);
+                assert!(!parts[0].live && parts[1].live && !parts[1].computer && parts[2].computer);
+                assert_eq!(parts[0].marker, Marker::Square);
+                assert_eq!(parts[1].marker, Marker::Diamond);
+                assert!(parts[1].power < parts[2].power);
+                assert_eq!(parts[0].power, parts[2].power);
+                assert!(parts.windows(2).all(|p| (p[0].x + p[0].width - p[1].x).abs() < 0.001));
+                for part in parts {
+                    assert!(scene.note_bars.iter().any(|bar| {
+                        bar.rect.x == part.x && bar.rect.width == part.width
+                            && bar.trace.is_some_and(|t| t.live == part.live
+                                && t.computer == part.computer && t.marker == part.marker)
+                    }));
+                }
+                windows.push(parts.iter().map(|p| (p.marker, p.color, p.power)).collect::<Vec<_>>());
+            }
+        }
+        assert_eq!(windows[0], windows[1]);
         Ok(())
     }
 

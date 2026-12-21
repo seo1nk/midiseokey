@@ -12,7 +12,8 @@ use crate::delay_queue::LiveNoteSpan;
 use crate::error::SceneError;
 use crate::keyboard::{KeyGeometry, KeyboardLayout, Rect};
 use crate::strings::{
-    Envelope, NoteStyle, Response, StringTiming, StringTrace, TAIL_US, separate_parts,
+    Envelope, Lane, NoteStyle, PartContact, Response, StringTiming, StringTrace, TAIL_US,
+    separate_parts,
 };
 use msk_core::{
     ColorTheme, ColorThemeId, PIANO_KEY_COUNT, PIANO_MAX_PITCH, PIANO_MIN_PITCH, Rgba, SmfNoteSpan,
@@ -237,6 +238,8 @@ pub struct ProjectableNote {
     pub track_index: u16,
     /// Display part in this song, independent of the original track number.
     pub part_index: u16,
+    /// Computer keyboard, independent of routed live MIDI even on channel one.
+    pub computer: bool,
     /// Display overrides for this part.
     pub style: PartStyle,
     /// MIDI channel (`0..=15`).
@@ -256,6 +259,7 @@ impl From<SmfNoteSpan> for ProjectableNote {
             track_index: s.track_index,
             style: PartStyle::default(),
             part_index: s.track_index,
+            computer: false,
             channel: s.channel,
             pitch: s.pitch,
             velocity_norm: s.velocity_norm,
@@ -272,6 +276,7 @@ impl From<LiveNoteSpan> for ProjectableNote {
             track_index: 0,
             style: PartStyle::default(),
             part_index: u16::from(s.channel),
+            computer: s.port_id == 0,
             channel: s.channel,
             pitch: s.pitch,
             velocity_norm: s.velocity_norm,
@@ -375,6 +380,9 @@ pub struct VisualizerScene {
     pub background: BackgroundVisual,
     /// Visible clipped note bars sorted with white-key bars before black-key bars.
     pub note_bars: Vec<ProjectedNoteBar>,
+    /// Individual active strings and release lights at the keyboard edge.
+    pub contacts: Vec<PartContact>,
+    lanes: Vec<Lane>,
     /// All 88 projected piano keys (`A0`..=`C8`).
     pub keys: Vec<ProjectedKey>,
     /// Whether ChromaKey spill suppression was active for this frame.
@@ -394,6 +402,8 @@ impl VisualizerScene {
                 bottom_rgba: Rgba::TRANSPARENT,
             },
             note_bars: Vec::with_capacity(bar_capacity),
+            contacts: Vec::with_capacity(PIANO_KEY_COUNT),
+            lanes: Vec::with_capacity(bar_capacity),
             keys: Vec::with_capacity(PIANO_KEY_COUNT),
             spill_suppressed: false,
         }
@@ -627,6 +637,8 @@ impl VisualizerProjector {
         out.spill_suppressed = spill_suppressed;
         out.background = self.build_background(&theme, pedal, y_key);
         out.note_bars.clear();
+        out.contacts.clear();
+        out.lanes.clear();
 
         // Track active physical key presses: (pressed, peak_visual_vel, highlight_color).
         let mut key_states: [(bool, f32, Rgba); PIANO_KEY_COUNT] =
@@ -702,7 +714,13 @@ impl VisualizerProjector {
                 Envelope::new(
                     note,
                     self.config.responses[usize::from(note.channel & 15)],
-                    if is_live { timing.live } else { timing.song },
+                    if !is_live {
+                        timing.song
+                    } else if note.computer {
+                        timing.computer.or(timing.live)
+                    } else {
+                        timing.live
+                    },
                     speed,
                     pedal,
                     visual_vel,
@@ -729,9 +747,7 @@ impl VisualizerProjector {
                     *entry = fill_rgba.with_alpha(light);
                 }
             }
-            if !overlaps && !is_active_hit {
-                continue;
-            }
+
             let inner_highlight_rgba = msk_core::Oklch::new(
                 (base_oklch.l + 0.14).min(0.98),
                 base_oklch.c * 0.85,
@@ -783,9 +799,6 @@ impl VisualizerProjector {
             let clipped_top = raw_y_top.clamp(0.0, f64::from(y_key)) as f32;
             let clipped_bottom = raw_y_bottom.clamp(0.0, f64::from(y_key)) as f32;
             let bar_height = clipped_bottom - clipped_top;
-            if bar_height <= 0.0 {
-                continue;
-            }
 
             let inset = if key_geom.is_black {
                 (key_geom.rect.width * 0.04).min(1.0)
@@ -794,6 +807,52 @@ impl VisualizerProjector {
             };
             let bar_x = key_geom.rect.x + inset;
             let bar_w = (key_geom.rect.width - 2.0 * inset).max(1.0);
+            if strings {
+                let contact = (is_active_hit || light >= 0.01).then(|| PartContact {
+                    x: bar_x,
+                    width: bar_w,
+                    pitch: note.pitch,
+                    part_index: note.part_index,
+                    live: is_live,
+                    computer: note.computer,
+                    pressed: is_active_hit,
+                    color: fill_rgba,
+                    power: light,
+                    marker: note.style.marker_at(index),
+                });
+                if bar_height > 0. || contact.is_some() {
+                    let (near, far) = match flow_mode {
+                        FlowMode::Rising => (
+                            visual_time_us.saturating_sub(effective_end_us),
+                            visual_time_us.saturating_sub(note.start_us),
+                        ),
+                        FlowMode::Falling => (
+                            note.start_us.saturating_sub(visual_time_us),
+                            effective_end_us.saturating_sub(visual_time_us),
+                        ),
+                    };
+                    out.lanes.push(Lane {
+                        pitch: note.pitch,
+                        source: (
+                            is_live,
+                            note.computer,
+                            note.part_index,
+                            if self.config.coloring_mode == ColoringMode::Channel {
+                                note.channel
+                            } else {
+                                0
+                            },
+                        ),
+                        near: if contact.is_some() { 0 } else { near },
+                        far,
+                        bar: (bar_height > 0.).then_some(out.note_bars.len()),
+                        contact,
+                    });
+                }
+            }
+            if bar_height <= 0. {
+                continue;
+            }
             let corner_radius_px = (bar_w * 0.22).min(bar_height * 0.5).min(5.0);
 
             out.note_bars.push(ProjectedNoteBar {
@@ -822,7 +881,8 @@ impl VisualizerProjector {
         }
 
         if strings {
-            separate_parts(&mut out.note_bars);
+            separate_parts(&mut out.lanes, &mut out.note_bars, &mut out.contacts);
+            out.lanes.clear();
         }
 
         // Only the white/black layering matters. Partition in place in linear time.
@@ -1054,6 +1114,7 @@ mod tests {
         let smf_note = ProjectableNote {
             style: PartStyle::default(),
             part_index: 0,
+            computer: false,
             start_us: 0,
             end_us: Some(1_000_000),
             track_index: 1,
@@ -1079,6 +1140,7 @@ mod tests {
         let live_note = ProjectableNote {
             style: PartStyle::default(),
             part_index: 0,
+            computer: false,
             start_us: 4_500_000,
             end_us: None,
             track_index: 0,

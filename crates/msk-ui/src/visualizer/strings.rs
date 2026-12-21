@@ -58,7 +58,7 @@ pub(super) fn paint_string(
     let bottom = top + rect.height;
     let color = rgba_to_hsla(bar.fill_rgba);
     let highlight = rgba_to_hsla(bar.inner_highlight_rgba);
-    let max_width = (rect.width * 0.34).clamp(0.75, 12.);
+    let max_width = (rect.width * 0.34).clamp(0.75, 12.).min(rect.width * 0.8);
     let core = (rect.width * 0.06).clamp(0.7, 1.65).min(max_width);
     let steps = trace.segments.clamp(1, trace.levels.len() - 1);
     // Match end colours at each joint and retain a fine centre on silent holds.
@@ -99,6 +99,7 @@ pub(super) fn paint_string(
     };
     let radius = (rect.width * (0.15 + 0.21 * bar.visual_velocity))
         .clamp(1., 9.)
+        .min(rect.width * 0.43)
         .min(if trace.release && trace.strike {
             (rect.height * 0.27).max(1.)
         } else {
@@ -114,7 +115,7 @@ pub(super) fn paint_string(
         marker(window, trace.marker, x, on, r, highlight);
     }
     if trace.release {
-        let r = (radius * 0.78).clamp(1., 5.5);
+        let r = (radius * 0.78).clamp(1., 5.5).min(rect.width * 0.43);
         marker(window, trace.marker, x, off, r, color);
         marker(
             window,
@@ -129,76 +130,44 @@ pub(super) fn paint_string(
 
 pub(super) fn paint_contacts(window: &mut Window, ox: f32, oy: f32, scene: &VisualizerScene) {
     let y = oy + scene.viewport.keyboard_top_y();
-    // Follow the actual split lane when two parts share a physical key.
-    let mut split = [false; 128];
-    for bar in scene
-        .note_bars
-        .iter()
-        .filter(|b| b.is_active_hit && b.trace.is_some())
-    {
-        let Some(key) = scene.keys.get(usize::from(
-            bar.pitch.saturating_sub(msk_core::PIANO_MIN_PITCH),
-        )) else {
-            continue;
-        };
-        if bar.rect.width < key.geometry.rect.width * 0.7 {
-            if let Some(slot) = split.get_mut(usize::from(bar.pitch)) {
-                *slot = true;
-            }
-            let x = ox + bar.rect.x + bar.rect.width * 0.5;
-            let r = (bar.rect.width * 0.28).clamp(1., 3.6);
-            marker(
-                window,
-                bar.trace.map_or(Marker::Round, |trace| trace.marker),
-                x,
-                y,
-                r,
-                rgba_to_hsla(bar.inner_highlight_rgba),
-            );
-        }
-    }
-    for key in &scene.keys {
-        if split.get(usize::from(key.geometry.pitch)) == Some(&true) {
-            continue;
-        }
-        let power = key.resonance.a;
-        if power < 0.01 {
-            continue;
-        }
-        let rect = key.geometry.rect;
-        let x = ox + rect.x + rect.width * 0.5;
-        let color = rgba_to_hsla(key.resonance.with_alpha(1.));
-        let width = rect.width * (0.22 + 0.75 * power.sqrt());
-        let contact = spot(x, y, width, 1. + 3. * power);
-        let fill = if scene.spill_suppressed {
-            color
-        } else {
-            glow(
-                window,
-                contact,
-                6. + 14. * power,
-                color.opacity(power.sqrt() * 0.92),
-            );
-            color.opacity(power.sqrt())
-        };
-        window.paint_quad(quad(
-            contact,
-            Corners::all(px(2.)),
-            fill,
-            Edges::default(),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
-        if key.pressed {
-            let r = 1.2 + power * 2.6;
+    for part in &scene.contacts {
+        let x = ox + part.x + part.width * 0.5;
+        let intensity = part.power.sqrt();
+        let color = rgba_to_hsla(part.color);
+        if part.power >= 0.01 {
+            let width = part.width * (0.22 + 0.75 * intensity);
+            let contact = spot(x, y, width, 1. + 3. * part.power);
+            let fill = if scene.spill_suppressed {
+                color
+            } else {
+                glow(
+                    window,
+                    contact,
+                    (6. + 14. * part.power).min(part.width),
+                    color.opacity(intensity * 0.92),
+                );
+                color.opacity(intensity)
+            };
             window.paint_quad(quad(
-                spot(x, y, 2. * r, 2. * r),
-                Corners::all(px(r)),
-                gpui::rgb(0xfff6de),
+                contact,
+                Corners::all(px(2.)),
+                fill,
                 Edges::default(),
                 transparent_black(),
                 BorderStyle::Solid,
             ));
+        }
+        // A bright pedal tail never inherits the pressed marker of its neighbor.
+        if part.pressed {
+            let radius = (1.2 + intensity * 2.6).min(part.width * 0.43);
+            marker(
+                window,
+                part.marker,
+                x,
+                y,
+                radius,
+                gpui::rgb(0xfff6de).into(),
+            );
         }
     }
 }

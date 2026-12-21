@@ -791,6 +791,7 @@ impl AppController {
             timing: msk_scene::StringTiming {
                 song: self.song.as_ref().map(|song| &song.controls),
                 live: Some(self.live_tracker.controls()),
+                computer: Some(self.live_tracker.computer_controls()),
                 speed: self.cached_telemetry.playback_speed,
             },
         }

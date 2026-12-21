@@ -230,10 +230,29 @@ impl LiveVisualDelayQueue {
                 span.end_us = Some(now_us.max(span.start_us));
             }
         }
+        for channel in 0..16 {
+            let owner = &mut tracker.expression_owner[channel];
+            if port_id == 0 || *owner == Some(port_id) {
+                if port_id != 0 {
+                    *owner = None;
+                }
+                tracker.controls_mut(port_id).push(
+                    now_us,
+                    TimestampedMidiEvent::control_change(
+                        now_us,
+                        channel as u8,
+                        11,
+                        127,
+                        port_id,
+                        0,
+                    ),
+                );
+            }
+        }
         if let Some(depths) = tracker.pedals.remove(&port_id) {
             for (channel, depth) in depths.into_iter().enumerate() {
                 if depth != 0 {
-                    tracker.update_pedal(now_us, channel as u8);
+                    tracker.update_pedal(now_us, port_id, channel as u8);
                 }
             }
         }
@@ -357,6 +376,9 @@ pub struct LiveNoteStateTracker {
     cc88: BTreeMap<u16, Cc88StateMachine>,
     spans: Vec<LiveNoteSpan>,
     controls: crate::StringControls,
+    computer_controls: crate::StringControls,
+    // Routed expression is last-writer-wins within a channel.
+    expression_owner: [Option<u16>; 16],
     pedals: BTreeMap<u16, [u8; 16]>,
 }
 
@@ -376,18 +398,22 @@ impl LiveNoteStateTracker {
         } = ready.into();
         if let ParsedMidiMessage::ControlChange {
             channel,
-            controller: cc @ (CC_SUSTAIN | CC_RESET_CONTROLLERS),
+            controller: cc @ (CC_SUSTAIN | CC_RESET_CONTROLLERS | 11),
             value,
         } = event.parse()
         {
-            if cc == CC_RESET_CONTROLLERS {
-                self.controls.push(emit_us, event);
+            let port = event.port_id;
+            if cc != CC_SUSTAIN {
+                if port != 0 {
+                    self.expression_owner[usize::from(channel)] = (cc == 11).then_some(port);
+                }
+                self.controls_mut(port).push(emit_us, event);
             }
-            self.pedals.entry(event.port_id).or_default()[usize::from(channel)] =
-                if cc == CC_RESET_CONTROLLERS { 0 } else { value };
-            self.update_pedal(emit_us, channel);
-        } else {
-            self.controls.push(emit_us, event);
+            if cc != 11 {
+                self.pedals.entry(port).or_default()[usize::from(channel)] =
+                    if cc == CC_RESET_CONTROLLERS { 0 } else { value };
+                self.update_pedal(emit_us, port, channel);
+            }
         }
         let resolved = self
             .cc88
@@ -453,6 +479,7 @@ impl LiveNoteStateTracker {
     /// Prunes released spans that have completely scrolled off the rising window (`end_us < cutoff_us`).
     pub fn prune_before(&mut self, cutoff_us: u64) {
         self.controls.prune(cutoff_us);
+        self.computer_controls.prune(cutoff_us);
         self.spans
             .retain(|s| s.end_us.is_none_or(|end| end >= cutoff_us));
     }
@@ -464,16 +491,33 @@ impl LiveNoteStateTracker {
         &self.spans
     }
 
-    /// Per-channel pedal and expression history for light strings.
+    /// Per-channel pedal and expression history for routed hardware strings.
+    #[must_use]
     pub fn controls(&self) -> &crate::StringControls {
         &self.controls
+    }
+
+    /// Independent pedal and expression history for computer keyboard strings.
+    #[must_use]
+    pub fn computer_controls(&self) -> &crate::StringControls {
+        &self.computer_controls
+    }
+
+    fn controls_mut(&mut self, port: u16) -> &mut crate::StringControls {
+        if port == 0 {
+            &mut self.computer_controls
+        } else {
+            &mut self.controls
+        }
     }
 
     /// Returns the maximum current sustain depth across live channels.
     #[inline]
     #[must_use]
     pub fn sustain_cc64(&self) -> u8 {
-        self.controls.max_pedal()
+        self.controls
+            .max_pedal()
+            .max(self.computer_controls.max_pedal())
     }
 
     /// Sustain contribution to the background from visible parts and computer keys.
@@ -493,16 +537,17 @@ impl LiveNoteStateTracker {
             .unwrap_or(0)
     }
 
-    fn update_pedal(&mut self, us: u64, channel: u8) {
+    fn update_pedal(&mut self, us: u64, port: u16, channel: u8) {
         let depth = self
             .pedals
-            .values()
-            .map(|p| p[usize::from(channel)])
+            .iter()
+            .filter(|&(&id, _)| (id == 0) == (port == 0))
+            .map(|(_, p)| p[usize::from(channel)])
             .max()
             .unwrap_or(0);
-        self.controls.push(
+        self.controls_mut(port).push(
             us,
-            TimestampedMidiEvent::control_change(us, channel, 64, depth, 0, 0),
+            TimestampedMidiEvent::control_change(us, channel, 64, depth, port, 0),
         );
     }
 
@@ -511,6 +556,8 @@ impl LiveNoteStateTracker {
         self.cc88.clear();
         self.spans.clear();
         self.controls = crate::StringControls::default();
+        self.computer_controls = crate::StringControls::default();
+        self.expression_owner.fill(None);
         self.pedals.clear();
     }
 
@@ -534,6 +581,28 @@ impl LiveNoteSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computer_and_routed_pedals_have_independent_histories() {
+        let mut tracker = LiveNoteStateTracker::new();
+        let mut queue = LiveVisualDelayQueue::with_capacity(16);
+        for (port, depth) in [(0, 100), (1, 60), (2, 80)] {
+            tracker.apply_event(TimestampedMidiEvent::control_change(
+                1, 0, 64, depth, port, 0,
+            ));
+        }
+        assert_eq!(tracker.controls().max_pedal(), 80);
+        assert_eq!(tracker.computer_controls().max_pedal(), 100);
+        tracker.apply_event(TimestampedMidiEvent::control_change(2, 0, 121, 0, 2, 0));
+        tracker.prune_before(3);
+        assert_eq!(tracker.controls().max_pedal(), 60);
+        assert_eq!(tracker.sustain_cc64(), 100);
+        queue.discard_port(0, 4, &mut tracker);
+        assert_eq!(tracker.computer_controls().max_pedal(), 0);
+        assert_eq!(tracker.sustain_cc64(), 60);
+        tracker.clear();
+        assert_eq!(tracker.sustain_cc64(), 0);
+    }
 
     #[test]
     fn delayed_prefixes_follow_port_and_connection_boundaries() -> Result<(), SceneError> {

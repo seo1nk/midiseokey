@@ -25,6 +25,7 @@ const BLOCKS: usize = 32;
 
 #[derive(Default)]
 struct State {
+    feed: Arc<crate::broadcast::Feed>,
     mode: AtomicU8,
     tapped: AtomicBool,
     peaks: [AtomicU32; 2],
@@ -101,6 +102,7 @@ pub(crate) struct Control {
 }
 
 pub(crate) struct Monitor {
+    local: crate::broadcast::Stage,
     state: Arc<State>,
     output: Option<Producer<MasterBlock>>,
     split: Option<Box<Split>>,
@@ -116,6 +118,7 @@ pub(crate) fn pair() -> (Control, Monitor) {
             commands: None,
         },
         Monitor {
+            local: Default::default(),
             state,
             output: Some(tx),
             split: None,
@@ -136,13 +139,11 @@ impl Control {
         MonitorStatus {
             split,
             pending: matches!(mode, STARTING | STOPPING),
-            master_peaks: if split {
+            master_peaks: {
                 self.state
                     .peaks
                     .each_ref()
                     .map(|p| f32::from_bits(p.load(Ordering::Relaxed)))
-            } else {
-                [direct.peak_left, direct.peak_right]
             },
             master_warning: if split {
                 self.state.warning.load(Ordering::Acquire)
@@ -225,6 +226,11 @@ fn publish(
     left: &[f32],
     right: &[f32],
 ) {
+    for (peak, channel) in state.peaks.iter().zip([left, right]) {
+        let value = channel.iter().fold(0f32, |v, s| v.max(s.abs()));
+        peak.store(value.to_bits(), Ordering::Relaxed);
+    }
+    state.feed.publish(left, right);
     if !state.tapped.load(Ordering::Acquire) {
         return;
     }
@@ -321,6 +327,18 @@ impl Split {
 }
 
 impl Monitor {
+    pub fn feed(&self) -> Arc<crate::broadcast::Feed> {
+        self.state.feed.clone()
+    }
+
+    pub fn begin_block(&self, frames: usize) {
+        self.state.feed.begin_block(frames);
+    }
+
+    pub fn local(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) -> [f32; 2] {
+        self.state.feed.local(&mut self.local, rate, left, right)
+    }
+
     pub fn active(&self) -> bool {
         self.split.is_some()
     }
@@ -359,7 +377,9 @@ impl Monitor {
         }
     }
 
-    pub fn reset(&self) {
+    pub fn reset(&mut self) {
+        self.local = Default::default();
+        self.state.feed.reset();
         if let Some(split) = &self.split {
             let next = split
                 .handoff
@@ -502,10 +522,6 @@ impl Worker {
             rack.arena.process_subblock(l, r, events, &block.transport);
             if self.stale(&block) {
                 continue;
-            }
-            for (peak, channel) in self.state.peaks.iter().zip([&*l, &*r]) {
-                let value = channel.iter().fold(0f32, |v, s| v.max(s.abs()));
-                peak.store(value.to_bits(), Ordering::Relaxed);
             }
             publish(
                 &self.state,

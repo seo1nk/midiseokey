@@ -222,7 +222,7 @@ impl ControlWindowView {
             let mut paths = column()
                 .gap_1()
                 .child(caption("You hear Grand Piano without FX"))
-                .child(caption("Internal Master only · VST3 + FX"));
+                .child(caption("Master · VST3 + FX"));
             if status.dropped_blocks > 0 {
                 paths = paths.child(
                     caption(format!("Master dropped {} blocks", status.dropped_blocks))

@@ -486,6 +486,13 @@ impl ControlWindowView {
         let (width, height) = vo_preset.dimensions_px();
         let [x, y] = ctrl_ref.capture_origin();
         let capture_status = ctrl_ref.capture_status();
+        let master = ctrl_ref.master_device().and_then(|_| ctrl_ref.output_levels(msk_audio::OutputBus::Master));
+        let (routing_label, routing_color) = match master {
+            Some(s) if s.failed => ("Audio routing · Disconnected", ACCENT_AMBER),
+            Some(s) if s.muted || s.gain_percent == 0 => ("Audio routing · Master muted", ACCENT_AMBER),
+            Some(_) => ("Audio routing · Master on", ACCENT_GREEN),
+            None => ("Audio routing", ACCENT_GREEN),
+        };
         let mut geometry = div().flex().flex_wrap().items_center().gap_1();
         for (field, label, value) in [
             (CaptureField::Width, "W", width),
@@ -572,7 +579,22 @@ impl ControlWindowView {
                     .child(res_row)
                     .child(geometry),
             )
-            .child(row().gap_6().child(bg_row).child(obs_offset_row))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(bg_row)
+                    .child(obs_offset_row)
+                    .child(
+                        pill_btn(
+                            "routing",
+                            routing_label,
+                            master.is_some(),
+                            routing_color,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.open_routing(cx))),
+                    ),
+            )
             .children(geometry_help.map(caption))
     }
 }

@@ -8,7 +8,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 
 [Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
 
-Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. A dedicated OBS audio output, WAV recording and video export are planned.
+Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. Send [Master audio to OBS](#send-master-audio-to-obs) through a separate output device. WAV recording and video export are planned.
 
 ## Key Features
 
@@ -154,7 +154,7 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
 - The top panel shows the active output. **Estimated output** adds the measured buffer, driver latency and active instrument and effect delays. It shows **Unknown** until the first callback or if driver latency is unavailable. A bypassed FX delay is listed separately and excluded from the estimate.
 - **Late callbacks** counts blocks that took longer to render than the duration of their audio. **Dropped MIDI events** counts losses on the audio path. Check the change in these session counters while playing. See the [measurement procedure](docs/latency-measurement.md) for timing from MIDI input to analog output.
-- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
+- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
 - The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
 
 ### Open a MIDI file while the app is running
@@ -228,7 +228,7 @@ After loading a VST3 instrument, open **Sound → Monitor**. The built-in piano 
 
 In **Low latency**, adjust **Monitor volume** for your headphones. **Master reverb** and the plug-in editor affect only the Master. The app reports dropped Master blocks if processing falls behind. Both live notes and song playback follow this routing.
 
-The Master is available inside the audio engine. OBS cannot yet select it as a separate device. Capturing the app's speaker output will capture the piano in Low latency mode. Switch between phrases because held notes may be cut off during the handoff. Return to **Direct** to hear your VST3 edits or change instruments.
+Choose a separate destination under **Broadcast → Audio routing**. Capturing the speaker output will capture the piano in Low latency mode. Switch between phrases because held notes may be cut off during the handoff. Return to **Direct** to hear your VST3 edits or change instruments.
 
 To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano.
 
@@ -258,6 +258,20 @@ The CLI runs plugin code in its own process. The host-side `QuarantineScanner` e
 ---
 
 ## OBS Capture Guide
+
+### Send Master audio to OBS
+
+Use a second audio output with a matching input that OBS can capture. This can be a virtual cable on macOS or Windows, or a separate audio interface with loopback. The app does not install a driver. A second pair of speakers alone will not route audio to OBS.
+
+1. Set **Audio settings…** to your headphones or speakers. Match the virtual cable or loopback device to the same sample rate. For a VST3 sound on stream and a dry piano in your headphones, choose **Sound → Monitor → Low latency**.
+2. Open **Broadcast → Audio routing**. Under **Master**, select the cable's playback device or the loopback output, then click **Enable Master**. If the list is empty, check the sample rate and click **Refresh**. Master starts off each session.
+3. In OBS, add an audio input capture source for the matching recording endpoint. Exclude desktop audio, the Monitor output and any duplicate app audio capture. For video, use ViewOnly as described below.
+4. **Before going live**, click **Test** on each row. The Monitor tone should be audible locally only. The Master tone should register in OBS only. Both outputs have independent volume, mute and stereo meters. The Master test tone goes to the stream if you are live.
+5. Play a few notes and mute one side at a time. Make a short recording and check the result. Stop the separate send with **Disable Master**.
+
+Monitor and Master currently require distinct device names. The Master uses the first two channels of its device, or a mono downmix on a single-channel device. The separate output buffers audio independently. ViewOnly still shares the control window's timing, so verify sync on a recording before streaming.
+
+### Capture the ViewOnly window
 
 1. In **Broadcast**, click **Open ViewOnly** and choose `1280×720`, `1920×1080`, or `1920×360`. For a custom size, click **W** or **H**, type a pixel count and press **Enter**. **Esc** cancels the edit.
 2. On macOS, drag the window or enter **X** and **Y** in logical points relative to the display's top-left corner. **Lock** prevents accidental dragging. The app restores the size, display, position and lock state from `~/Library/Application Support/midiseokey/view-only.json`.

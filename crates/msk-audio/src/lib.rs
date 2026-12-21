@@ -11,6 +11,7 @@
 //!   latency query of the actually opened device (resolved by name to its `AudioDeviceID`) + headless offline path
 
 pub mod arena;
+mod broadcast;
 pub mod command;
 pub mod denormal;
 pub mod engine;
@@ -26,6 +27,7 @@ pub mod velocity_bridge;
 pub use arena::{
     DEFAULT_PDC_WARNING_THRESHOLD_MS, MAX_SLOTS, PdcStatus, PluginSlot, RoutingPlan, SlotArena,
 };
+pub use broadcast::{OutputBus, OutputLevels};
 pub use command::{AudioCommand, AudioGarbage};
 pub use denormal::ScopedDenormalGuard;
 pub use engine::{

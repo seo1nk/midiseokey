@@ -1,11 +1,14 @@
 //! Audio output settings live only in the control window.
 use super::*;
+mod routing;
 use msk_audio::{
     AudioOutputDeviceInfo, AudioTelemetrySnapshot, OutputSettings, list_output_devices,
 };
 
 #[derive(Default)]
 pub(super) struct AudioPanel {
+    routing: bool,
+    selected: Option<String>,
     devices: Vec<AudioOutputDeviceInfo>,
     draft: Option<OutputSettings>,
     error: Option<String>,
@@ -66,6 +69,14 @@ impl AudioPanel {
 
 impl ControlWindowView {
     pub(super) fn open_audio(&mut self, cx: &mut Context<Self>) {
+        self.open_outputs(false, cx);
+    }
+
+    pub(super) fn open_routing(&mut self, cx: &mut Context<Self>) {
+        self.open_outputs(true, cx);
+    }
+
+    fn open_outputs(&mut self, routing: bool, cx: &mut Context<Self>) {
         self.capture_edit = None;
         self.controller.update(cx, AppController::release_pc_keys);
         let scan = cx.background_spawn(async { list_output_devices() });
@@ -76,6 +87,7 @@ impl ControlWindowView {
                 if let Some(panel) = &mut view.audio_panel {
                     panel.scan = None;
                     match result {
+                        Ok(devices) if routing => panel.devices = devices,
                         Ok(devices) => panel.populate(devices, current.as_ref()),
                         Err(err) => panel.error = Some(err.to_string()),
                     }
@@ -83,16 +95,23 @@ impl ControlWindowView {
                 }
             });
         });
-        // Poll only while the panel is open. Exclude the continuously moving
-        // transport and meters so an idle panel does not redraw every tick.
+        // Only routing needs live meters. Device settings poll slower diagnostics.
         let monitor = cx.spawn(async move |this, cx| {
             let mut previous = None;
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(500))
+                    .timer(std::time::Duration::from_millis(if routing {
+                        66
+                    } else {
+                        500
+                    }))
                     .await;
                 if this
                     .update(cx, |view, cx| {
+                        if routing {
+                            cx.notify();
+                            return;
+                        }
                         let t = view.controller.read(cx).telemetry();
                         let values = (
                             t.has_measured_buffer,
@@ -115,6 +134,7 @@ impl ControlWindowView {
             }
         });
         self.audio_panel = Some(AudioPanel {
+            routing,
             scan: Some(task),
             _monitor: Some(monitor),
             ..Default::default()
@@ -144,6 +164,9 @@ impl ControlWindowView {
     }
 
     pub(super) fn render_audio(&self, panel: &AudioPanel, cx: &Context<Self>) -> Div {
+        if panel.routing {
+            return self.render_routing(panel, cx);
+        }
         let ctrl = self.controller.read(cx);
         let active = ctrl.audio_settings();
         let current = match active.as_ref() {
@@ -444,6 +467,14 @@ fn label(text: &'static str) -> Div {
     div().text_xs().text_color(rgb(TEXT_MUTED)).child(text)
 }
 
+fn compatible_master(device: &AudioOutputDeviceInfo, monitor: &OutputSettings) -> bool {
+    device.name != monitor.device_name
+        && device
+            .modes
+            .iter()
+            .any(|mode| mode.sample_rate == monitor.sample_rate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +508,27 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn master_requires_a_distinct_output_supporting_the_monitor_rate() {
+        let monitor = OutputSettings {
+            device_name: "USB".into(),
+            sample_rate: 48000,
+            buffer_frames: 128,
+        };
+        assert!(!compatible_master(
+            &device("USB", 48000, vec![128]),
+            &monitor
+        ));
+        assert!(!compatible_master(
+            &device("Cable", 44100, vec![128]),
+            &monitor
+        ));
+        assert!(compatible_master(
+            &device("Cable", 48000, vec![128]),
+            &monitor
+        ));
+    }
+
     #[test]
     fn changing_devices_drops_incompatible_rates_and_fixed_buffers() {
         let mut p = AudioPanel::default();

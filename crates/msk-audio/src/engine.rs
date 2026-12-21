@@ -584,7 +584,7 @@ fn drain_hardware(
 /// Strictly lock-free and zero-allocation inside [`Self::process_stereo`] and
 /// [`Self::process_interleaved`] once constructed.
 pub struct AudioEngineKernel {
-    monitor: crate::monitor::Monitor,
+    pub(crate) monitor: crate::monitor::Monitor,
     sample_rate: u32,
     arena: SlotArena,
     slicer: SubBlockSlicer,
@@ -657,6 +657,7 @@ impl AudioEngineKernel {
             return;
         }
         self.event_scratch.clear();
+        self.monitor.begin_block(buffer_frames);
         self.monitor.poll_return(&mut self.arena, &mut self.garbage_tx);
 
         // Snapshot both FIFO tails *before* acquiring the generation. Newer messages stay
@@ -738,22 +739,12 @@ impl AudioEngineKernel {
         self.telemetry
             .record_event_drops(self.scheduler.take_event_drops() + slice_drops);
 
-        // 6. Compute stereo peak levels and publish atomic telemetry.
-        let mut peak_l = 0.0_f32;
-        let mut peak_r = 0.0_f32;
-        for (&sl, &sr) in left[..total_frames]
-            .iter()
-            .zip(right[..total_frames].iter())
-        {
-            let al = sl.abs();
-            let ar = sr.abs();
-            if al > peak_l {
-                peak_l = al;
-            }
-            if ar > peak_r {
-                peak_r = ar;
-            }
-        }
+        // The local fader and test tone are downstream of both Master sends.
+        let peaks = self.monitor.local(
+            self.sample_rate,
+            &mut left[..total_frames],
+            &mut right[..total_frames],
+        );
 
         self.total_frames_processed = self
             .total_frames_processed
@@ -772,7 +763,7 @@ impl AudioEngineKernel {
             callback_anchor_us: anchor_us,
             buffer_frames: buffer_frames as u32,
             is_playing: self.scheduler.is_playing(),
-            peaks: [peak_l, peak_r],
+            peaks,
             pdc: self.arena.pdc_status(),
         });
     }
@@ -1107,6 +1098,8 @@ impl CallbackSlot {
 
 /// Active low-latency `cpal` hardware audio output stream owning the real-time [`AudioEngineKernel`].
 pub struct CpalAudioStream {
+    pub(crate) feed: Arc<crate::broadcast::Feed>,
+    pub(crate) master: Option<crate::broadcast::Device>,
     stream: Stream,
     slot: Arc<CallbackSlot>,
     config: AudioEngineConfig,
@@ -1226,6 +1219,8 @@ impl CpalAudioStream {
         }
         let latency = resolve_device_latency(&device, &device_name, default, config.sample_rate);
         let output = Self {
+            feed: kernel.monitor.feed(),
+            master: None,
             stream,
             slot,
             config,
@@ -1264,6 +1259,14 @@ impl CpalAudioStream {
         clock: MonotonicClock,
         configure: impl FnOnce(&mut SlotArena) -> Result<(), AudioError>,
     ) -> Result<(), AudioError> {
+        if let Some(master) = self.master_device() {
+            if settings.device_name == master {
+                return Err(AudioError::Stream("Monitor and Master need different devices.".into()));
+            }
+            if settings.sample_rate != self.sample_rate {
+                return Err(AudioError::Stream("Turn off Master before changing sample rate.".into()));
+            }
+        }
         let (device, format) = crate::output::resolve(settings)?;
         let (stream_cfg, config) = negotiate_output(
             &format,

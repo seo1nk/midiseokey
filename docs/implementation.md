@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次の実装はOUT-02のOBS向けMaster専用出力。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次の実装はOUT-03の配信経路の高負荷・切断・再開への対応。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01・02を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -25,7 +25,7 @@ Part別のMIDI保存・再読込までの確認範囲を示す。今後の変更
 | UC-5 独立した複数のMIDIキーボード | [同名の仮想CoreMIDI入力2つ](../crates/msk-midi/tests/virtual_inputs.rs)で同音とペダルの入力元を識別。アプリで仮想鍵盤2台＋ペダル1台の同時接続を確認。鍵域分割とペダル指定を含む[入出力テスト](../crates/msk-audio/tests/part_routing.rs)で通常・直近保存を再読込。非表示・ミュートのPartだけを録音する[選択テスト](../crates/msk-audio/tests/part_mix.rs)と[16入力の発音中にゲインを変えるテスト](../crates/msk-audio/tests/rt_no_alloc.rs)も実施。[別トラック保存と再生](../crates/msk-audio/tests/part_file.rs)で打鍵差・CC88・別体ペダルを確認 | 独立したUSB実機での演奏・抜線・再接続 |
 | UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、[再生Part一覧](../crates/msk-ui/src/control_view/song_parts.rs)、Part別の表示切替と色・記号の個別指定 | Part別の音源の選択 |
 | UC-4 作品出力 | MIDI保存と再生が可能 | WAVと動画の生成、完成ファイル検査 |
-| UC-1 View・配信 | Focus、ViewOnly、[Macの遮蔽・透過試験](wave4-validation.md)。内蔵ピアノのMonitorとAnalog Lab Vの内部MasterをライブMIDI・SMFの両方でメモリ内検証 | OBS専用出力と収録による同期検証 |
+| UC-1 View・配信 | Focus、ViewOnly、[Macの遮蔽・透過試験](wave4-validation.md)。内蔵ピアノのMonitorとAnalog Lab Vの内部MasterをライブMIDI・SMFの両方でメモリ内検証 | 仮想ケーブルまたはループバック機器を使ったOBS収録と同期検証 |
 
 ## Phase 1 · P0
 
@@ -88,7 +88,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 設計書 [第4節](architecture.md#sec-4)・[第5節](architecture.md#sec-5)。初回は1 Partで内蔵ピアノと既存VST3音源を別々に鳴らし、その後、複数のPartへ広げる。
 
 - [x] **OUT-01** [Sound → Monitor](../crates/msk-ui/src/control_view/sound.rs)からDirectとLow latencyを切り替える。全Partで1音源を共有する。通常時の1回描画、分離時のVST3相当の処理停止・復帰、4096サンプルの遅延、緊急消音を[自動テスト](../crates/msk-audio/tests/monitor.rs)で確認。[切替中の音声コールバック内のメモリ確保・解放ゼロ](../crates/msk-audio/tests/rt_no_alloc.rs)も確認。Macの[メモリ内検証](../crates/msk-ui/examples/vst3_render.rs)ではAnalog Lab Vと内蔵ピアノの分離でライブMIDI・SMFとも欠落0。USB鍵盤からアナログ出力までの実測はLAT-03で行う。
-- [ ] **OUT-02** OSごとにMasterだけをOBSへ渡せる出力先を用意する。機器またはチャンネル、試聴、メーターを用意し、片側のミュートで分離を確認できる。
+- [x] **OUT-02** [Broadcast → Audio routing](../crates/msk-ui/src/control_view/audio_panel/routing.rs)で同一サンプルレートの別機器を選び、Masterだけを送る。出力別の音量・ミュート・メーター・試聴を実装。[自動テスト](../crates/msk-audio/src/broadcast/tests.rs)で両経路の分離、バッファ長の違い、消音とキュー不足を確認。Macでは同じ内蔵機器で2本の無音ストリームを検証。実際の別機器・Windowsでの確認と[OBS収録](../README.md#send-master-audio-to-obs)は未実施。
 - [ ] **OUT-03** 配信経路の高負荷、キューあふれ、切断、再開を処理する。障害を画面に通知し、奏者の音とMIDI記録を継続する。Monitor音を配信へ自動混入させない。
 - [ ] **OUT-04** MasterのPart間で音源とFXの遅延差を補正する。申告遅延の異なる2つのPartの同時打鍵をそろえ、Monitorには配信の待ち時間を加えない。
 

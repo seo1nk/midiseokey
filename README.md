@@ -74,7 +74,7 @@ The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexan
 The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
 
 - In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
-- In **Display**, choose a theme, color notes by velocity, track or channel, and adjust the visual response and audio/visual offset.
+- In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response and audio/visual offset.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
 - **Record** starts a full MIDI take. **Stop recording** saves it to `./recordings/`.
 
@@ -103,6 +103,16 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 - Under **Envelope**, use the arrows to select **All channels** or one MIDI channel. **Piano** uses the built-in piano's register-dependent decay and continuous damper pedal (CC64). **Organ** holds, **Strings** swells and **Bass** decays quickly.
 - These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. Live and file inputs keep separate pedal and expression histories.
 
+### Set a part’s color and marker
+
+Open **Parts → Live inputs** or **Parts → MIDI file** and choose **Style** on a row. The swatch previews its color and marker. Both the control window and ViewOnly update as you play.
+
+- **Color** offers eight swatches. Click **Custom…** or the current hex value, type six hex digits or paste a value such as `#38BDF8`, then press **Enter** or click **Apply**. Press **Esc** to cancel entry. The display adjusts brightness with velocity, including for very dark and very light colors.
+- **Marker** offers **Round**, **Square** and **Diamond** for light strings. A filled marker shows the strike and a hollow one shows the release. Choose **Light strings** to see markers if you use **Bars**.
+- Each **Auto** button restores that setting alone to the current **Display → Color by** mode. Manual choices survive theme changes.
+
+Live styles are saved with input settings. When you open a recording that identifies a configured live part, it starts with that part’s current style. Other files start on Auto. Changing a file’s style affects only the open song and leaves live settings and MIDI data unchanged. File-specific edits reset when you open a file again.
+
 ### Play multiple keyboards and assign pedals
 
 1. Open **MIDI input → Set up inputs…**. Without saved assignments, the app opens the first input with a unique endpoint ID. Choose **Refresh** after connecting new devices.
@@ -130,6 +140,7 @@ Open **Parts → Live inputs** below the keyboard. Each row uses the same number
 |---|---|
 | Monitor | **Mute** silences the part. **Solo** keeps one or more parts audible. Mute takes priority. |
 | Volume and Pan | Drag a slider to adjust the built-in piano. Click its value to restore 100% volume or center pan. |
+| Style | Choose a note color and light string marker independently. |
 | Display | **Shown** or **Hidden** controls keys and bars in both the main window and ViewOnly. |
 | MIDI rec | **Armed** includes incoming notes and pedals in regular recording and the recent buffer. **Off** ends held notes and pedals in the recording. Previously captured events remain available. |
 
@@ -155,7 +166,7 @@ The current song keeps playing while the new file loads. Once ready, the new son
 
 Open **Parts → MIDI file** to see each part's name, track and channels. Format 0 files have one part per channel that plays notes. Format 1 files have one part per track that plays notes. Tempo and controller tracks still affect playback.
 
-- Choose **Color by part** to match the list markers to the light strings. **Display → Color by** also offers velocity, track and channel modes.
+- Choose **Color by part** for automatic colors and markers, or **Style** for individual choices. **Display → Color by** also offers velocity, track and channel modes.
 - Click **Shown** or **Hidden** to change what appears in Control and ViewOnly. The music and live recording continue unchanged. **Show all** restores the full display. Opening a file resets its visibility choices.
 - **Shared channel** means that parts have at least one MIDI channel in common. Pedals and other channel controls still reach every part on that channel.
 

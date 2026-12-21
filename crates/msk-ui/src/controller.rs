@@ -30,6 +30,8 @@ use msk_audio::{
 };
 mod inputs;
 mod input_session;
+mod appearance;
+pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
 use inputs::LiveInput;
@@ -285,6 +287,7 @@ struct IndexedSong {
     minimap: NoteDensityMinimap,
     controls: msk_scene::StringControls,
     visible_parts: Vec<bool>,
+    styles: Vec<Appearance>,
     visible_channels: u16,
 }
 
@@ -306,6 +309,7 @@ impl IndexedSong {
         Ok(Self {
             controls,
             visible_parts: vec![true; smf.parts.as_slice().len()],
+            styles: vec![Appearance::default(); smf.parts.as_slice().len()],
             visible_channels: smf
                 .parts
                 .as_slice()
@@ -350,6 +354,7 @@ impl IndexedSong {
             {
                 out.push(ProjectableNote {
                     part_index: index as u16,
+                    style: self.styles[index].style,
                     ..note.into()
                 });
             }
@@ -363,7 +368,7 @@ pub(crate) struct VisualFrame<'a> {
     pub song_notes: &'a [ProjectableNote],
     pub song_time: Option<u64>,
     pub visible_channels: u16,
-    pub live_part_count: u16,
+    pub live_styles: &'a [Appearance],
     pub live_notes: &'a [msk_scene::LiveNoteSpan],
     pub live_time: u64,
     pub pedal: f32,
@@ -380,6 +385,7 @@ pub struct AppController {
 
     // Hardware MIDI & PC keyboard test input
     pub(crate) input_layout: InputLayout,
+    live_styles: Vec<Appearance>,
     input_writer: Option<InputWriter>,
     pub(crate) input_warning: Option<String>,
     midi_ports: Vec<MidiPortInfo>,
@@ -396,6 +402,7 @@ pub struct AppController {
 
     // SMF playback, minimap, speed & A-B loop
     song: Option<IndexedSong>,
+    song_generation: u64,
     loaded_smf_name: String,
     smf_load: Option<Task<()>>,
     smf_open_error: Option<String>,
@@ -494,6 +501,7 @@ impl AppController {
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             input_layout,
+            live_styles: Vec::new(),
             input_writer: None,
             input_warning: None,
             midi_ports,
@@ -506,6 +514,7 @@ impl AppController {
             is_recording: false,
             recording_notice: None,
             song: None,
+            song_generation: 0,
             loaded_smf_name: String::from("No MIDI Loaded"),
             smf_load: None,
             smf_open_error: None,
@@ -775,7 +784,7 @@ impl AppController {
             song_time: (self.requested_playing.is_none() && self.cached_telemetry.is_playing)
                 .then_some(self.last_song_us),
             visible_channels: self.input_layout.visible_channels(),
-            live_part_count: self.input_layout.parts.len() as u16,
+            live_styles: &self.live_styles,
             live_notes: self.live_tracker.spans(),
             live_time: self.last_frame_us,
             pedal: self.pedal_smoother.value(),
@@ -982,12 +991,14 @@ impl AppController {
         cx.notify();
     }
 
-    fn install_loaded_smf(&mut self, song: IndexedSong, name: String) -> Result<(), UiError> {
+    fn install_loaded_smf(&mut self, mut song: IndexedSong, name: String) -> Result<(), UiError> {
+        song.inherit_styles(&self.input_layout, &self.live_styles);
         if let Some((handle, _)) = &mut self.audio {
             handle.load_prepared_smf(song.playback.clone())?;
             self.requested_playing = Some(false);
         }
         self.song = Some(song);
+        self.song_generation = self.song_generation.wrapping_add(1);
         self.visible_notes.clear();
         self.loaded_smf_name = name;
         self.ab_loop_a_us = None;

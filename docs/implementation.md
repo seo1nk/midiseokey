@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次の実装はVIS-01のPart別の色と記号の指定。** LAT-01・02、PART-01〜04、MIDI-01〜06を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次の実装はVIS-02の同音Partの描き分けと強弱・余韻の確認。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -23,7 +23,7 @@ Part別のMIDI保存・再読込までの確認範囲を示す。今後の変更
 |---|---|---|
 | UC-2 単体録音 | Macの仮想CoreMIDI入力で2チャンネルの打鍵・離鍵・CC64を送り、通常録音と直近2分の両方を保存。再読込で6イベントが一致し、内蔵音源の出力を確認 | USB実機の遅延、長時間負荷、WAV |
 | UC-5 独立した複数のMIDIキーボード | [同名の仮想CoreMIDI入力2つ](../crates/msk-midi/tests/virtual_inputs.rs)で同音とペダルの入力元を識別。アプリで仮想鍵盤2台＋ペダル1台の同時接続を確認。鍵域分割とペダル指定を含む[入出力テスト](../crates/msk-audio/tests/part_routing.rs)で通常・直近保存を再読込。非表示・ミュートのPartだけを録音する[選択テスト](../crates/msk-audio/tests/part_mix.rs)と[16入力の発音中にゲインを変えるテスト](../crates/msk-audio/tests/rt_no_alloc.rs)も実施。[別トラック保存と再生](../crates/msk-audio/tests/part_file.rs)で打鍵差・CC88・別体ペダルを確認 | 独立したUSB実機での演奏・抜線・再接続 |
-| UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、[再生Part一覧](../crates/msk-ui/src/control_view/song_parts.rs)、Part別の表示切替・自動配色と記号 | Partごとの上書き・保存と音源の選択 |
+| UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、[再生Part一覧](../crates/msk-ui/src/control_view/song_parts.rs)、Part別の表示切替と色・記号の個別指定 | 曲ごとの設定保存と音源の選択 |
 | UC-4 作品出力 | MIDI保存と再生が可能 | WAVと動画の生成、完成ファイル検査 |
 | UC-1 View・配信 | Focus、ViewOnly、[Macの遮蔽・透過試験](wave4-validation.md)。Analog Lab Vはライブ入力とSMFの両方でメモリ内の発音を確認 | MonitorとMasterの分離、OBS収録を使った同期検証 |
 
@@ -78,7 +78,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 
 設計書 [第7.2節](architecture.md#sec-7-2)。PART-01とMIDI-05の対応を利用する。
 
-- [ ] **VIS-01** Partごとに色・記号を個別指定し、自動設定に戻せるようにする。テーマを変えても手動指定を保ち、同じ色のPartも記号で区別できる。
+- [x] **VIS-01** ライブ入力と再生ファイルの各Partに[色・記号の設定画面](../crates/msk-ui/src/control_view/part_style.rs)を追加。色と記号を別々に自動設定に戻せる。[テーマ切替と同色の異なる記号](../crates/msk-scene/src/strings.rs)、[ライブ設定の保存・再読込と録音元の照合](../crates/msk-ui/src/controller/appearance.rs)、[両画面の一致](../crates/msk-ui/src/visualizer.rs)をテスト。曲ごとの設定保存はVIS-03で扱う。
 - [ ] **VIS-02** 同音の複数Partを鍵幅内で描き分ける。打鍵・離鍵、強弱、CC11、ペダルと減衰を保ち、手元とViewOnlyで同じPartの見た目が一致する。
 - [ ] **VIS-03** 曲ごとにPartの表示とトラック対応を保存する。再読込時に上書きを復元し、設定なしの既存MIDIも自動表示できる。
 

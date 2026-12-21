@@ -451,6 +451,7 @@ impl AppController {
         }
         self.inputs.sort_unstable_by_key(|input| input.slot);
         self.input_layout = layout;
+        self.refresh_live_styles();
         let offline = device_count.saturating_sub(self.inputs.len());
         self.status_message = open_warning.unwrap_or_else(|| {
             if offline > 0 {

@@ -49,6 +49,19 @@ pub enum ColoringMode {
     Part,
 }
 
+impl ColoringMode {
+    /// Palette position used by the automatic color and marker, or a velocity gradient.
+    #[must_use]
+    pub fn palette_index(self, part: u16, track: u16, channel: u8) -> Option<u16> {
+        match self {
+            Self::Velocity => None,
+            Self::Part => Some(part),
+            Self::Track => Some(track),
+            Self::Channel => Some(u16::from(channel)),
+        }
+    }
+}
+
 /// Background rendering and OBS capture compositing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BackgroundMode {
@@ -176,6 +189,43 @@ impl Default for VisualizerConfig {
     }
 }
 
+/// Independent overrides for one display part.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct PartStyle {
+    /// Base color before velocity modulation.
+    pub color: Option<msk_core::Oklch>,
+    /// Strike shape for light strings.
+    pub marker: Option<crate::strings::Marker>,
+}
+
+impl PartStyle {
+    /// Resolve the manual color or the current automatic display mode.
+    #[must_use]
+    pub fn color_at(
+        self,
+        theme: &ColorTheme,
+        index: Option<u16>,
+        velocity: f32,
+    ) -> msk_core::Oklch {
+        match (self.color, index) {
+            (Some(mut color), _) => {
+                // Leave headroom for both soft and loud strikes, even for black or white.
+                color.l = color.l.clamp(0.46, 0.82);
+                color.for_note_velocity(velocity)
+            }
+            (None, Some(i)) => theme.note_oklch_for_track(i, velocity),
+            (None, None) => theme.note_oklch_for_velocity(velocity),
+        }
+    }
+
+    /// Resolve the manual marker independently of the color.
+    #[must_use]
+    pub fn marker_at(self, index: Option<u16>) -> crate::strings::Marker {
+        self.marker
+            .unwrap_or_else(|| crate::strings::Marker::for_part(index.unwrap_or(0)))
+    }
+}
+
 /// Unified note span accepted by [`VisualizerProjector`] (either SMF or live input).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProjectableNote {
@@ -187,6 +237,8 @@ pub struct ProjectableNote {
     pub track_index: u16,
     /// Display part in this song, independent of the original track number.
     pub part_index: u16,
+    /// Display overrides for this part.
+    pub style: PartStyle,
     /// MIDI channel (`0..=15`).
     pub channel: u8,
     /// MIDI pitch (`0..=127`).
@@ -202,6 +254,7 @@ impl From<SmfNoteSpan> for ProjectableNote {
             start_us: s.start_us,
             end_us: Some(s.end_us),
             track_index: s.track_index,
+            style: PartStyle::default(),
             part_index: s.track_index,
             channel: s.channel,
             pitch: s.pitch,
@@ -217,6 +270,7 @@ impl From<LiveNoteSpan> for ProjectableNote {
             start_us: s.start_us,
             end_us: s.end_us,
             track_index: 0,
+            style: PartStyle::default(),
             part_index: u16::from(s.channel),
             channel: s.channel,
             pitch: s.pitch,
@@ -662,14 +716,12 @@ impl VisualizerProjector {
             if !overlaps && !is_active_hit && light < 0.01 {
                 continue;
             }
-            let base_oklch = match self.config.coloring_mode {
-                ColoringMode::Velocity => theme.note_oklch_for_velocity(visual_vel),
-                ColoringMode::Track => theme.note_oklch_for_track(note.track_index, visual_vel),
-                ColoringMode::Part => theme.note_oklch_for_track(note.part_index, visual_vel),
-                ColoringMode::Channel => {
-                    theme.note_oklch_for_track(u16::from(note.channel), visual_vel)
-                }
-            };
+            let index = self.config.coloring_mode.palette_index(
+                note.part_index,
+                note.track_index,
+                note.channel,
+            );
+            let base_oklch = note.style.color_at(&theme, index, visual_vel);
             let fill_rgba = base_oklch.to_rgba(1.0);
             if light >= 0.01 {
                 let entry = &mut resonance[(note.pitch - PIANO_MIN_PITCH) as usize];
@@ -981,7 +1033,8 @@ mod tests {
     #[test]
     fn smf_visual_time_compensates_audio_latency_and_manual_offset() {
         // Generated = 2_000_000 us, present == anchor, latency = 50_000 us, manual = +10_000 us, speed = 1.0
-        let t_vis = compute_smf_visual_time_us(2_000_000, 5_000_000, 5_000_000, 1.0, 50_000, 10_000);
+        let t_vis =
+            compute_smf_visual_time_us(2_000_000, 5_000_000, 5_000_000, 1.0, 50_000, 10_000);
         assert_eq!(t_vis, 1_940_000);
     }
 
@@ -999,6 +1052,7 @@ mod tests {
         )?;
 
         let smf_note = ProjectableNote {
+            style: PartStyle::default(),
             part_index: 0,
             start_us: 0,
             end_us: Some(1_000_000),
@@ -1023,6 +1077,7 @@ mod tests {
 
         assert!(scene.note_bars.is_empty());
         let live_note = ProjectableNote {
+            style: PartStyle::default(),
             part_index: 0,
             start_us: 4_500_000,
             end_us: None,

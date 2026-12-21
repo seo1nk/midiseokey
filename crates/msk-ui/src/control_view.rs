@@ -8,6 +8,7 @@ mod dock;
 mod icons;
 mod inputs;
 mod part_name;
+mod part_style;
 mod mixer;
 mod song_parts;
 mod reassign;
@@ -113,6 +114,7 @@ pub struct ControlWindowView {
     show_keys: Option<bool>,
     part_drag: Option<mixer::PartDrag>,
     show_song_parts: Option<bool>,
+    part_style: Option<part_style::Editor>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
     #[cfg(target_os = "macos")]
     au_page: usize,
@@ -166,6 +168,7 @@ impl ControlWindowView {
             show_keys: None,
             part_drag: None,
             show_song_parts: None,
+            part_style: None,
             dragging: None,
             #[cfg(target_os = "macos")]
             au_page: 0,
@@ -232,6 +235,9 @@ impl ControlWindowView {
             return;
         }
         let modifiers = event.keystroke.modifiers;
+        if self.style_key(&key, modifiers.secondary(cx), cx) {
+            return;
+        }
         if is_save_recent(event, cx) {
             self.controller.update(cx, AppController::save_recent);
             return;
@@ -311,7 +317,7 @@ impl ControlWindowView {
         }
         let shift_down =
             event.modifiers.shift && self.capture_edit.is_none() && self.audio_panel.is_none()
-            && self.assignments.is_none();
+            && self.assignments.is_none() && !self.editing_hex();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
     }
@@ -542,6 +548,11 @@ impl ControlWindowView {
 impl Render for ControlWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hud_hidden = self.controller.read(cx).is_hud_hidden();
+        if hud_hidden || self.part_style.as_ref().is_some_and(|e| {
+            self.controller.read(cx).style_info(&e.target).is_none()
+        }) {
+            self.part_style = None;
+        }
 
         let mut root = div()
             .id("midiseokey-control-root")

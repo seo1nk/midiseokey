@@ -81,15 +81,18 @@ impl ControlWindowView {
                 )),
             );
         let controller = self.controller.clone();
-        let config = ctrl.visualizer_config();
-        let theme = (config.coloring_mode == ColoringMode::Part).then_some(config.theme_id);
+        let view = cx.entity().downgrade();
         let list = gpui::uniform_list("song-parts", count, move |range, _, cx| {
-            let Some((map, visible)) = controller.read(cx).song_parts() else {
+            let ctrl = controller.read(cx);
+            let Some((map, visible)) = ctrl.song_parts() else {
                 return Vec::new();
             };
             range
                 .filter(|&i| i < visible.len())
-                .map(|i| song_row(&controller, map, i, visible[i], theme))
+                .map(|i| {
+                    let style = part_style::style_button(view.clone(), ctrl, ctrl.song_target(i), i);
+                    song_row(&controller, map, i, visible[i], style)
+                })
                 .collect()
         })
         .w_full()
@@ -107,7 +110,7 @@ fn song_row(
     map: &PlaybackParts,
     index: usize,
     shown: bool,
-    theme: Option<ColorThemeId>,
+    style: Div,
 ) -> Div {
     let part = &map.as_slice()[index];
     let shared =
@@ -115,7 +118,6 @@ fn song_row(
     let controller = ctrl.clone();
     row().w_full().px_5().h(px(44.)).gap_3().border_b_1().border_color(rgb(BORDER_SUBTLE))
         .child(caption((index + 1).to_string()).w(px(28.)))
-        .when_some(theme, |row, theme| row.child(crate::visualizer::part_swatch(index as u16, theme)))
         .child(div().id(("song-part-name", index)).flex_1().min_w_0().truncate()
             .text_color(rgb(if shown { TEXT_PRIMARY } else { TEXT_MUTED }))
             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -125,6 +127,7 @@ fn song_row(
         .child(div().w(px(108.)).when(shared, |d| d.child(
             caption("Shared channel").id(("shared", index)).text_color(rgb(ACCENT_AMBER))
                 .tooltip(hint("Pedals and other channel controls also affect parts using the same MIDI channel.")))))
+        .child(style)
         .child(pill_btn(("show-song-part", index), if shown { "Shown" } else { "Hidden" }, shown, ACCENT_CYAN)
             .w(px(76.)).text_center()
             .tooltip(hint("Show or hide this part in both windows"))

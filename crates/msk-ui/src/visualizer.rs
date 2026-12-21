@@ -26,9 +26,13 @@ struct WindowProjection {
     scene: VisualizerScene,
 }
 
-pub(crate) fn part_swatch(index: u16, theme: msk_core::ColorThemeId) -> impl IntoElement {
-    let shape = msk_scene::strings::Marker::for_part(index);
-    let color = rgba_to_hsla(ColorTheme::from_id(theme).note_color_for_track(index, 0.6));
+pub(crate) fn part_swatch(
+    style: msk_scene::PartStyle,
+    palette: Option<u16>,
+    theme: msk_core::ColorThemeId,
+) -> impl IntoElement {
+    let shape = style.marker_at(palette);
+    let color = rgba_to_hsla(style.color_at(&ColorTheme::from_id(theme), palette, 0.6).to_rgba(1.));
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -67,9 +71,14 @@ impl WindowProjection {
                 .map(|note| {
                     let mut projected = ProjectableNote::from(note);
                     if note.port_id == 0 {
-                        projected.part_index = frame.live_part_count;
-                    } else if frame.live_part_count == 1 {
-                        projected.part_index = 0;
+                        projected.part_index = frame.live_styles.len() as u16;
+                    } else {
+                        if frame.live_styles.len() == 1 {
+                            projected.part_index = 0;
+                        }
+                        if let Some(appearance) = frame.live_styles.get(usize::from(projected.part_index)) {
+                            projected.style = appearance.style;
+                        }
                     }
                     projected
                 }),
@@ -505,6 +514,7 @@ mod tests {
             ..Default::default()
         };
         let notes = [0, 1].map(|part_index| ProjectableNote {
+            style: Default::default(),
             start_us: 0,
             end_us: Some(1_000_000),
             track_index: part_index + 2,
@@ -521,7 +531,7 @@ mod tests {
                 song_notes: &notes,
                 song_time: Some(500_000),
                 visible_channels: 0,
-                live_part_count: 0,
+                live_styles: &[],
                 live_notes: &[],
                 live_time: 0,
                 pedal: 0.,
@@ -546,14 +556,21 @@ mod tests {
     #[test]
     fn two_windows_reuse_independent_layouts_and_read_the_same_live_frame() -> Result<(), SceneError>
     {
+        use crate::controller::Appearance;
+        use msk_scene::{PartStyle, strings::Marker};
         let config = VisualizerConfig::default();
+        let style = PartStyle {
+            marker: Some(Marker::Diamond),
+            color: Some(msk_core::Oklch::new(0.67, 0.13, 185.)),
+        };
+        let live_styles = [Appearance { style, ..Default::default() }];
         let live = [LiveNoteSpan {
             port_id: 1,
             start_us: 100,
             end_us: None,
             physical_start_us: 100,
             physical_end_us: None,
-            channel: 0,
+            channel: 15,
             pitch: 60,
             velocity_norm: 0.5,
         }];
@@ -562,7 +579,7 @@ mod tests {
             song_notes: &[],
             song_time: None,
             visible_channels: u16::MAX,
-            live_part_count: 1,
+            live_styles: &live_styles,
             live_notes: &live,
             live_time: 500_100,
             pedal: 0.6,
@@ -582,6 +599,15 @@ mod tests {
             assert_eq!(o.scene.viewport, wide);
             assert_eq!(c.scene.pedal_smoothed, o.scene.pedal_smoothed);
             assert_eq!(c.scene.visual_time_us, o.scene.visual_time_us);
+            let control_bar = &c.scene.note_bars[0];
+            let obs_bar = &o.scene.note_bars[0];
+            assert_eq!(control_bar.fill_rgba, obs_bar.fill_rgba);
+            assert_eq!(control_bar.trace.map(|t| t.marker), Some(Marker::Diamond));
+            assert_eq!(obs_bar.trace.map(|t| t.marker), Some(Marker::Diamond));
+            assert_eq!(
+                control_bar.fill_rgba,
+                style.color_at(&ColorTheme::from_id(config.theme_id), None, control_bar.visual_velocity).to_rgba(1.)
+            );
             assert_eq!(
                 c.scene.note_bars[0].rect.height,
                 2.0 * o.scene.note_bars[0].rect.height

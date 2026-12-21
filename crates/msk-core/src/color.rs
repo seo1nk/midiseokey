@@ -116,6 +116,17 @@ pub struct Oklch {
 }
 
 impl Oklch {
+    /// Apply the same velocity response to a palette entry or a custom note color.
+    #[must_use]
+    pub fn for_note_velocity(self, velocity_norm: f32) -> Self {
+        let v = velocity_norm.clamp(0.0, 1.0);
+        Self::new(
+            (self.l + (v - 0.5) * 0.28).clamp(0.32, 0.96),
+            self.c * (0.80 + 0.35 * v),
+            self.h,
+        )
+    }
+
     /// Creates a new Oklch color with hue normalized into `[0.0, 360.0)`.
     #[inline]
     #[must_use]
@@ -452,10 +463,7 @@ impl ColorTheme {
     #[must_use]
     pub fn note_oklch_for_track(&self, track_index: u16, velocity_norm: f32) -> Oklch {
         let base = self.track_palette[(track_index as usize) % self.track_palette.len()];
-        let v = velocity_norm.clamp(0.0, 1.0);
-        let l = (base.l + (v - 0.5) * 0.28).clamp(0.32, 0.96);
-        let c = base.c * (0.80 + 0.35 * v);
-        Oklch::new(l, c, base.h)
+        base.for_note_velocity(velocity_norm)
     }
 
     /// Samples a track-specific sRGB color modulated by `velocity_norm`.

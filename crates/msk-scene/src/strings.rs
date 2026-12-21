@@ -304,13 +304,12 @@ impl<'a> Envelope<'a> {
             let step = ((end - start) as f64 * i as f64 / segments as f64).round() as u64;
             *level = self.held(if rising { start + step } else { end - step });
         }
-        let part = match coloring {
-            ColoringMode::Velocity => 0,
-            ColoringMode::Track => self.note.track_index,
-            ColoringMode::Part => self.note.part_index,
-            ColoringMode::Channel => u16::from(self.note.channel),
-        };
-        let marker = Marker::for_part(part);
+        let index = coloring.palette_index(
+            self.note.part_index,
+            self.note.track_index,
+            self.note.channel,
+        );
+        let marker = self.note.style.marker_at(index);
         StringTrace {
             marker,
             levels,
@@ -384,6 +383,7 @@ mod tests {
 
     fn note(pitch: u8, channel: u8) -> ProjectableNote {
         ProjectableNote {
+            style: crate::PartStyle::default(),
             part_index: 0,
             start_us: 100_000,
             end_us: Some(1_100_000),
@@ -496,6 +496,54 @@ mod tests {
         let keys = &earlier.keys[c4..];
         assert!(
             keys[0].resonance.a > keys[1].resonance.a && keys[1].resonance.a > keys[2].resonance.a
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn independent_part_overrides_survive_theme_changes() -> Result<(), SceneError> {
+        use msk_core::{ColorTheme, ColorThemeId, Oklch};
+
+        let mut notes = [note(60, 0), note(62, 1), note(64, 2)];
+        notes[0].style.color = Some(Oklch::new(0.7, 0.1, 135.));
+        notes[1].style.color = notes[0].style.color;
+        notes[1].style.marker = Some(Marker::Diamond);
+        notes[2].style.marker = Some(Marker::Square);
+
+        let render = |theme_id| {
+            project(
+                VisualizerConfig {
+                    theme_id,
+                    ..Default::default()
+                },
+                &notes,
+                700_000,
+                &StringControls::default(),
+                1.,
+            )
+        };
+        let gold = render(ColorThemeId::ObsidianGold)?;
+        let ice = render(ColorThemeId::IceCyan)?;
+        for scene in [&gold, &ice] {
+            let bars = &scene.note_bars;
+            assert_eq!(bars[0].fill_rgba, bars[1].fill_rgba);
+            assert!(bars.iter().map(|b| b.trace.map(|t| t.marker)).eq([
+                Some(Marker::Round),
+                Some(Marker::Diamond),
+                Some(Marker::Square)
+            ]));
+        }
+        assert_eq!(gold.note_bars[0].fill_rgba, ice.note_bars[0].fill_rgba);
+        assert_ne!(gold.note_bars[2].fill_rgba, ice.note_bars[2].fill_rgba);
+        let theme = ColorTheme::ice_cyan();
+        let style = notes[0].style;
+        assert_ne!(
+            style.color_at(&theme, None, 0.),
+            style.color_at(&theme, None, 1.)
+        );
+        assert_eq!(
+            notes[2].style.color_at(&theme, Some(2), 0.8),
+            theme.note_oklch_for_track(2, 0.8)
         );
         Ok(())
     }

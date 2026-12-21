@@ -149,7 +149,7 @@ pub(super) fn paint_contacts(window: &mut Window, ox: f32, oy: f32, scene: &Visu
             let r = (bar.rect.width * 0.28).clamp(1., 3.6);
             marker(
                 window,
-                Marker::Round,
+                bar.trace.map_or(Marker::Round, |trace| trace.marker),
                 x,
                 y,
                 r,

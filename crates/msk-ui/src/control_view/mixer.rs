@@ -363,7 +363,13 @@ impl ControlWindowView {
                                 .child(part.name.clone()),
                         )
                         .child(caption(source).truncate()),
-                );
+                )
+                .child(part_style::style_button(
+                    cx.entity().downgrade(),
+                    ctrl,
+                    crate::controller::StyleTarget::Live(part.id.clone()),
+                    index,
+                ));
             let opacity = if !enabled {
                 0.32
             } else if quiet {

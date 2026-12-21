@@ -25,7 +25,7 @@ pub use keyboard::{
 };
 pub use projector::{
     BackgroundMode, BackgroundVisual, ColoringMode, DEFAULT_HORIZON_GLOW_HEIGHT_PX,
-    DEFAULT_TIME_SPAN_SEC, FlowMode, HorizonGlowBand, ProjectableNote, ProjectedKey,
+    DEFAULT_TIME_SPAN_SEC, FlowMode, HorizonGlowBand, PartStyle, ProjectableNote, ProjectedKey,
     ProjectedNoteBar, Viewport, VisualizerConfig, VisualizerProjector, VisualizerScene,
     compute_smf_visual_time_us,
 };

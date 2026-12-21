@@ -22,6 +22,7 @@ impl ControlWindowView {
         self.capture_edit = None;
         self.dragging = None;
         self.part_drag = None;
+        self.part_style = None;
         self.tab = tab;
         cx.notify();
     }
@@ -81,7 +82,7 @@ impl ControlWindowView {
         let body = match self.tab {
             Tab::Sound => self.sound_panel(cx),
             Tab::Input => self.input_panel(cx),
-            Tab::Mixer => self.parts_panel(cx),
+            Tab::Mixer => self.style_panel(cx).unwrap_or_else(|| self.parts_panel(cx)),
             Tab::Display => self.display_panel(cx),
             Tab::Broadcast => self.broadcast_panel(cx),
             Tab::Instruments => self.instruments_panel(cx),

@@ -144,6 +144,16 @@ impl PlaybackParts {
         &self.parts
     }
 
+    /// All playback parts derived from a live part, including split Format 0
+    /// channels. Match the recording reference once, without using track names.
+    pub fn recorded_indices(&self, id: &PartId) -> impl Iterator<Item = usize> + '_ {
+        let key = recording_key(&id.0);
+        self.parts
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, part)| (part.recording_key == Some(key)).then_some(i))
+    }
+
     /// Finds the performing part for a zero-based track and channel pair.
     #[must_use]
     pub fn part_index(&self, track: u16, channel: u8) -> Option<usize> {

@@ -342,3 +342,42 @@ fn split_routing_and_velocity_prefix_use_no_heap_on_midi_thread() -> Result<(), 
     assert_eq!(sent, 5);
     Ok(())
 }
+
+#[test]
+fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Result<(), AudioError> {
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig::default())?;
+    let _unread = handle.take_master_output();
+    let mut l = [0.; 513];
+    let mut r = [0.; 513];
+    assert_no_rt_alloc("direct PCM tap and full FIFO", || {
+        for i in 0..20 {
+            kernel.process_stereo(&mut l, &mut r, i * 10_688);
+        }
+    });
+    assert_eq!(handle.monitor_status().dropped_blocks, 8);
+    handle.set_split_monitor(true, 0.9)?;
+    handle.push_live_midi(TimestampedMidiEvent::note_on(214_000, 0, 60, 100, 0, 0))?;
+    assert_no_rt_alloc("enter split and submit variable blocks", || {
+        kernel.process_stereo(&mut l, &mut r, 214_000);
+    });
+    assert!(handle.monitor_status().split);
+    handle.set_monitor_volume(0.5)?;
+    handle.panic()?;
+    assert_no_rt_alloc("split volume and panic", || {
+        kernel.process_stereo(&mut l, &mut r, 225_000);
+    });
+    handle.set_split_monitor(false, 0.9)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut now = 236_000;
+    while handle.monitor_status().pending {
+        assert_no_rt_alloc("return to direct", || {
+            kernel.process_stereo(&mut l, &mut r, now);
+        });
+        now += 10_688;
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!handle.monitor_status().split);
+    assert_eq!(handle.collect_garbage(), 1);
+    Ok(())
+}

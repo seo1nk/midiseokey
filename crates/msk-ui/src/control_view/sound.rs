@@ -27,12 +27,14 @@ impl ControlWindowView {
         }
     }
 
-    fn fader(&self, level: SoundLevel, cx: &Context<Self>) -> Div {
+    fn fader(&self, level: SoundLevel, split: bool, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let value = ctrl.sound_level(level);
         let enabled = level == SoundLevel::Piano || ctrl.reverb_enabled();
         let color = if enabled { ACCENT_GOLD } else { TEXT_MUTED };
         let name = match level {
+            SoundLevel::Piano if split => "Monitor volume",
+            SoundLevel::Reverb if split => "Master reverb",
             SoundLevel::Piano => "Piano volume",
             SoundLevel::Reverb => "Reverb",
         };
@@ -120,6 +122,9 @@ impl ControlWindowView {
             InstrumentSelection::Vst3 { name, .. } => ("VST3", name.as_str(), SOUND),
             InstrumentSelection::AudioUnit { name, .. } => ("Audio Unit", name.as_str(), SOUND),
         };
+        let monitor = ctrl.monitor_status();
+        let split = monitor.as_ref().is_some_and(|s| s.split);
+        let pending = monitor.as_ref().is_some_and(|s| s.pending);
         let change = row()
             .id("change")
             .gap_1()
@@ -145,7 +150,14 @@ impl ControlWindowView {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
                     )
-                    .child(change),
+                    .when(!pending && !split, |el| el.child(change))
+                    .when(split || pending, |el| {
+                        el.child(caption(if pending {
+                            "Switching monitor…"
+                        } else {
+                            "Select Direct to change"
+                        }))
+                    }),
             );
         let mut body = row()
             .w_full()
@@ -156,7 +168,7 @@ impl ControlWindowView {
             ctrl.selected_instrument(),
             InstrumentSelection::BuiltInPiano
         ) {
-            body = body.child(self.fader(SoundLevel::Piano, cx));
+            body = body.child(self.fader(SoundLevel::Piano, false, cx));
         } else {
             let mut details = column()
                 .flex_1()
@@ -181,15 +193,55 @@ impl ControlWindowView {
             }
             body = body.child(details);
         }
-        body.child(divider().h(px(56.)))
-            .child(self.fader(SoundLevel::Reverb, cx))
+        let body = body
+            .child(divider().h(px(56.)))
+            .child(self.fader(SoundLevel::Reverb, split, cx))
             .child(divider().h(px(56.)))
             .child(
                 column()
                     .gap_1()
                     .child(row().h(px(26.)).child("Touch response"))
                     .child(self.curve_buttons(false, cx)),
-            )
+            );
+        let Some(status) = monitor else {
+            return body;
+        };
+        let mut routing = row().w_full().gap_3().child("Monitor");
+        for (label, enabled) in [("Direct", false), ("Low latency", true)] {
+            let button = pill_btn(label, label, split == enabled, ACCENT_GOLD);
+            routing = routing.child(if pending {
+                button.opacity(0.55)
+            } else {
+                button.on_click(cx.listener(move |v, _, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.set_split_monitor(enabled, cx));
+                }))
+            });
+        }
+        if split {
+            let mut paths = column()
+                .gap_1()
+                .child(caption("You hear Grand Piano without FX"))
+                .child(caption("Internal Master only · VST3 + FX"));
+            if status.dropped_blocks > 0 {
+                paths = paths.child(
+                    caption(format!("Master dropped {} blocks", status.dropped_blocks))
+                        .text_color(rgb(ACCENT_GOLD)),
+                );
+            }
+            routing = routing.child(paths).child(divider().h(px(44.))).child(
+                self.fader(SoundLevel::Piano, true, cx)
+                    .when(pending, |el| el.opacity(0.55)),
+            );
+        } else {
+            routing = routing.child(
+                column()
+                    .gap_1()
+                    .child(caption("You hear the Master · VST3 + FX"))
+                    .child(caption("Choose Low latency to hear Grand Piano without FX.")),
+            );
+        }
+        column().w_full().gap_2().child(body).child(routing)
     }
 
     pub(super) fn curve_buttons(&self, visual: bool, cx: &Context<Self>) -> Div {

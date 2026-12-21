@@ -256,7 +256,7 @@ impl ControlWindowView {
         let enabled = matches!(
             ctrl.selected_instrument(),
             InstrumentSelection::BuiltInPiano
-        );
+        ) || ctrl.monitor_status().is_some_and(|s| s.split);
         let solo = layout.parts.iter().any(|p| p.solo);
         let header = strip()
             .h(px(42.))

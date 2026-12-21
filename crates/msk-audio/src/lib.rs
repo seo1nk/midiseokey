@@ -16,6 +16,7 @@ pub mod denormal;
 pub mod engine;
 pub mod error;
 pub mod latency;
+mod monitor;
 mod output;
 pub mod scheduler;
 pub mod slicer;
@@ -37,6 +38,7 @@ pub use latency::{
     HardwareLatencyInfo, OutputDeviceCandidate, OutputDeviceLatency, query_default_output_latency,
     query_output_device_latency, select_output_device,
 };
+pub use monitor::{MasterBlock, MasterOutput, MonitorStatus};
 pub use output::{AudioOutputDeviceInfo, OutputMode, OutputSettings, list_output_devices};
 pub use scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,

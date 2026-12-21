@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次の実装はVIS-03の曲ごとのPart表示設定の保存と復元。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次の実装はOUT-02のOBS向けMaster専用出力。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -23,9 +23,9 @@ Part別のMIDI保存・再読込までの確認範囲を示す。今後の変更
 |---|---|---|
 | UC-2 単体録音 | Macの仮想CoreMIDI入力で2チャンネルの打鍵・離鍵・CC64を送り、通常録音と直近2分の両方を保存。再読込で6イベントが一致し、内蔵音源の出力を確認 | USB実機の遅延、長時間負荷、WAV |
 | UC-5 独立した複数のMIDIキーボード | [同名の仮想CoreMIDI入力2つ](../crates/msk-midi/tests/virtual_inputs.rs)で同音とペダルの入力元を識別。アプリで仮想鍵盤2台＋ペダル1台の同時接続を確認。鍵域分割とペダル指定を含む[入出力テスト](../crates/msk-audio/tests/part_routing.rs)で通常・直近保存を再読込。非表示・ミュートのPartだけを録音する[選択テスト](../crates/msk-audio/tests/part_mix.rs)と[16入力の発音中にゲインを変えるテスト](../crates/msk-audio/tests/rt_no_alloc.rs)も実施。[別トラック保存と再生](../crates/msk-audio/tests/part_file.rs)で打鍵差・CC88・別体ペダルを確認 | 独立したUSB実機での演奏・抜線・再接続 |
-| UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、[再生Part一覧](../crates/msk-ui/src/control_view/song_parts.rs)、Part別の表示切替と色・記号の個別指定 | 曲ごとの設定保存と音源の選択 |
+| UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、[再生Part一覧](../crates/msk-ui/src/control_view/song_parts.rs)、Part別の表示切替と色・記号の個別指定 | Part別の音源の選択 |
 | UC-4 作品出力 | MIDI保存と再生が可能 | WAVと動画の生成、完成ファイル検査 |
-| UC-1 View・配信 | Focus、ViewOnly、[Macの遮蔽・透過試験](wave4-validation.md)。Analog Lab Vはライブ入力とSMFの両方でメモリ内の発音を確認 | MonitorとMasterの分離、OBS収録を使った同期検証 |
+| UC-1 View・配信 | Focus、ViewOnly、[Macの遮蔽・透過試験](wave4-validation.md)。内蔵ピアノのMonitorとAnalog Lab Vの内部MasterをライブMIDI・SMFの両方でメモリ内検証 | OBS専用出力と収録による同期検証 |
 
 ## Phase 1 · P0
 
@@ -66,7 +66,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 - [x] **MIDI-02** 入力元別に押鍵、CC64・66・67・88、ピッチベンドを保持する。[同音で抜線・再接続・経路変更を模擬](../crates/msk-audio/tests/part_routing.rs)し、もう一方の内蔵ピアノの出音を単独演奏とサンプル単位で比較。通常録音・直近保存も再読込した。[音声](../crates/msk-audio/src/engine.rs)・[録音とWAL](../crates/msk-midi/src/recording.rs)・[描画](../crates/msk-scene/src/delay_queue.rs)のキューあふれを個別に再現し、[音声復旧時のメモリ確保・解放がゼロ](../crates/msk-audio/tests/rt_no_alloc.rs)であることを確認。USB鍵盤2台での検証はMIDI-07に残す。
 - [x] **MIDI-03** 通常録音・直近2分・無音区切り保存で共通の起点からPart別の名前付きトラックを作る。[保存・再読込テスト](../crates/msk-audio/tests/part_file.rs)でFormat 1の時間差・ペダル・14 bitベロシティと、1 PartのFormat 0で複数チャンネルを維持することを確認。[負荷テスト](../crates/msk-audio/tests/rt_no_alloc/live_load.rs)で描画停止中も通常録音1,600音と直近保存1,200音が正しいトラックに入ることを確認。
 - [x] **MIDI-04** 直近2分・無音区切り保存とWAL復旧で、受信順から各イベントのPartを特定する。[履歴の上書きと切り出し境界](../crates/msk-midi/src/recording/tracks.rs)、[同時刻の割り当て変更・プロセス終了後の名前付きトラック復旧](../crates/msk-midi/tests/part_recovery.rs)、[破損した末尾と旧形式の復旧](../crates/msk-midi/src/wal.rs)、[復旧処理中の新規録音](../crates/msk-midi/src/recording/export.rs)を検証。
-- [x] **MIDI-05** [再生Part](../crates/msk-midi/src/playback_parts.rs)をFormat 0ではチャンネル別、Format 1では演奏トラック別に作成。[録音元の照合](../crates/msk-audio/tests/part_file.rs)、[同一チャンネル・テンポ専用トラック・ペダル中のシークとループ](../crates/msk-audio/tests/playback_parts.rs)、[トラック別CC88](../crates/msk-audio/src/scheduler.rs)、[両画面の色・記号](../crates/msk-ui/src/visualizer.rs)を検証。曲ごとの保存はVIS-03で扱う。
+- [x] **MIDI-05** [再生Part](../crates/msk-midi/src/playback_parts.rs)をFormat 0ではチャンネル別、Format 1では演奏トラック別に作成。[録音元の照合](../crates/msk-audio/tests/part_file.rs)、[同一チャンネル・テンポ専用トラック・ペダル中のシークとループ](../crates/msk-audio/tests/playback_parts.rs)、[トラック別CC88](../crates/msk-audio/src/scheduler.rs)、[両画面の色・記号](../crates/msk-ui/src/visualizer.rs)を検証。
 - [x] **MIDI-06** MIDI inputを機器ごとの選択式にする。接続中の各機器を個別に有効化・無効化でき、同一機種2台でも打鍵に反応する表示で識別できる。 [設定画面](../crates/msk-ui/src/control_view/inputs.rs)・[接続管理](../crates/msk-ui/src/controller/inputs.rs)
 - [ ] **MIDI-07** 実機検証。独立したUSBキーボード2台をCh.1のまま接続し、両方で中央ドを押す。Aのペダル操作、離鍵、抜線、再接続中もBの発音と録音が続く。両方を外して保存したMIDIを開き、演奏が別トラックで再現される。1台のチャンネル分割や仮想ポートだけで検証済みにしない。
 
@@ -78,9 +78,8 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 
 設計書 [第7.2節](architecture.md#sec-7-2)。PART-01とMIDI-05の対応を利用する。
 
-- [x] **VIS-01** ライブ入力と再生ファイルの各Partに[色・記号の設定画面](../crates/msk-ui/src/control_view/part_style.rs)を追加。色と記号を別々に自動設定に戻せる。[テーマ切替と同色の異なる記号](../crates/msk-scene/src/strings.rs)、[ライブ設定の保存・再読込と録音元の照合](../crates/msk-ui/src/controller/appearance.rs)、[両画面の一致](../crates/msk-ui/src/visualizer.rs)をテスト。曲ごとの設定保存はVIS-03で扱う。
+- [x] **VIS-01** ライブ入力と再生ファイルの各Partに[色・記号の設定画面](../crates/msk-ui/src/control_view/part_style.rs)を追加。色と記号を別々に自動設定に戻せる。[テーマ切替と同色の異なる記号](../crates/msk-scene/src/strings.rs)、[ライブ設定の保存・再読込と録音元の照合](../crates/msk-ui/src/controller/appearance.rs)、[両画面の一致](../crates/msk-ui/src/visualizer.rs)をテスト。再生Partの表示変更は曲を開いている間だけ有効とする。
 - [x] **VIS-02** 「光の弦」で同音を弾くPartごとに[弦と鍵盤際の光を分離](../crates/msk-scene/src/strings/lanes.rs)。[打鍵・離鍵・連打・強弱・CC11・ペダルの余韻・黒鍵の16パート同時押し](../crates/msk-scene/src/strings.rs)、[PC鍵盤と外部鍵盤のペダル履歴](../crates/msk-scene/src/delay_queue.rs)、[再生とライブが重なるときの両画面の投影](../crates/msk-ui/src/visualizer.rs)を自動テストで確認。
-- [ ] **VIS-03** 曲ごとにPartの表示とトラック対応を保存する。再読込時に上書きを復元し、設定なしの既存MIDIも自動表示できる。
 
 <a id="out"></a>
 
@@ -88,7 +87,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 
 設計書 [第4節](architecture.md#sec-4)・[第5節](architecture.md#sec-5)。初回は1 Partで内蔵ピアノと既存VST3音源を別々に鳴らし、その後、複数のPartへ広げる。
 
-- [ ] **OUT-01** 同じ音を直接聴く構成と、内蔵音源を別に聴く構成を切り替える。共通音色では不要な二重レンダリングを行わず、分離時はMonitorが配信用VST3の完了を待たない。
+- [x] **OUT-01** [Sound → Monitor](../crates/msk-ui/src/control_view/sound.rs)からDirectとLow latencyを切り替える。全Partで1音源を共有する。通常時の1回描画、分離時のVST3相当の処理停止・復帰、4096サンプルの遅延、緊急消音を[自動テスト](../crates/msk-audio/tests/monitor.rs)で確認。[切替中の音声コールバック内のメモリ確保・解放ゼロ](../crates/msk-audio/tests/rt_no_alloc.rs)も確認。Macの[メモリ内検証](../crates/msk-ui/examples/vst3_render.rs)ではAnalog Lab Vと内蔵ピアノの分離でライブMIDI・SMFとも欠落0。USB鍵盤からアナログ出力までの実測はLAT-03で行う。
 - [ ] **OUT-02** OSごとにMasterだけをOBSへ渡せる出力先を用意する。機器またはチャンネル、試聴、メーターを用意し、片側のミュートで分離を確認できる。
 - [ ] **OUT-03** 配信経路の高負荷、キューあふれ、切断、再開を処理する。障害を画面に通知し、奏者の音とMIDI記録を継続する。Monitor音を配信へ自動混入させない。
 - [ ] **OUT-04** MasterのPart間で音源とFXの遅延差を補正する。申告遅延の異なる2つのPartの同時打鍵をそろえ、Monitorには配信の待ち時間を加えない。

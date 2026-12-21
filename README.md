@@ -8,7 +8,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 
 [Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
 
-Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). Separate monitor and broadcast mixes, WAV recording and video export are also planned.
+Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. A dedicated OBS audio output, WAV recording and video export are planned.
 
 ## Key Features
 
@@ -145,7 +145,7 @@ Open **Parts → Live inputs** below the keyboard. Each row uses the same number
 | Display | **Shown** or **Hidden** controls keys and bars in both the main window and ViewOnly. |
 | MIDI rec | **Armed** includes incoming notes and pedals in regular recording and the recent buffer. **Off** ends held notes and pedals in the recording. Previously captured events remain available. |
 
-The piano mix applies to hardware inputs before the shared reverb. Song playback and computer keys keep their own volume. External instruments leave the monitor controls disabled. Display and MIDI recording stay independent, so you can mute and hide a part while recording it.
+The piano mix applies to hardware inputs before the shared reverb. Song playback and computer keys keep their own volume. With a VST3 instrument these controls are available in **Low latency** mode and affect only the piano you hear. Display and MIDI recording stay independent, so you can mute and hide a part while recording it.
 
 ### Choose an audio output
 
@@ -154,7 +154,7 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
 - The top panel shows the active output. **Estimated output** adds the measured buffer, driver latency and active instrument and effect delays. It shows **Unknown** until the first callback or if driver latency is unavailable. A bypassed FX delay is listed separately and excluded from the estimate.
 - **Late callbacks** counts blocks that took longer to render than the duration of their audio. **Dropped MIDI events** counts losses on the audio path. Check the change in these session counters while playing. See the [measurement procedure](docs/latency-measurement.md) for timing from MIDI input to analog output.
-- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
+- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
 - The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
 
 ### Open a MIDI file while the app is running
@@ -217,10 +217,24 @@ Open **Sound → Change instrument** to switch sounds. On macOS, choose **Scan A
 
 The host uses 32-bit floating-point audio, routes the first main output to stereo, and sends sample-offset notes and mapped MIDI controllers. The scanner’s editor check is advisory. Some editors only become available after the instrument is running. The picker currently supports one audio class per bundle. It does not yet host VST3 effects.
 
+#### Monitor the built-in piano
+
+After loading a VST3 instrument, open **Sound → Monitor**. The built-in piano remains the default when you launch the app.
+
+| Mode | You hear | Internal Master |
+|---|---|---|
+| **Direct** | Selected instrument and effects | Same audio, rendered once |
+| **Low latency** | Built-in Grand Piano without effects | VST3 instrument and effects on a separate worker |
+
+In **Low latency**, adjust **Monitor volume** for your headphones. **Master reverb** and the plug-in editor affect only the Master. The app reports dropped Master blocks if processing falls behind. Both live notes and song playback follow this routing.
+
+The Master is available inside the audio engine. OBS cannot yet select it as a separate device. Capturing the app's speaker output will capture the piano in Low latency mode. Switch between phrases because held notes may be cut off during the handoff. Return to **Direct** to hear your VST3 edits or change instruments.
+
 To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano.
 
 ```bash
 cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3"
+cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3" --split
 ```
 
 ### VST3 inspection

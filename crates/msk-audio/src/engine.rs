@@ -47,7 +47,7 @@ pub const DEFAULT_LIVE_MIDI_QUEUE_CAPACITY: usize = 2048;
 /// Default capacity of the Audio -> GC lock-free retired-object queue.
 pub const DEFAULT_GARBAGE_QUEUE_CAPACITY: usize = 256;
 /// Pre-allocated capacity of the per-block merged event buffer on the audio thread.
-const BLOCK_EVENT_SCRATCH_CAPACITY: usize = 1024;
+pub(crate) const BLOCK_EVENT_SCRATCH_CAPACITY: usize = 1024;
 /// Pre-allocated stereo callback scratch capacity (supports variable host callbacks up to 8192 frames).
 const INTERLEAVED_SCRATCH_CAPACITY: usize = 8192;
 
@@ -86,6 +86,7 @@ impl Default for AudioEngineConfig {
 
 /// Non-RT UI / controller handle communicating lock-free with [`AudioEngineKernel`].
 pub struct AudioEngineHandle {
+    monitor: crate::monitor::Control,
     submitted_commands: u64,
     command_tx: Producer<(u64, AudioCommand)>,
     hardware_capacity: usize,
@@ -216,6 +217,36 @@ impl AudioEngineHandle {
         Ok(())
     }
 
+    /// Switch between the selected instrument and an independent dry piano
+    /// monitor. The selected instrument and its FX always feed Master.
+    pub fn set_split_monitor(&mut self, enabled: bool, piano_volume: f64) -> Result<(), AudioError> {
+        self.ensure_connected()?;
+        let rate = self.telemetry_snapshot().sample_rate;
+        if let Some(split) = self.monitor.prepare(enabled, rate, piano_volume.clamp(0., 1.))?
+            && let Err(err) = self.send_command(AudioCommand::StartMonitor(split))
+        {
+            self.monitor.cancel_start();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Set only the split piano level, normalized to 0..1.
+    pub fn set_monitor_volume(&mut self, normalized: f64) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::MonitorVolume(normalized.clamp(0., 1.)))
+    }
+
+    /// Current output routing and post-FX activity.
+    #[must_use]
+    pub fn monitor_status(&self) -> crate::MonitorStatus {
+        self.monitor.status(&self.telemetry_snapshot())
+    }
+
+    /// Enable and claim the engine's only bounded Master PCM reader.
+    pub fn take_master_output(&mut self) -> Option<crate::MasterOutput> {
+        self.monitor.take_output()
+    }
+
     /// Sends a raw [`AudioCommand`] over the lock-free SPSC command ring.
     pub fn send_command(&mut self, cmd: AudioCommand) -> Result<(), AudioError> {
         self.ensure_connected()?;
@@ -238,6 +269,9 @@ impl AudioEngineHandle {
                 max_slots: MAX_SLOTS,
             });
         }
+        if cmd.is_rack_command() && self.monitor.uses_worker()? {
+            return self.monitor.send_to_worker(cmd);
+        }
         self.command_tx
             .push((self.panic_generation.load(Ordering::Relaxed), cmd))
             .map_err(|_| AudioError::CommandQueueFull)?;
@@ -246,7 +280,8 @@ impl AudioEngineHandle {
     }
 
     /// Whether the audio block that produced this snapshot has consumed all
-    /// submitted commands, including the out-of-band panic generation.
+    /// submitted callback commands, including the out-of-band panic generation.
+    /// Independent Master FX edits do not hold up transport or visualization.
     #[must_use]
     pub fn commands_applied(&self, snapshot: &AudioTelemetrySnapshot) -> bool {
         self.submitted_commands == snapshot.processed_commands
@@ -377,6 +412,7 @@ impl AudioEngineHandle {
             .garbage_rx
             .take()
             .ok_or_else(|| AudioError::Stream("audio collector already started".into()))?;
+        let wait_for_master = self.monitor.shutdown_waiter();
         // Poll off-RT so the audio callback never needs to wake a sleeping thread.
         // The producer lives in the stream kernel. Its destruction ends this worker.
         thread::Builder::new()
@@ -387,6 +423,7 @@ impl AudioEngineHandle {
                     thread::sleep(Duration::from_millis(10));
                 }
                 drain_garbage(&mut rx);
+                wait_for_master();
             })
             .map_err(|err| AudioError::Stream(err.to_string()))
     }
@@ -547,6 +584,7 @@ fn drain_hardware(
 /// Strictly lock-free and zero-allocation inside [`Self::process_stereo`] and
 /// [`Self::process_interleaved`] once constructed.
 pub struct AudioEngineKernel {
+    monitor: crate::monitor::Monitor,
     sample_rate: u32,
     arena: SlotArena,
     slicer: SubBlockSlicer,
@@ -619,6 +657,7 @@ impl AudioEngineKernel {
             return;
         }
         self.event_scratch.clear();
+        self.monitor.poll_return(&mut self.arena, &mut self.garbage_tx);
 
         // Snapshot both FIFO tails *before* acquiring the generation. Newer messages stay
         // queued for the next block, so a concurrent panic cannot discard post-panic notes.
@@ -636,11 +675,13 @@ impl AudioEngineKernel {
             }
             self.scheduler.reset_panic();
             self.arena.reset_all();
+            self.monitor.reset();
             self.applied_generation = generation;
         }
         self.drain_commands(commands);
 
-        self.arena.set_hardware_mix(self.mix_cons.read());
+        let gains = *self.mix_cons.read();
+        self.arena.set_hardware_mix(&gains);
         let velocity_curve = *self.velocity_cons.latest();
         drain_hardware(
             &mut self.hardware,
@@ -690,6 +731,7 @@ impl AudioEngineKernel {
             |sub_start, sub_l, sub_r, sub_events| {
                 let sub_transport = self.scheduler.transport_at(song_start, transport_base, sub_start);
                 arena.process_subblock(sub_l, sub_r, sub_events, &sub_transport);
+                self.monitor.route(sub_l, sub_r, sub_events, sub_transport, &gains);
             },
         );
 
@@ -858,49 +900,11 @@ impl AudioEngineKernel {
                 AudioCommand::ManagedHardwareMidi(slot, rx, flag) => {
                     retired[0] = self.hardware[slot].replace(rx, Some(flag));
                 }
-                AudioCommand::InsertSlot {
-                    slot_id,
-                    slot,
-                    new_routing,
-                } => {
-                    retired[0] = self
-                        .arena
-                        .insert_slot_rt(slot_id, slot, new_routing)
-                        .map(AudioGarbage::Slot);
-                }
-                AudioCommand::RemoveSlot {
-                    slot_id,
-                    new_routing,
-                } => {
-                    retired[0] = self
-                        .arena
-                        .remove_slot(slot_id, new_routing)
-                        .ok()
-                        .flatten()
-                        .map(AudioGarbage::Slot);
-                }
-                AudioCommand::UpdateRouting(plan) => {
-                    self.arena.update_routing(plan);
-                }
-                AudioCommand::SetSlotBypass { slot_id, bypassed } => {
-                    self.arena.set_slot_bypass(slot_id, bypassed);
-                }
-                AudioCommand::SetLiveBypassHighPdc(enabled) => {
-                    self.arena.set_live_bypass_high_pdc(enabled);
-                }
-                AudioCommand::SetPdcWarningThresholdMs(threshold_ms) => {
-                    self.arena.set_pdc_warning_threshold_ms(threshold_ms);
-                }
-                AudioCommand::RefreshSlotLatency { slot_id } => {
-                    self.arena.refresh_slot_latency(slot_id);
-                }
-                AudioCommand::SetSlotParameter {
-                    slot_id,
-                    param_id,
-                    normalized_value,
-                } => {
-                    self.arena
-                        .set_slot_parameter(slot_id, param_id, normalized_value);
+                AudioCommand::StartMonitor(split) => self.monitor.start(split, &mut self.arena),
+                AudioCommand::MonitorVolume(volume) => {
+                    if self.monitor.active() {
+                        self.arena.set_slot_parameter(0, msk_plugin::piano::PIANO_PARAM_VOLUME, volume);
+                    }
                 }
                 AudioCommand::LoadSmf(smf) => {
                     let (old_smf, old_ab) = self.scheduler.load_smf(smf, &mut self.event_scratch);
@@ -927,6 +931,7 @@ impl AudioEngineKernel {
                 }
                 // Intercepted by send_command before enqueue.
                 AudioCommand::Panic => {}
+                rack => retired[0] = self.arena.apply_command(rack).map(AudioGarbage::Slot),
             }
             reservation.fill_from_iter(retired.into_iter().flatten());
         }
@@ -960,7 +965,9 @@ pub fn create_audio_engine(
 
     let ui_release_mask = Arc::new(AtomicU16::new(0));
     let panic_generation = Arc::new(AtomicU64::new(0));
+    let (monitor_control, monitor) = crate::monitor::pair();
     let handle = AudioEngineHandle {
+        monitor: monitor_control,
         submitted_commands: 0,
         command_tx,
         ui_midi_tx,
@@ -975,6 +982,7 @@ pub fn create_audio_engine(
     };
 
     let kernel = AudioEngineKernel {
+        monitor,
         sample_rate: config.sample_rate,
         arena: SlotArena::new(config.sample_rate, config.pdc_warning_threshold_ms),
         slicer,
@@ -1066,6 +1074,10 @@ impl CallbackSlot {
             thread::yield_now();
         };
         if let Some(arena) = replacement {
+            if kernel.monitor.active() {
+                self.kernel.store(Some(kernel));
+                return Err(AudioError::Stream("Switch to Direct before changing the sample rate.".into()));
+            }
             // Never apply pending processors prepared for a previous rate.
             if kernel.command_rx.slots() != 0 {
                 self.kernel.store(Some(kernel));

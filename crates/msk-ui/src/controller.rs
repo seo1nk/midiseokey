@@ -443,6 +443,7 @@ pub struct AppController {
     editor_poll: Option<Task<()>>,
     selected_instrument: InstrumentSelection,
     piano_volume: u8,
+    monitor_volume: Option<u8>,
     reverb_mix: u8,
     reverb_enabled: bool,
     high_pdc_fx_added: bool,
@@ -551,6 +552,7 @@ impl AppController {
             editor_poll: None,
             selected_instrument: InstrumentSelection::BuiltInPiano,
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
+            monitor_volume: None,
             reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
             reverb_enabled: online,
             high_pdc_fx_added: false,
@@ -675,6 +677,7 @@ impl AppController {
     #[must_use]
     pub fn needs_animation(&self) -> bool {
         self.requested_playing.is_some()
+            || self.monitor_status().is_some_and(|s| s.pending)
             || self.cached_telemetry.is_playing
             || !self.delay_queue.is_empty()
             || !self.live_tracker.spans().is_empty()
@@ -1318,6 +1321,9 @@ impl AppController {
 
     pub(crate) fn sound_level(&self, level: SoundLevel) -> u8 {
         match level {
+            SoundLevel::Piano if matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) => {
+                self.monitor_volume.unwrap_or(self.piano_volume)
+            }
             SoundLevel::Piano => self.piano_volume,
             SoundLevel::Reverb => self.reverb_mix,
         }
@@ -1333,6 +1339,20 @@ impl AppController {
         if percent == self.sound_level(level) {
             return;
         }
+        if level == SoundLevel::Piano
+            && let Some(status) = self.monitor_status()
+        {
+            if status.split
+                && !status.pending
+                && self.send_audio(cx, |handle| {
+                    handle.set_monitor_volume(f64::from(percent) / 100.0)
+                })
+            {
+                self.monitor_volume = Some(percent);
+                cx.notify();
+            }
+            return;
+        }
         let Some(command) = level.command(&self.selected_instrument, percent) else {
             return;
         };
@@ -1343,6 +1363,36 @@ impl AppController {
             }
             cx.notify();
         }
+    }
+
+    pub(crate) fn monitor_status(&self) -> Option<msk_audio::MonitorStatus> {
+        if !matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) {
+            return None;
+        }
+        self.audio.as_ref().map(|(handle, _)| handle.monitor_status())
+    }
+
+    pub(crate) fn set_split_monitor(&mut self, split: bool, cx: &mut Context<Self>) {
+        let Some(status) = self.monitor_status() else {
+            return;
+        };
+        if status.pending || status.split == split {
+            return;
+        }
+        let volume = f64::from(self.sound_level(SoundLevel::Piano)) / 100.0;
+        if self.send_audio(cx, |handle| handle.set_split_monitor(split, volume)) {
+            self.wake_timeline(cx);
+            cx.notify();
+        }
+    }
+
+    fn instrument_change_blocked(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.monitor_status().is_some_and(|s| s.pending || s.split) {
+            self.status_message = "Wait for Direct monitoring before changing instruments.".into();
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
@@ -1463,6 +1513,9 @@ impl AppController {
         desc: &PluginDescriptor,
         cx: &mut Context<Self>,
     ) {
+        if self.instrument_change_blocked(cx) {
+            return;
+        }
         // A double click must not create two copies of a large sample library.
         if matches!(&self.selected_instrument, InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid)
         {
@@ -1565,6 +1618,9 @@ impl AppController {
 
     /// Switches Slot 0 to the built-in zero-allocation grand piano.
     pub fn select_builtin_piano(&mut self, cx: &mut Context<Self>) {
+        if self.instrument_change_blocked(cx) {
+            return;
+        }
         let Some((handle, _)) = &mut self.audio else {
             self.status_message = AudioError::Offline.to_string();
             cx.notify();
@@ -1593,6 +1649,9 @@ impl AppController {
 
     /// Switches Slot 0 to the specified macOS AudioUnit v2 instrument (`aumu`).
     pub fn select_au_instrument(&mut self, desc: &PluginDescriptor, cx: &mut Context<Self>) {
+        if self.instrument_change_blocked(cx) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let Some((handle, _)) = &mut self.audio else {
@@ -2228,6 +2287,7 @@ fn spawn_recording_task(
 
 fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
     cx.spawn(async move |this, cx| {
+        let mut last_drops = 0;
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let connected = this.update(cx, |controller, _| {
@@ -2251,7 +2311,9 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
                 }
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();
-                if prev_playing != controller.cached_telemetry.is_playing {
+                let drops = controller.monitor_status().map_or(0, |s| s.dropped_blocks);
+                if prev_playing != controller.cached_telemetry.is_playing || drops != last_drops {
+                    last_drops = drops;
                     cx.notify();
                 }
             });

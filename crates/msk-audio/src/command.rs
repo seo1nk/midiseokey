@@ -10,6 +10,12 @@ use crate::scheduler::{PreparedAbLoop, PreparedSeek, PreparedSmfPlayback};
 
 /// Control commands sent from UI / worker threads to the real-time audio thread via `rtrb`.
 pub enum AudioCommand {
+    /// Prepared dry monitor and Master worker for a block-boundary switch.
+    #[doc(hidden)]
+    StartMonitor(Box<crate::monitor::Split>),
+    /// Volume of the dry piano, never forwarded to a selected plug-in.
+    #[doc(hidden)]
+    MonitorVolume(f64),
     /// Switches to the new hardware input at a block boundary.
     HardwareMidi(rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
     /// Replaces only the specified hardware input (0..16).
@@ -80,6 +86,8 @@ pub enum AudioCommand {
 /// Retired heap objects sent from the real-time audio thread to a background collector thread
 /// via `rtrb` so `Drop` / `free()` NEVER executes on the audio thread.
 pub enum AudioGarbage {
+    /// Retired dry monitor and queue storage.
+    Monitor(Box<crate::monitor::Split>),
     /// Retire the overflow flag together with its receiver off the audio thread.
     ManagedHardwareMidi(
         rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>,
@@ -95,4 +103,58 @@ pub enum AudioGarbage {
     Seek(Box<PreparedSeek>),
     /// Retired A-B loop configuration.
     AbLoop(Box<PreparedAbLoop>),
+}
+
+impl AudioCommand {
+    pub(crate) fn is_rack_command(&self) -> bool {
+        matches!(
+            self,
+            Self::InsertSlot { .. }
+                | Self::RemoveSlot { .. }
+                | Self::UpdateRouting(_)
+                | Self::SetSlotBypass { .. }
+                | Self::SetLiveBypassHighPdc(_)
+                | Self::SetPdcWarningThresholdMs(_)
+                | Self::RefreshSlotLatency { .. }
+                | Self::SetSlotParameter { .. }
+        )
+    }
+}
+
+impl crate::SlotArena {
+    /// Apply to the single owner of the selected instrument and effects.
+    /// The callback must retire the displaced processor via its GC queue.
+    pub(crate) fn apply_command(&mut self, cmd: AudioCommand) -> Option<Box<PluginSlot>> {
+        match cmd {
+            AudioCommand::InsertSlot {
+                slot_id,
+                slot,
+                new_routing,
+            } => {
+                return self.insert_slot_rt(slot_id, slot, new_routing);
+            }
+            AudioCommand::RemoveSlot {
+                slot_id,
+                new_routing,
+            } => {
+                return self.remove_slot(slot_id, new_routing).ok().flatten();
+            }
+            AudioCommand::UpdateRouting(plan) => self.update_routing(plan),
+            AudioCommand::SetSlotBypass { slot_id, bypassed } => {
+                self.set_slot_bypass(slot_id, bypassed)
+            }
+            AudioCommand::SetLiveBypassHighPdc(enabled) => self.set_live_bypass_high_pdc(enabled),
+            AudioCommand::SetPdcWarningThresholdMs(ms) => self.set_pdc_warning_threshold_ms(ms),
+            AudioCommand::RefreshSlotLatency { slot_id } => self.refresh_slot_latency(slot_id),
+            AudioCommand::SetSlotParameter {
+                slot_id,
+                param_id,
+                normalized_value,
+            } => {
+                self.set_slot_parameter(slot_id, param_id, normalized_value);
+            }
+            _ => debug_assert!(false, "only rack commands may reach SlotArena"),
+        }
+        None
+    }
 }

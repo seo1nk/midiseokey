@@ -1,5 +1,6 @@
 //! Scan an installed instrument in a child process, then render to memory
 //! on a dedicated audio thread. No hardware MIDI or audio device required.
+//! Append --split after the bundle path to check the piano monitor and VST3 master.
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn main() {
@@ -19,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let path = PathBuf::from(args.nth(1).ok_or("missing VST3 bundle")?);
         return Ok(write_vst3_scan_result(&path, None)?);
     }
+    let split = args.any(|arg| arg == "--split");
     let scan = QuarantineScanner::default()
         .scan_bundle_with_self(PluginFormat::Vst3, &PathBuf::from(path))?;
     let QuarantineScanOutcome::Scanned(desc) = scan else {
@@ -36,11 +38,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             instrument.name(),
             instrument.latency_samples()
         );
-        let result = std::thread::spawn(move || render(instrument, live)).join();
+        let result = std::thread::spawn(move || render(instrument, live, split)).join();
         service_vst3_instances();
         let (baseline, peak) = result.map_err(|_| "render thread failed")??;
         let source = if live { "Live MIDI" } else { "SMF" };
-        println!("{source} · baseline {baseline:.6} · peak {peak:.6}");
+        if !split {
+            println!("{source} · baseline {baseline:.6} · peak {peak:.6}");
+        }
         silent |= peak < 1e-6 || peak <= baseline;
     }
     if silent {
@@ -53,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 fn render(
     instrument: msk_plugin::Vst3Instrument,
     live: bool,
+    split: bool,
 ) -> Result<(f32, f32), Box<dyn std::error::Error + Send + Sync>> {
     use msk_audio::{AudioEngineConfig, create_default_audio_engine};
     use msk_core::{EVENT_FLAG_LIVE_INPUT, TimestampedMidiEvent};
@@ -65,6 +70,14 @@ fn render(
             msk_midi::generate_expressive_piano_demo()?,
         ))?;
     }
+    let mut output = if split {
+        let tap = handle.take_master_output().ok_or("missing master tap")?;
+        handle.set_split_monitor(true, 1.)?;
+        Some(tap)
+    } else {
+        None
+    };
+    let mut monitor = [0.0_f32; 2];
     let mut peak = [0.0_f32; 2];
     let mut left = [0.; 256];
     let mut right = [0.; 256];
@@ -91,14 +104,57 @@ fn render(
             _ => {}
         }
         kernel.process_stereo(&mut left, &mut right, us);
-        if block == 0
+        if !split
+            && block == 0
             && (handle.telemetry_snapshot().raw_pdc_samples != latency
                 || !kernel.arena().is_slot_occupied(1))
         {
             return Err("unexpected chain latency or missing reverb".into());
         }
         let index = usize::from(block >= 32);
-        for &sample in left.iter().chain(&right) {
+        // Wait outside process_stereo so offline rendering cannot outrun the worker.
+        let master = if let Some(tap) = &mut output {
+            if !handle.monitor_status().split {
+                return Err("split monitor did not engage".into());
+            }
+            for &sample in left.iter().chain(&right) {
+                if !sample.is_finite() {
+                    return Err("non-finite piano monitor output".into());
+                }
+                monitor[index] = monitor[index].max(sample.abs());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let pcm = loop {
+                if let Some(pcm) = tap.try_read() {
+                    break pcm;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "master timeout at block {block}: {:?}",
+                        handle.monitor_status()
+                    )
+                    .into());
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            };
+            if pcm.start_frame != block * 256
+                || pcm.left().len() != left.len()
+                || pcm.right().len() != right.len()
+            {
+                return Err(format!(
+                    "unexpected master block {block}: {:?}",
+                    handle.monitor_status()
+                )
+                .into());
+            }
+            Some(pcm)
+        } else {
+            None
+        };
+        let (l, r) = master
+            .as_ref()
+            .map_or((&left[..], &right[..]), |pcm| (pcm.left(), pcm.right()));
+        for &sample in l.iter().chain(r) {
             if !sample.is_finite() {
                 return Err("non-finite VST3 output".into());
             }
@@ -106,12 +162,43 @@ fn render(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let mut now = 1_710_000;
+    if split {
+        handle.set_split_monitor(false, 1.)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            kernel.process_stereo(&mut left, &mut right, now);
+            now += 5333;
+            let status = handle.monitor_status();
+            if !status.pending && !status.split {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("direct handoff timed out: {status:?}").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let drops = handle.monitor_status().dropped_blocks;
+        let source = if live { "Live MIDI" } else { "SMF" };
+        println!(
+            "{source} · monitor baseline {:.6} · peak {:.6} · master baseline {:.6} · peak {:.6} · dropped blocks {drops}",
+            monitor[0], monitor[1], peak[0], peak[1]
+        );
+        if drops != 0 || monitor[1] < 1e-6 || monitor[1] <= monitor[0] {
+            return Err("split render dropped blocks or piano did not respond".into());
+        }
+        if handle.telemetry_snapshot().raw_pdc_samples != latency
+            || !kernel.arena().is_slot_occupied(1)
+        {
+            return Err("direct handoff lost chain latency or reverb".into());
+        }
+    }
     handle.panic()?;
-    kernel.process_stereo(&mut left, &mut right, 1_710_000);
+    kernel.process_stereo(&mut left, &mut right, now);
     let mut piano = Box::new(BuiltInPianoProcessor::new());
     piano.prepare(48_000., 512)?;
     handle.insert_processor(0, piano, None)?;
-    kernel.process_stereo(&mut left, &mut right, 1_715_333);
+    kernel.process_stereo(&mut left, &mut right, now + 5333);
     if handle.telemetry_snapshot().raw_pdc_samples != 0 || !kernel.arena().is_slot_occupied(1) {
         return Err("failed to restore piano and reverb".into());
     }

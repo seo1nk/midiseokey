@@ -104,7 +104,10 @@ impl ControlWindowView {
             )
         };
         let t = ctrl.telemetry();
-        if t.pdc_warning_active || ctrl.high_pdc_fx_added() || ctrl.live_bypass_high_pdc() {
+        let master = ctrl.monitor_status().filter(|s| s.split);
+        let warning = master.map_or(t.pdc_warning_active, |s| s.master_warning);
+        if warning || ctrl.high_pdc_fx_added() || ctrl.live_bypass_high_pdc() {
+            let split = master.is_some();
             dock = dock.child(
                 row()
                     .px_5()
@@ -112,14 +115,15 @@ impl ControlWindowView {
                     .gap_3()
                     .bg(rgb(0x342817))
                     .child(format!(
-                        "Plug-in latency   {:.1} ms   ·   Effective   {:.1} ms",
-                        t.raw_pdc_ms(),
-                        t.effective_pdc_ms()
+                        "{} latency   {:.1} ms   ·   Effective   {:.1} ms",
+                        if split { "Master plug-in" } else { "Plug-in" },
+                        master.map_or_else(|| t.raw_pdc_ms(), |s| s.master_raw_ms),
+                        master.map_or_else(|| t.effective_pdc_ms(), |s| s.master_effective_ms)
                     ))
                     .child(
                         pill_btn(
                             "bypass",
-                            "Low-latency bypass",
+                            if split { "Master FX bypass" } else { "Low-latency bypass" },
                             ctrl.live_bypass_high_pdc(),
                             ACCENT_GREEN,
                         )

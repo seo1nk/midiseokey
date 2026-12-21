@@ -36,6 +36,11 @@ impl ControlWindowView {
             ("Master off", warning)
         } else if levels.failed {
             ("Master disconnected", true)
+        } else if ctrl
+            .monitor_status()
+            .is_some_and(|s| s.master_alignment_limited)
+        {
+            ("Master muted · Delay limit", true)
         } else if levels.muted || levels.gain_percent == 0 {
             ("Master muted", true)
         } else if ctrl.master_overloaded() {

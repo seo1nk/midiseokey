@@ -355,7 +355,12 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
         }
     });
     assert_eq!(handle.monitor_status().dropped_blocks, 8);
-    handle.set_split_monitor(true, 0.9)?;
+    let mut part = msk_audio::SlotArena::new(48_000, 10.);
+    let mut piano = Box::new(msk_plugin::BuiltInPianoProcessor::new());
+    piano.prepare(48_000., 512)?;
+    part.insert_slot(0, Box::new(msk_audio::PluginSlot::new(piano)), None)?;
+    handle.insert_processor(2, Box::new(SimulatedHighPdcFxProcessor::new(4096)), None)?;
+    handle.start_split_monitor_with_parts(0.9, vec![(1, part)])?;
     handle.push_live_midi(TimestampedMidiEvent::note_on(214_000, 0, 60, 100, 0, 0))?;
     assert_no_rt_alloc("enter split and submit variable blocks", || {
         kernel.process_stereo(&mut l, &mut r, 214_000);

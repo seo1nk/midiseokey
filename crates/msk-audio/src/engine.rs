@@ -220,9 +220,32 @@ impl AudioEngineHandle {
     /// Switch between the selected instrument and an independent dry piano
     /// monitor. The selected instrument and its FX always feed Master.
     pub fn set_split_monitor(&mut self, enabled: bool, piano_volume: f64) -> Result<(), AudioError> {
+        self.switch_monitor(enabled, piano_volume, Vec::new())
+    }
+
+    /// Start Low latency from Direct with dedicated Master instruments and effects.
+    /// Each prepared arena claims one zero-based routed hardware channel. The shared
+    /// chain keeps unassigned channels, computer keys and SMF. Returning to Direct
+    /// retires all dedicated chains. The largest active latency sets the mix time.
+    pub fn start_split_monitor_with_parts(
+        &mut self,
+        piano_volume: f64,
+        parts: Vec<(u8, SlotArena)>,
+    ) -> Result<(), AudioError> {
+        self.switch_monitor(true, piano_volume, parts)
+    }
+
+    fn switch_monitor(
+        &mut self,
+        enabled: bool,
+        piano_volume: f64,
+        parts: Vec<(u8, SlotArena)>,
+    ) -> Result<(), AudioError> {
         self.ensure_connected()?;
         let rate = self.telemetry_snapshot().sample_rate;
-        if let Some(split) = self.monitor.prepare(enabled, rate, piano_volume.clamp(0., 1.))?
+        if let Some(split) =
+            self.monitor
+                .prepare(enabled, rate, piano_volume.clamp(0., 1.), parts)?
             && let Err(err) = self.send_command(AudioCommand::StartMonitor(split))
         {
             self.monitor.cancel_start();

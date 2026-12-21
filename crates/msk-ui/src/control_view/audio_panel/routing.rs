@@ -121,6 +121,13 @@ impl ControlWindowView {
                 .filter(|_| failed)
                 .or_else(|| ctrl.master_error_device());
             let (status, warning) = Self::master_status(ctrl);
+            let split = ctrl.monitor_status().filter(|s| s.split);
+            let pianos = ctrl.master_piano_count();
+            let mix = if split.is_some() && pianos > 0 {
+                format!("{selected} + FX and Grand Piano")
+            } else {
+                format!("{selected} + FX")
+            };
             let mut master = group()
                 .child(
                     row()
@@ -136,10 +143,21 @@ impl ControlWindowView {
                         ),
                 )
                 .child(caption(format!(
-                    "{selected} + FX → {} · {} Hz",
+                    "{mix} → {} · {} Hz",
                     active.unwrap_or("No output"),
                     monitor.sample_rate
                 )));
+            if let Some(status) = split.filter(|_| pianos > 0) {
+                master = master.child(if status.master_alignment_limited {
+                    caption("Delay too large. Bypass high-latency FX or switch to Direct.")
+                        .text_color(rgb(ACCENT_AMBER))
+                } else {
+                    caption(format!(
+                        "Parts aligned · {:.1} ms plug-in latency",
+                        status.master_effective_ms
+                    ))
+                });
+            }
             if let Some(name) = pending {
                 master = master
                     .child(caption(format!("Connecting… {name}")).text_color(rgb(ACCENT_CYAN)));

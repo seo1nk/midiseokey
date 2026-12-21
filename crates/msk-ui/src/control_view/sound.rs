@@ -222,7 +222,16 @@ impl ControlWindowView {
             let mut paths = column()
                 .gap_1()
                 .child(caption("You hear Grand Piano without FX"))
-                .child(caption("Master · VST3 + FX"));
+                .child(if status.master_alignment_limited {
+                    caption("Master muted · delay exceeds alignment limit")
+                        .text_color(rgb(ACCENT_GOLD))
+                } else {
+                    match ctrl.master_piano_count() {
+                        0 => caption("Master · VST3 + FX"),
+                        1 => caption("Master · VST3 + FX and 1 dry piano"),
+                        n => caption(format!("Master · VST3 + FX and {n} dry pianos")),
+                    }
+                });
             if status.dropped_blocks > 0 {
                 paths = paths.child(
                     caption(format!("Master dropped {} blocks", status.dropped_blocks))
@@ -238,7 +247,9 @@ impl ControlWindowView {
                 column()
                     .gap_1()
                     .child(caption("You hear the Master · VST3 + FX"))
-                    .child(caption("Choose Low latency to hear Grand Piano without FX.")),
+                    .child(caption(
+                        "Choose Low latency to hear Grand Piano without FX.",
+                    )),
             );
         }
         column().w_full().gap_2().child(body).child(routing)

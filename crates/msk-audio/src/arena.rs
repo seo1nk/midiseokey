@@ -303,6 +303,17 @@ impl SlotArena {
         }
     }
 
+    pub(crate) fn has_instrument(&self) -> bool {
+        self.routing.slots().contains(&0)
+            && self.slots[0]
+                .as_ref()
+                .is_some_and(|s| s.processor.category() == PluginCategory::Instrument)
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// Returns the active [`RoutingPlan`].
     #[inline]
     #[must_use]

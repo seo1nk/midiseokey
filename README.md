@@ -131,11 +131,11 @@ The app saves applied assignments and changes made in **Parts** to `midiseokey/m
 - For a replacement keyboard or pedal, go to **Offline devices**, choose **Move to** for an unused input and click **Apply**. All of the old device's parts move together. **Cancel** keeps the previous setup. **Remove** deletes the offline assignment when applied.
 - An unreadable or unsupported settings file stays intact. The app shows a warning and accepts temporary assignments. To start over, quit, move the file aside and reopen the app.
 
-The live input limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. New recovery files preserve part names and assignments even if you change inputs during a session. Older recovery files open as a single track. When different parts used the same channel at different times, export gives them separate channels if available. With all 16 channels in use, tracks can share a channel.
+The live input limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. By default, all parts share the selected instrument. With VST3, you can [assign a separate piano to a live part on Master](#align-live-parts-on-master). The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. New recovery files preserve part names and assignments even if you change inputs during a session. Older recovery files open as a single track. When different parts used the same channel at different times, export gives them separate channels if available. With all 16 channels in use, tracks can share a channel.
 
 ### Mix live parts during a take
 
-Open **Parts → Live inputs** below the keyboard. Each row uses the same number and name as **Set up inputs…**. In setup, **Rename** edits a name, **Add layer** copies the current range and pedal source, and **Remove** deletes a part. Apply these changes between takes. A layer initially doubles the sound because all parts use the same instrument.
+Open **Parts → Live inputs** below the keyboard. Each row uses the same number and name as **Set up inputs…**. In setup, **Rename** edits a name, **Add layer** copies the current range and pedal source, and **Remove** deletes a part. Apply these changes between takes. A layer initially doubles the sound because it shares the original instrument.
 
 | Control | What changes immediately |
 |---|---|
@@ -224,17 +224,30 @@ After loading a VST3 instrument, open **Sound → Monitor**. The built-in piano 
 | Mode | You hear | Internal Master |
 |---|---|---|
 | **Direct** | Selected instrument and effects | Same audio, rendered once |
-| **Low latency** | Built-in Grand Piano without effects | VST3 instrument and effects on a separate worker |
+| **Low latency** | Built-in Grand Piano without effects | VST3 and effects, plus any dedicated pianos on a separate worker |
 
 In **Low latency**, adjust **Monitor volume** for your headphones. **Master reverb** and the plug-in editor affect only the Master. The app reports dropped Master blocks if processing falls behind. Both live notes and song playback follow this routing.
 
 Choose a separate destination under **Broadcast → Audio routing**. Capturing the speaker output will capture the piano in Low latency mode. Switch between phrases because held notes may be cut off during the handoff. Return to **Direct** to hear your VST3 edits or change instruments.
 
-To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano.
+#### Align live parts on Master
+
+For example, you can stream an electric piano from one keyboard and a dry Grand Piano from another while hearing only Grand Piano in your headphones.
+
+1. Assign at least two live parts. Load the VST3 instrument and keep **Sound → Monitor** on **Direct**.
+2. Open **Parts** and select **Live inputs** if a song is loaded. In **Low latency Master**, click **VST3 + FX** on the row you want to switch to **Grand Piano**. Click again to restore the shared instrument.
+3. Choose **Sound → Monitor → Low latency**. Check the combined sound and reported plug-in latency in **Broadcast → Audio routing**. Return to **Direct** between phrases to change the assignments. The choices last for this session.
+
+Master delays faster parts to match the longest reported instrument and effect chain. Computer keys and song playback stay on the shared VST3 even when their channels match a live part. Each dedicated piano uses its default volume and bypasses the shared reverb. Monitor faders, pan, mute and solo only affect your headphones in this mode. Multiple distinct VST3 instances are still planned.
+
+If the latency difference exceeds 131,072 samples, the Master mix goes silent and the app displays a warning. Bypass high-latency effects or return to **Direct** to change the setup. Hardware output and video timing are separate from this plug-in correction.
+
+To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano. The `--parts` option adds a second keyboard playing the built-in piano and a 4,096-sample delay on the VST3 path.
 
 ```bash
 cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3"
 cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3" --split
+cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3" --parts
 ```
 
 ### VST3 inspection

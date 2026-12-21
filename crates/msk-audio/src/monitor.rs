@@ -1,6 +1,8 @@
 //! A single clock and scheduler feed both outputs. In split mode the callback
 //! owns only a dry piano. The worker exclusively owns the loaded instrument,
 //! effects and PCM producer until it returns them at a block boundary.
+mod parts;
+
 use crate::{AudioCommand, AudioError, AudioGarbage, PluginSlot, ScopedDenormalGuard, SlotArena};
 use crossbeam_utils::atomic::AtomicCell;
 use msk_plugin::{
@@ -32,17 +34,18 @@ struct State {
     raw_ms: AtomicU32,
     effective_ms: AtomicU32,
     warning: AtomicBool,
+    limited: AtomicBool,
     drops: AtomicU64,
     workers: AtomicUsize,
 }
 
 impl State {
-    fn update_pdc(&self, pdc: crate::PdcStatus) {
-        self.raw_ms
-            .store(pdc.raw_pdc_ms.to_bits(), Ordering::Relaxed);
+    fn update_pdc(&self, raw_ms: f32, effective_ms: f32, warning: bool, limited: bool) {
+        self.raw_ms.store(raw_ms.to_bits(), Ordering::Relaxed);
         self.effective_ms
-            .store(pdc.effective_pdc_ms.to_bits(), Ordering::Relaxed);
-        self.warning.store(pdc.warning_active, Ordering::Release);
+            .store(effective_ms.to_bits(), Ordering::Relaxed);
+        self.limited.store(limited, Ordering::Release);
+        self.warning.store(warning || limited, Ordering::Release);
     }
 }
 
@@ -55,12 +58,14 @@ pub struct MonitorStatus {
     pub pending: bool,
     /// Last completed post-effects block, linear left/right amplitudes.
     pub master_peaks: [f32; 2],
-    /// Latency reported by the full Master chain, before live FX bypass.
+    /// Largest reported Master chain latency before live FX bypass.
     pub master_raw_ms: f32,
-    /// Latency of the active Master chain after bypass.
+    /// Largest active Master chain latency after bypass.
     pub master_effective_ms: f32,
     /// Whether the full Master chain exceeds the warning threshold.
     pub master_warning: bool,
+    /// Master is silent because the delay spread exceeds the prepared capacity.
+    pub master_alignment_limited: bool,
     /// Master sub-blocks lost to worker overload or a full output queue.
     pub dropped_blocks: u64,
 }
@@ -145,6 +150,7 @@ impl Control {
                     .each_ref()
                     .map(|p| f32::from_bits(p.load(Ordering::Relaxed)))
             },
+            master_alignment_limited: split && self.state.limited.load(Ordering::Acquire),
             master_warning: if split {
                 self.state.warning.load(Ordering::Acquire)
             } else {
@@ -169,15 +175,24 @@ impl Control {
         enable: bool,
         rate: u32,
         volume: f64,
+        parts: Vec<(u8, SlotArena)>,
     ) -> Result<Option<Box<Split>>, AudioError> {
         match (self.state.mode.load(Ordering::Acquire), enable) {
+            (SPLIT, true) if !parts.is_empty() => Err(AudioError::InvalidRoutingPlan(
+                "Return to Direct before changing Master parts".into(),
+            )),
             (DIRECT, false) | (SPLIT, true) => Ok(None),
             (SPLIT, false) => {
                 self.state.mode.store(STOPPING, Ordering::Release);
                 Ok(None)
             }
             (DIRECT, true) => {
-                let (split, commands) = Split::new(rate, volume, self.state.clone())?;
+                let (split, commands) = Split::new(
+                    rate,
+                    volume,
+                    self.state.clone(),
+                    parts::Parts::new(rate, parts)?,
+                )?;
                 self.commands = Some(commands);
                 self.state.mode.store(STARTING, Ordering::Release);
                 Ok(Some(split))
@@ -292,6 +307,7 @@ impl Split {
         rate: u32,
         volume: f64,
         state: Arc<State>,
+        parts: parts::Parts,
     ) -> Result<(Box<Self>, Producer<AudioCommand>), AudioError> {
         let mut piano = Box::new(BuiltInPianoProcessor::new());
         piano.prepare(f64::from(rate), MAX_PLUGIN_BLOCK_FRAMES)?;
@@ -303,6 +319,7 @@ impl Split {
         let (commands, command_rx) = RingBuffer::new(crate::DEFAULT_COMMAND_QUEUE_CAPACITY);
         let handoff = Arc::<Handoff>::default();
         let worker = Worker {
+            parts,
             state,
             handoff: handoff.clone(),
             blocks: rx,
@@ -352,7 +369,13 @@ impl Monitor {
             for p in &self.state.peaks {
                 p.store(0, Ordering::Relaxed);
             }
-            self.state.update_pdc(rack.arena.pdc_status());
+            let pdc = rack.arena.pdc_status();
+            self.state.update_pdc(
+                pdc.raw_pdc_ms,
+                pdc.effective_pdc_ms,
+                pdc.warning_active,
+                false,
+            );
             self.state.workers.fetch_add(1, Ordering::Release);
             split.handoff.incoming.store(Some(rack));
             self.split = Some(split);
@@ -445,6 +468,7 @@ impl Drop for ActiveWorker {
 }
 
 struct Worker {
+    parts: parts::Parts,
     state: Arc<State>,
     handoff: Arc<Handoff>,
     blocks: Consumer<Header>,
@@ -469,7 +493,10 @@ impl Worker {
             thread::sleep(Duration::from_micros(250));
         };
         let _active = ActiveWorker(self.state.clone());
+        self.parts.begin(&mut rack.arena, &self.state);
         self.render(&mut rack);
+        // Finish retiring independent processors before releasing the shutdown waiter.
+        drop(self.parts);
         if !self.blocks.is_abandoned() {
             rack.arena.reset_all();
             self.handoff.returned.store(Some(rack));
@@ -499,8 +526,7 @@ impl Worker {
             let stopping = self.state.mode.load(Ordering::Acquire) == STOPPING;
             for _ in 0..self.commands.slots() {
                 if let Ok(cmd) = self.commands.pop() {
-                    rack.arena.apply_command(cmd);
-                    self.state.update_pdc(rack.arena.pdc_status());
+                    self.parts.command(&mut rack.arena, cmd, &self.state);
                 }
             }
             if stopping {
@@ -519,12 +545,12 @@ impl Worker {
             }
             if block.generation != generation {
                 rack.arena.reset_all();
+                self.parts.reset();
                 generation = block.generation;
             }
             let l = &mut left[..block.frames];
             let r = &mut right[..block.frames];
-            rack.arena.set_hardware_mix(&block.gains);
-            rack.arena.process_subblock(l, r, events, &block.transport);
+            self.parts.render(&mut rack.arena, &block, events, l, r);
             if self.stale(&block) {
                 continue;
             }

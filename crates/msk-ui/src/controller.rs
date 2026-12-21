@@ -36,6 +36,7 @@ pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, mar
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
 use inputs::LiveInput;
+use msk_core::part::PartId;
 use msk_core::routing::InputLayout;
 use msk_core::{
     CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother,
@@ -395,6 +396,7 @@ pub struct AppController {
 
     // Hardware MIDI & PC keyboard test input
     pub(crate) input_layout: InputLayout,
+    master_pianos: std::collections::HashSet<PartId>,
     live_styles: Vec<Appearance>,
     input_writer: Option<InputWriter>,
     pub(crate) input_warning: Option<String>,
@@ -513,6 +515,7 @@ impl AppController {
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             input_layout,
+            master_pianos: Default::default(),
             live_styles: Vec::new(),
             input_writer: None,
             input_warning: None,
@@ -1380,7 +1383,39 @@ impl AppController {
         if !matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) {
             return None;
         }
-        self.audio.as_ref().map(|(handle, _)| handle.monitor_status())
+        self.audio
+            .as_ref()
+            .map(|(handle, _)| handle.monitor_status())
+    }
+
+    pub(crate) fn master_piano(&self, id: &PartId) -> bool {
+        self.master_pianos.contains(id)
+    }
+
+    pub(crate) fn toggle_master_piano(&mut self, id: &PartId, cx: &mut Context<Self>) {
+        if !self
+            .monitor_status()
+            .is_some_and(|s| !s.pending && !s.split)
+            || self.input_layout.parts.len() < 2
+            || !self.input_layout.parts.iter().any(|p| &p.id == id)
+        {
+            return;
+        }
+        if !self.master_pianos.remove(id) {
+            self.master_pianos.insert(id.clone());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn master_piano_count(&self) -> usize {
+        if self.input_layout.parts.len() < 2 {
+            return 0;
+        }
+        self.input_layout
+            .parts
+            .iter()
+            .filter(|p| self.master_piano(&p.id))
+            .count()
     }
 
     pub(crate) fn set_split_monitor(&mut self, split: bool, cx: &mut Context<Self>) {
@@ -1391,7 +1426,23 @@ impl AppController {
             return;
         }
         let volume = f64::from(self.sound_level(SoundLevel::Piano)) / 100.0;
-        if self.send_audio(cx, |handle| handle.set_split_monitor(split, volume)) {
+        let rate = self.sample_rate;
+        let routes = piano_routes(&self.input_layout, &self.master_pianos);
+        if self.send_audio(cx, |handle| {
+            if !split || routes.is_empty() {
+                return handle.set_split_monitor(split, volume);
+            }
+            let mut parts = Vec::with_capacity(routes.len());
+            for (channel, _) in routes {
+                let mut piano = Box::new(BuiltInPianoProcessor::new());
+                piano.prepare(f64::from(rate), MAX_PLUGIN_BLOCK_FRAMES)?;
+                let mut arena =
+                    msk_audio::SlotArena::new(rate, msk_audio::DEFAULT_PDC_WARNING_THRESHOLD_MS);
+                arena.insert_slot(0, Box::new(PluginSlot::new(piano)), None)?;
+                parts.push((channel, arena));
+            }
+            handle.start_split_monitor_with_parts(volume, parts)
+        }) {
             self.wake_timeline(cx);
             cx.notify();
         }
@@ -2344,10 +2395,46 @@ pub fn init_controller(
     AppController::new(initial_midi_path, cx)
 }
 
+// Only multi-Part layouts offer dedicated pianos. Multi-Part routing
+// assigns each Part its zero-based layout index.
+fn piano_routes(
+    layout: &InputLayout,
+    selected: &std::collections::HashSet<PartId>,
+) -> Vec<(u8, PartId)> {
+    if layout.parts.len() < 2 {
+        return Vec::new();
+    }
+    layout
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| selected.contains(&p.id))
+        .map(|(i, p)| (i as u8, p.id.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use msk_audio::AudioEngineConfig;
     use super::*;
+
+    #[test]
+    fn master_pianos_follow_identity_across_layout_changes() {
+        let mut layout = InputLayout::default();
+        msk_core::part::ensure_keyboard(&mut layout.parts, "a", "A");
+        msk_core::part::ensure_keyboard(&mut layout.parts, "b", "B");
+        assert!(piano_routes(&layout, &Default::default()).is_empty());
+        let id = layout.parts[1].id.clone();
+        let selected = std::collections::HashSet::from([id.clone()]);
+        let active = piano_routes(&layout, &selected);
+        assert_eq!(active, vec![(1, id.clone())]);
+        layout.parts[1].input.device_id = "reconnected".into();
+        assert_eq!(active, piano_routes(&layout, &selected));
+        layout.parts.swap(0, 1);
+        assert_eq!(piano_routes(&layout, &selected), vec![(0, id)]);
+        layout.parts.pop();
+        assert!(piano_routes(&layout, &selected).is_empty());
+    }
 
     #[test]
     fn piano_volume_never_changes_a_plugin_parameter_but_reverb_still_works() {

@@ -1,6 +1,7 @@
 //! Scan an installed instrument in a child process, then render to memory
 //! on a dedicated audio thread. No hardware MIDI or audio device required.
 //! Append --split after the bundle path to check the piano monitor and VST3 master.
+//! --parts also routes a second keyboard to a dry piano and delays VST3 by 4096 frames.
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn main() {
@@ -20,7 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let path = PathBuf::from(args.nth(1).ok_or("missing VST3 bundle")?);
         return Ok(write_vst3_scan_result(&path, None)?);
     }
-    let split = args.any(|arg| arg == "--split");
+    let mode = args.next();
+    let parts = mode.as_deref() == Some("--parts".as_ref());
+    let split = parts || mode.as_deref() == Some("--split".as_ref());
     let scan = QuarantineScanner::default()
         .scan_bundle_with_self(PluginFormat::Vst3, &PathBuf::from(path))?;
     let QuarantineScanOutcome::Scanned(desc) = scan else {
@@ -38,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             instrument.name(),
             instrument.latency_samples()
         );
-        let result = std::thread::spawn(move || render(instrument, live, split)).join();
+        let result = std::thread::spawn(move || render(instrument, live, split, parts)).join();
         service_vst3_instances();
         let (baseline, peak) = result.map_err(|_| "render thread failed")??;
         let source = if live { "Live MIDI" } else { "SMF" };
@@ -58,6 +61,7 @@ fn render(
     instrument: msk_plugin::Vst3Instrument,
     live: bool,
     split: bool,
+    parts: bool,
 ) -> Result<(f32, f32), Box<dyn std::error::Error + Send + Sync>> {
     use msk_audio::{AudioEngineConfig, create_default_audio_engine};
     use msk_core::{EVENT_FLAG_LIVE_INPUT, TimestampedMidiEvent};
@@ -70,9 +74,21 @@ fn render(
             msk_midi::generate_expressive_piano_demo()?,
         ))?;
     }
+    let mut keyboard = None;
     let mut output = if split {
         let tap = handle.take_master_output().ok_or("missing master tap")?;
-        handle.set_split_monitor(true, 1.)?;
+        if parts {
+            let mut piano = Box::new(BuiltInPianoProcessor::new());
+            piano.prepare(48_000., 512)?;
+            let mut part = msk_audio::SlotArena::new(48_000, 10.);
+            part.insert_slot(0, Box::new(msk_audio::PluginSlot::new(piano)), None)?;
+            let fx = Box::new(msk_plugin::SimulatedHighPdcFxProcessor::new(4096));
+            handle.insert_processor(2, fx, None)?;
+            keyboard = Some(handle.connect_hardware_midi_at(1)?);
+            handle.start_split_monitor_with_parts(1., vec![(1, part)])?;
+        } else {
+            handle.set_split_monitor(true, 1.)?;
+        }
         Some(tap)
     } else {
         None
@@ -83,6 +99,27 @@ fn render(
     let mut right = [0.; 256];
     for block in 0..320 {
         let us = block * 256_000_000 / 48_000;
+        if let Some(send) = &mut keyboard {
+            match block {
+                192 => send(TimestampedMidiEvent::note_on(
+                    us,
+                    1,
+                    72,
+                    100,
+                    2,
+                    EVENT_FLAG_LIVE_INPUT,
+                )),
+                256 => send(TimestampedMidiEvent::note_off(
+                    us,
+                    1,
+                    72,
+                    64,
+                    2,
+                    EVENT_FLAG_LIVE_INPUT,
+                )),
+                _ => {}
+            }
+        }
         match (live, block) {
             (true, 32) => handle.push_live_midi(TimestampedMidiEvent::note_on(
                 us,
@@ -147,6 +184,16 @@ fn render(
                 )
                 .into());
             }
+            if parts {
+                let status = handle.monitor_status();
+                let expected = (latency + 4096) as f32 / 48.;
+                if status.master_alignment_limited
+                    || (status.master_effective_ms - expected).abs() > 0.001
+                    || handle.telemetry_snapshot().effective_pdc_samples != 0
+                {
+                    return Err(format!("unexpected Master or Monitor latency: {status:?}").into());
+                }
+            }
             Some(pcm)
         } else {
             None
@@ -164,6 +211,13 @@ fn render(
     }
     let mut now = 1_710_000;
     if split {
+        if parts {
+            println!(
+                "Aligned Master · {:.3} ms · Monitor 0 samples PDC",
+                handle.monitor_status().master_effective_ms
+            );
+            handle.remove_slot(2, None)?;
+        }
         handle.set_split_monitor(false, 1.)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

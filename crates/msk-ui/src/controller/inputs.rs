@@ -324,6 +324,12 @@ impl AppController {
             return Err("Stop recording before changing MIDI assignments.".into());
         }
         layout.validate_saved()?;
+        if self.monitor_status().is_some_and(|s| s.pending || s.split)
+            && super::piano_routes(&layout, &self.master_pianos)
+                != super::piano_routes(&self.input_layout, &self.master_pianos)
+        {
+            return Err("Switch to Direct before changing Master piano assignments.".into());
+        }
         let wanted = devices(&layout);
         let device_count = wanted.len();
         let mut open_warning = None;
@@ -450,6 +456,8 @@ impl AppController {
             });
         }
         self.inputs.sort_unstable_by_key(|input| input.slot);
+        self.master_pianos
+            .retain(|id| layout.parts.iter().any(|p| &p.id == id));
         self.input_layout = layout;
         self.refresh_live_styles();
         let offline = device_count.saturating_sub(self.inputs.len());

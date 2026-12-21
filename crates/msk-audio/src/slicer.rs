@@ -52,7 +52,7 @@ impl Admission {
     }
 }
 
-fn hardware_channel(event: &SampleAccurateEvent) -> Option<u8> {
+pub(crate) fn hardware_channel(event: &SampleAccurateEvent) -> Option<u8> {
     if !event.hardware_input {
         return None;
     }

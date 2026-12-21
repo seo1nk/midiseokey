@@ -236,7 +236,13 @@ impl ControlWindowView {
     pub(super) fn mixer_panel(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let layout = &ctrl.input_layout;
-        let setup = pill_btn("mixer-setup", "Set up inputs…", false, ACCENT_GOLD)
+        let master = ctrl.monitor_status().filter(|_| layout.parts.len() > 1);
+        let setup_label = if master.is_some() {
+            "Inputs…"
+        } else {
+            "Set up inputs…"
+        };
+        let setup = pill_btn("mixer-setup", setup_label, false, ACCENT_GOLD)
             .flex_none()
             .on_click(cx.listener(|v, _, _, cx| v.open_assignments(cx)));
         if layout.parts.is_empty() {
@@ -258,10 +264,16 @@ impl ControlWindowView {
             InstrumentSelection::BuiltInPiano
         ) || ctrl.monitor_status().is_some_and(|s| s.split);
         let solo = layout.parts.iter().any(|p| p.solo);
-        let header = strip()
+        // Preserve room for a keyboard name beside the style button at 960 px.
+        let track = || strip().when(master.is_some(), |d| d.gap_2());
+        let name = || part_column().when(master.is_some(), |d| d.min_w(px(187.)).gap_2());
+        let header = track()
             .h(px(42.))
             .bg(rgb(BG_BAR))
-            .child(part_column().child(caption("Part")).child(setup))
+            .child(name().child(caption("Part")).child(setup))
+            .when(master.is_some(), |d| {
+                d.child(caption("Low latency Master").w(px(118.)).flex_none())
+            })
             .child(monitor_column().child(caption("Monitor")))
             .child(caption("Volume").flex_1().min_w_0())
             .child(caption("Pan").w(px(164.)).flex_none())
@@ -336,7 +348,7 @@ impl ControlWindowView {
             } else {
                 range
             };
-            let info = part_column()
+            let info = name()
                 .child(
                     div()
                         .w(px(20.))
@@ -378,12 +390,36 @@ impl ControlWindowView {
                 1.
             };
             tracks = tracks.child(
-                strip()
+                track()
                     .h(px(54.))
                     .flex_none()
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(info)
+                    .when_some(master, |d, status| {
+                        let id = part.id.clone();
+                        let piano = ctrl.master_piano(&id);
+                        let button = pill_btn(
+                            ("master", index),
+                            if piano { "Grand Piano" } else { "VST3 + FX" },
+                            piano,
+                            ACCENT_GOLD,
+                        )
+                        .w(px(118.))
+                        .flex_none()
+                        .text_center();
+                        d.child(if status.pending || status.split {
+                            button.opacity(0.7).tooltip(hint(
+                                "Switch to Direct to change this part’s Master sound.",
+                            ))
+                        } else {
+                            button
+                                .tooltip(hint("Choose dry Grand Piano or shared VST3 + FX. Monitor controls do not affect Master."))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.controller.update(cx, |ctrl, cx| ctrl.toggle_master_piano(&id, cx))
+                                }))
+                        })
+                    })
                     .child(monitor.opacity(if enabled { 1. } else { 0.32 }))
                     .child(
                         self.part_fader(index, part, Fader::Volume, enabled, cx)
@@ -396,8 +432,16 @@ impl ControlWindowView {
                     .child(targets),
             );
         }
-        column().child(header)
-            .when(!enabled,|d|d.child(caption("Switch to the built-in piano for monitor controls. Display and MIDI recording stay available.").px_5().py_1()))
+        column()
+            .child(header)
+            .when(!enabled, |d| {
+                let help = if master.is_some() {
+                    "Choose Low latency in Sound to use this Master mix. Monitor controls affect only what you hear."
+                } else {
+                    "Switch to the built-in piano for monitor controls. Display and MIDI recording stay available."
+                };
+                d.child(caption(help).px_5().py_1())
+            })
             .child(div().id("part-strips").max_h(px(162.)).overflow_y_scroll().child(tracks))
     }
 }

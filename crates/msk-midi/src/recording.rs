@@ -3,6 +3,7 @@
 //! producer positions so a delayed worker still cuts takes at the right event.
 
 mod export;
+mod tracks;
 use crate::session::{self, Candidate, Journal};
 use crate::{
     DEFAULT_TAKE_SILENCE_GAP_US, HeldMidi, MidiError, RetrospectiveMidiBuffer, WalRecoveryReport,
@@ -23,6 +24,7 @@ use std::sync::{
     mpsc,
 };
 use std::time::{Duration, Instant};
+use tracks::{Assignment, TrackHistory};
 
 /// Prior session offered to the user. Cloning shares the recovered events.
 #[derive(Clone, Debug)]
@@ -99,9 +101,9 @@ struct Source {
 enum Command {
     Attach(usize, Option<Box<Source>>, u64),
     Pc(TimestampedMidiEvent),
-    Channels(u16, u64),
-    Start,
-    Stop,
+    Channels(u16, u64, Option<Assignment>),
+    Start(Option<u64>),
+    Stop(Option<u64>),
     Retrospective(Option<u64>),
     Resolve(PathBuf, bool),
     Shutdown(u64),
@@ -227,15 +229,39 @@ impl RecordingWorker {
     /// boundary. Disabled channels release their keys and pedals at `now` in µs.
     /// All channels start enabled. PC keyboard events always pass through.
     pub fn set_recorded_channels(&self, mask: u16, now: u64) -> Result<(), MidiError> {
-        self.send(Command::Channels(mask, now))
+        self.send(Command::Channels(mask, now, None))
+    }
+
+    /// Publish names and the recording mask at one input boundary, before
+    /// enabling the new routes. Hardware ports must use nonzero port IDs.
+    pub fn set_input_layout(
+        &self,
+        layout: &msk_core::routing::InputLayout,
+        now: u64,
+    ) -> Result<(), MidiError> {
+        layout.validate_saved().map_err(MidiError::SmfWrite)?;
+        self.send(Command::Channels(
+            layout.recorded_channels(),
+            now,
+            Some(layout.into()),
+        ))
+    }
+
+    /// Start or stop on the same monotonic clock used by MIDI callbacks.
+    pub fn set_recording_at(&self, enabled: bool, now: u64) -> Result<(), MidiError> {
+        self.send(if enabled {
+            Command::Start(Some(now))
+        } else {
+            Command::Stop(Some(now))
+        })
     }
 
     /// Starts an explicit recording or stops and exports it.
     pub fn set_recording(&self, enabled: bool) -> Result<(), MidiError> {
         self.send(if enabled {
-            Command::Start
+            Command::Start(None)
         } else {
-            Command::Stop
+            Command::Stop(None)
         })
     }
 
@@ -282,6 +308,7 @@ struct Recorder {
     updates: Sender<RecordingUpdate>,
     count: Arc<AtomicUsize>,
     channels: u16,
+    tracks: TrackHistory,
     sources: [Option<Box<Source>>; INPUTS],
     retrospective: RetrospectiveMidiBuffer,
     explicit: Option<Take>,
@@ -305,6 +332,7 @@ impl Recorder {
             updates,
             count,
             channels: u16::MAX,
+            tracks: TrackHistory::default(),
             sources: Default::default(),
             retrospective: RetrospectiveMidiBuffer::new(),
             explicit: None,
@@ -382,7 +410,7 @@ impl Recorder {
                 for slot in 0..INPUTS {
                     self.release(slot, now);
                 }
-                if let Err(err) = self.finish() {
+                if let Err(err) = self.finish(now) {
                     self.status(format!("Recording shutdown failed: {err}"));
                 }
                 break;
@@ -507,7 +535,7 @@ impl Recorder {
                 self.sources[slot] = source;
             }
             Command::Pc(event) => self.capture(event),
-            Command::Channels(mask, now) => {
+            Command::Channels(mask, now, assignment) => {
                 let disabled = self.channels & !mask;
                 self.channels = mask;
                 if disabled != 0 {
@@ -522,16 +550,20 @@ impl Recorder {
                         }
                     }
                 }
+                if let Some(assignment) = assignment {
+                    self.tracks.apply(assignment, now, &self.retrospective);
+                }
             }
-            Command::Start => {
-                self.explicit.get_or_insert_default();
+            Command::Start(origin) => {
+                self.explicit
+                    .get_or_insert_with(|| Take::new(self.tracks.current(), origin));
             }
-            Command::Stop => self.stop()?,
+            Command::Stop(now) => self.stop(now)?,
             Command::Retrospective(now) => self
                 .exporter
                 .as_ref()
                 .ok_or(MidiError::RecorderOffline)?
-                .snapshot(&self.retrospective, now)?,
+                .snapshot(&self.retrospective, now, &self.tracks)?,
             Command::Resolve(path, export) => self.resolve(&path, export)?,
             Command::Shutdown(_) => {}
         }
@@ -543,7 +575,7 @@ impl Recorder {
         Ok(session::save(&self.recordings, prefix, &bytes)?)
     }
 
-    fn stop(&mut self) -> Result<(), MidiError> {
+    fn stop(&mut self, now: Option<u64>) -> Result<(), MidiError> {
         if let Some(take) = self.explicit.take() {
             if take.is_empty() {
                 self.status("Recording stopped (no events)");
@@ -551,7 +583,7 @@ impl Recorder {
                 self.exporter
                     .as_ref()
                     .ok_or(MidiError::RecorderOffline)?
-                    .explicit(take)?;
+                    .explicit(take, now)?;
             }
         }
         Ok(())
@@ -579,10 +611,10 @@ impl Recorder {
         self.exporter.take().is_some_and(Exporter::finish)
     }
 
-    fn finish(&mut self) -> Result<(), MidiError> {
+    fn finish(&mut self, now: u64) -> Result<(), MidiError> {
         let checkpoint = self.checkpoint();
         // A broken recovery directory must not prevent exporting a live take.
-        let stop = self.stop();
+        let stop = self.stop(Some(now));
         let saved = self.finish_exports();
         stop?;
         checkpoint?;

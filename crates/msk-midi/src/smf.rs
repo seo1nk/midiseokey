@@ -2,10 +2,12 @@
 
 use crate::error::MidiError;
 use midly::num::{u4, u7, u14, u15, u24, u28};
-use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind};
+use midly::{
+    Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind,
+};
 use msk_core::{
-    Cc88StateMachine, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SMF_PLAYBACK,
-    ParsedMidiMessage, ResolvedMidiEvent, SmfNoteSpan, TempoChange, TempoMap, TimestampedMidiEvent,
+    Cc88StateMachine, DEFAULT_TEMPO_US_PER_QUARTER, EVENT_FLAG_SMF_PLAYBACK, ParsedMidiMessage,
+    ResolvedMidiEvent, SmfNoteSpan, TempoChange, TempoMap, TimestampedMidiEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -239,9 +241,7 @@ pub fn load_smf_bytes(data: &[u8]) -> Result<LoadedSmf, MidiError> {
                         seq = seq.saturating_add(1);
                     }
                 }
-                TrackEventKind::Meta(_)
-                | TrackEventKind::SysEx(_)
-                | TrackEventKind::Escape(_) => {}
+                TrackEventKind::Meta(_) | TrackEventKind::SysEx(_) | TrackEventKind::Escape(_) => {}
             }
         }
     }
@@ -334,8 +334,8 @@ fn build_note_spans(events: &[SmfTimelineEvent], file_end_us: u64) -> Vec<SmfNot
                     });
                 }
             }
-            ResolvedMidiEvent::Cc88PrefixLatched { .. }
-            | ResolvedMidiEvent::PassThrough { .. } => {}
+            ResolvedMidiEvent::Cc88PrefixLatched { .. } | ResolvedMidiEvent::PassThrough { .. } => {
+            }
         }
     }
 
@@ -482,12 +482,69 @@ pub(crate) fn write_recorded_events(
     )
 }
 
+/// Routes already-mapped events to named tracks on one recording clock.
+pub(crate) fn write_recorded_parts(
+    events: impl Iterator<Item = (usize, TimestampedMidiEvent)> + Clone,
+    names: &[String],
+    origin_us: Option<u64>,
+    stop_us: Option<u64>,
+) -> Result<Vec<u8>, MidiError> {
+    let tempo = TempoMap::constant(EXPORT_PPQN, DEFAULT_TEMPO_US_PER_QUARTER)?;
+    let mut counts = vec![0_usize; names.len()];
+    let mut earliest = u64::MAX;
+    for (part, event) in events.clone() {
+        earliest = earliest.min(event.monotonic_us);
+        let count = counts
+            .get_mut(part)
+            .ok_or_else(|| MidiError::SmfWrite("Unknown recording part".into()))?;
+        *count += 1;
+    }
+    let origin = origin_us.unwrap_or(earliest);
+    let mut parts: Vec<_> = counts.into_iter().map(Vec::with_capacity).collect();
+    for (part, event) in events {
+        if decode_to_midly_kind(event).is_some() {
+            let tick = tempo.us_to_tick(event.monotonic_us.saturating_sub(origin));
+            parts[part].push(SmfWriteEvent { tick, event });
+        }
+    }
+
+    let mut tracks = Vec::new();
+    let mut track_names = Vec::new();
+    if parts.iter().filter(|p| !p.is_empty()).count() > 1 {
+        tracks.push(Vec::new());
+        track_names.push(None);
+    }
+    for (name, mut part) in names.iter().zip(parts) {
+        if part.is_empty() {
+            continue;
+        }
+        // Order by original timestamps so equal timestamps retain their CC88 prefixes.
+        part.sort_by_key(|entry| entry.event.monotonic_us);
+        tracks.push(part);
+        track_names.push(Some(name.as_str()));
+    }
+    let end_tick = stop_us.map_or(0, |stop| tempo.us_to_tick(stop.saturating_sub(origin)));
+    encode_tracks(&tracks, &track_names, &[], end_tick)
+}
+
 /// Encodes one or more tracks into a `960 PPQN` Standard MIDI File (Format 0 if 1 track, Format 1 if >1).
 pub fn write_smf_960_multitrack(
     tracks: &[Vec<SmfWriteEvent>],
-    track_names: &[Option<&'static str>],
+    track_names: &[Option<&str>],
     tempo_changes: &[TempoChange],
 ) -> Result<Vec<u8>, MidiError> {
+    encode_tracks(tracks, track_names, tempo_changes, 0)
+}
+
+fn encode_tracks<'a>(
+    tracks: &[Vec<SmfWriteEvent>],
+    track_names: &[Option<&'a str>],
+    tempo_changes: &[TempoChange],
+    end_tick: u64,
+) -> Result<Vec<u8>, MidiError> {
+    if tracks.len() > usize::from(u16::MAX) {
+        return Err(MidiError::SmfWrite("Too many SMF tracks".into()));
+    }
     let format = if tracks.len() <= 1 {
         Format::SingleTrack
     } else {
@@ -499,7 +556,7 @@ pub fn write_smf_960_multitrack(
         timing: Timing::Metrical(u15::new(EXPORT_PPQN)),
     };
 
-    let mut smf_tracks: Vec<Track<'static>> = Vec::with_capacity(tracks.len().max(1));
+    let mut smf_tracks: Vec<Track<'_>> = Vec::with_capacity(tracks.len().max(1));
 
     // Canonicalize tempo changes (ensure tick 0 has a tempo entry).
     let tempo_map = TempoMap::new(
@@ -517,41 +574,43 @@ pub fn write_smf_960_multitrack(
 
     let track_iter_count = tracks.len().max(1);
     for idx in 0..track_iter_count {
-        let mut staged = Vec::new();
-        if let Some(Some(name)) = track_names.get(idx) {
-            staged.push((0, TrackEventKind::Meta(MetaMessage::TrackName(name.as_bytes()))));
-        }
-        if idx == 0 {
-            for tc in &canonical_tempos {
-                let tempo = u24::new(tc.us_per_quarter.min(0x00FF_FFFF));
-                staged.push((tc.tick, TrackEventKind::Meta(MetaMessage::Tempo(tempo))));
-            }
-        }
-        if let Some(track_events) = tracks.get(idx) {
-            for ev in track_events {
-                if let Some(kind) = decode_to_midly_kind(ev.event) {
-                    staged.push((ev.tick, kind));
-                }
-            }
-        }
-
-        // Stable ordering keeps each CC88 prefix with its note, even after tick quantization.
-        staged.sort_by_key(|&(tick, _)| tick);
-        let mut midly_track: Track<'static> = Vec::with_capacity(staged.len() + 1);
+        let entries = tracks.get(idx).map_or(&[][..], Vec::as_slice);
+        let mut midly_track = Track::with_capacity(entries.len() + 3);
         let mut prev_tick = 0_u64;
-        for (tick, kind) in staged {
-            let delta = tick.saturating_sub(prev_tick);
-            let delta_u28 = u32::try_from(delta).unwrap_or(0x0FFF_FFFF).min(0x0FFF_FFFF);
+        let mut append = |(tick, kind): (u64, TrackEventKind<'a>)| {
+            let delta = tick.saturating_sub(prev_tick).min(0x0FFF_FFFF);
             midly_track.push(TrackEvent {
-                delta: u28::new(delta_u28),
+                delta: u28::new(delta as u32),
                 kind,
             });
             prev_tick = tick;
+        };
+        if let Some(Some(name)) = track_names.get(idx) {
+            append((
+                0,
+                TrackEventKind::Meta(MetaMessage::TrackName(name.as_bytes())),
+            ));
         }
-        midly_track.push(TrackEvent {
-            delta: u28::new(0),
-            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        let tempos = canonical_tempos.iter().filter(|_| idx == 0).map(|tc| {
+            let tempo = u24::new(tc.us_per_quarter.min(0x00FF_FFFF));
+            (tc.tick, TrackEventKind::Meta(MetaMessage::Tempo(tempo)))
         });
+        let midi = entries
+            .iter()
+            .filter_map(|ev| decode_to_midly_kind(ev.event).map(|kind| (ev.tick, kind)));
+        let combined = tempos.chain(midi);
+        // Recorded tracks are ordered and use a single tempo at tick zero.
+        if (idx != 0 || canonical_tempos.len() == 1) && entries.is_sorted_by_key(|entry| entry.tick)
+        {
+            combined.for_each(&mut append);
+        } else {
+            let mut staged: Vec<_> = combined.collect();
+            staged.sort_by_key(|&(tick, _)| tick);
+            staged.into_iter().for_each(&mut append);
+        }
+        // A silent tail is part of a timed take. Keep the tempo-only track at zero.
+        let end = if entries.is_empty() { 0 } else { end_tick };
+        append((end, TrackEventKind::Meta(MetaMessage::EndOfTrack)));
         smf_tracks.push(midly_track);
     }
 
@@ -575,7 +634,72 @@ pub fn write_smf_file(path: impl AsRef<Path>, smf_bytes: &[u8]) -> Result<(), Mi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use msk_core::{CC_HIGH_RES_VELOCITY, CC_SUSTAIN, combine_velocity_14bit, normalize_velocity_14bit};
+    use msk_core::{
+        CC_HIGH_RES_VELOCITY, CC_SUSTAIN, combine_velocity_14bit, normalize_velocity_14bit,
+    };
+
+    #[test]
+    fn recorded_parts_share_clock_and_keep_duplicate_names() -> Result<(), MidiError> {
+        let names = ["鍵盤".to_owned(), "unused".to_owned(), "鍵盤".to_owned()];
+        let events = [
+            (
+                2,
+                TimestampedMidiEvent::control_change(600_000, 4, CC_HIGH_RES_VELOCITY, 35, 0, 0),
+            ),
+            (2, TimestampedMidiEvent::note_on(600_000, 4, 60, 92, 0, 0)),
+            (0, TimestampedMidiEvent::note_off(1_100_000, 4, 60, 0, 0, 0)),
+            (
+                0,
+                TimestampedMidiEvent::control_change(100_000, 4, CC_SUSTAIN, 127, 0, 0),
+            ),
+            (0, TimestampedMidiEvent::note_on(100_000, 4, 60, 72, 0, 0)),
+            (2, TimestampedMidiEvent::note_off(1_600_000, 4, 60, 0, 0, 0)),
+        ];
+        let bytes = write_recorded_parts(events.into_iter(), &names, None, None)?;
+        let loaded = load_smf_bytes(&bytes)?;
+        assert_eq!(loaded.format, SmfFormat::Format1);
+        assert_eq!(
+            loaded.track_names,
+            [None, Some(names[0].clone()), Some(names[2].clone())]
+        );
+        assert_eq!(loaded.events[0].event.parse(), events[3].1.parse());
+        assert_eq!(loaded.events[0].track_index, 1);
+        assert_eq!(loaded.events[0].tick, 0);
+        assert_eq!(loaded.events[2].tick, 960);
+        assert_eq!(loaded.notes.len(), 2);
+        let late = loaded
+            .notes
+            .iter()
+            .find(|note| note.track_index == 2)
+            .ok_or_else(|| MidiError::SmfParse("missing late note".into()))?;
+        assert_eq!((late.start_us, late.end_us), (500_000, 1_500_000));
+        assert_eq!(
+            (late.velocity_norm * 16_383.0).round() as u16,
+            combine_velocity_14bit(92, Some(35))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_parts_skip_empty_tracks_and_clamp_to_origin() -> Result<(), MidiError> {
+        let names = ["unused".to_owned(), "Piano".to_owned()];
+        let events = [
+            (1, TimestampedMidiEvent::note_on(10, 7, 60, 90, 0, 0)),
+            (1, TimestampedMidiEvent::note_off(600_000, 7, 60, 0, 0, 0)),
+        ];
+        let bytes =
+            write_recorded_parts(events.into_iter(), &names, Some(100_000), Some(1_100_000))?;
+        let loaded = load_smf_bytes(&bytes)?;
+        assert_eq!(loaded.format, SmfFormat::Format0);
+        assert_eq!(loaded.track_names, [Some(names[1].clone())]);
+        assert_eq!(loaded.events[0].tick, 0);
+        assert_eq!(loaded.events[1].tick, 960);
+        assert_eq!(loaded.notes[0].channel, 7);
+        assert_eq!(loaded.duration_us, 1_000_000);
+        let empty = write_recorded_parts(std::iter::empty(), &names, None, None)?;
+        assert_eq!(load_smf_bytes(&empty)?.track_names, [None]);
+        Ok(())
+    }
 
     #[test]
     fn smf_format0_write_960_and_reload_preserves_cc88_and_physical_duration()

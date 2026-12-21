@@ -29,7 +29,7 @@ fn hidden_muted_piano_records_while_visible_piano_only_plays()
     let (mut handle, mut audio) = create_default_audio_engine(AudioEngineConfig::default())?;
     handle.set_slot_bypass(1, true)?; // Reverb
     handle.set_hardware_mix(layout.hardware_mix());
-    worker.set_recorded_channels(layout.recorded_channels(), 0)?;
+    worker.set_input_layout(&layout, 0)?;
     let mut ports = Vec::new();
     for (slot, id) in ["capture", "monitor"].into_iter().enumerate() {
         let (fanout, view) = HardwareMidiFanout::new(
@@ -84,6 +84,7 @@ fn hidden_muted_piano_records_while_visible_piano_only_plays()
         match update {
             RecordingUpdate::Saved(path) => {
                 let smf = load_smf_file(path)?;
+                assert_eq!(smf.track_names, [Some("Piano".into())]);
                 takes.push(smf.events.iter().map(|e| e.event.bytes).collect::<Vec<_>>());
             }
             RecordingUpdate::Status(message) => return Err(message.into()),

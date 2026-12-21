@@ -414,9 +414,9 @@ impl AppController {
 
         // Publish selectors before enabling newly opened ports so their first
         // event cannot be captured with the previous take's channel mapping.
-        if layout.recorded_channels() != self.input_layout.recorded_channels() {
+        if layout != self.input_layout {
             self.recorder
-                .set_recorded_channels(layout.recorded_channels(), self.clock.now_us())
+                .set_input_layout(&layout, self.clock.now_us())
                 .map_err(|e| e.to_string())?;
         }
         if let Some((handle, _)) = &mut self.audio {

@@ -21,6 +21,7 @@ fn split_and_external_pedal_survive_fanout_and_both_exports()
     layout.parts[2].input.device_id = "a".into();
     layout.parts[2].input.key_range = [60, 127];
     layout.parts[1].input.channel = Some(1);
+    layout.parts[1].pedal_targets.clear();
     layout.pedals.push(PedalInput {
         device_id: "usb".into(),
         device_name: "Pedal".into(),
@@ -33,6 +34,7 @@ fn split_and_external_pedal_survive_fanout_and_both_exports()
         RecordingWorker::start(Some(root.path().join("wal")), root.path().join("mid"))?;
     let (mut handle, mut audio) = create_default_audio_engine(AudioEngineConfig::default())?;
     let (mut baseline, mut reference) = create_default_audio_engine(AudioEngineConfig::default())?;
+    worker.set_input_layout(&layout, 0)?;
     let mut ports = Vec::new();
     for (slot, id) in ["a", "b", "usb"].into_iter().enumerate() {
         let (fanout, view) = HardwareMidiFanout::new(
@@ -102,6 +104,7 @@ fn split_and_external_pedal_survive_fanout_and_both_exports()
         match update {
             RecordingUpdate::Saved(path) => {
                 let smf = load_smf_file(path)?;
+                assert_eq!(smf.format, msk_midi::SmfFormat::Format1);
                 takes.push(smf.events.iter().map(|e| e.event.bytes).collect::<Vec<_>>());
             }
             RecordingUpdate::Status(message) => return Err(message.into()),
@@ -132,6 +135,7 @@ fn unplug_and_reassign_preserve_the_other_pianos_samples_and_take()
     let root = tempfile::tempdir()?;
     let (mut worker, updates) =
         RecordingWorker::start(Some(root.path().join("wal")), root.path().join("mid"))?;
+    worker.set_input_layout(&layout, 0)?;
     let mut router_b = layout.router("b")?;
     let (mut b, _view_b) = HardwareMidiFanout::new(
         handle.connect_hardware_midi_at(1)?,
@@ -205,6 +209,7 @@ fn unplug_and_reassign_preserve_the_other_pianos_samples_and_take()
         match update {
             RecordingUpdate::Saved(path) => {
                 let smf = load_smf_file(path)?;
+                assert_eq!(smf.format, msk_midi::SmfFormat::Format1);
                 let (a, b): (Vec<_>, Vec<_>) = smf
                     .events
                     .iter()

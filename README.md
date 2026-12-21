@@ -8,7 +8,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 
 [Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
 
-Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. [Per-part MIDI tracks](docs/implementation.md#midi) are planned. Separate monitor and broadcast mixes, WAV recording and video export are also planned.
+Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). Separate monitor and broadcast mixes, WAV recording and video export are also planned.
 
 ## Key Features
 
@@ -78,6 +78,14 @@ The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume**
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
 - **Record** starts a full MIDI take. **Stop recording** saves it to `./recordings/`.
 
+### Record named MIDI tracks
+
+1. In **MIDI input → Set up inputs…**, use **Rename** to label each part. Check **MIDI rec** in **Parts**. A separate pedal follows its selected destinations.
+2. Press **Record**, play, then press **Stop recording**. The file preserves the rests from Record to the first note, between parts and up to Stop. If you keep playing, Stop closes held keys and pedals in the saved copy only.
+3. Open the saved `.mid` and choose **Display → Color by → Track** to follow each part. You can play the file with the original keyboards disconnected.
+
+Live MIDI saves use 960 PPQN. One part with events produces a named Format 0 track. Multiple parts produce a Format 1 file with a tempo track followed by the named performance tracks in setup order. Parts without events are skipped. Computer keys get their own track and use a free MIDI channel when available. With all 16 channels occupied, they share channel 1 on playback.
+
 ### Save the last two minutes
 
 Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctrl+S** on Windows. The shortcut also works when ViewOnly has keyboard focus. Confirmation stays in Control or Focus so it does not appear in OBS.
@@ -112,7 +120,7 @@ The app saves applied assignments and changes made in **Parts** to `midiseokey/m
 - For a replacement keyboard or pedal, go to **Offline devices**, choose **Move to** for an unused input and click **Apply**. All of the old device's parts move together. **Cancel** keeps the previous setup. **Remove** deletes the offline assignment when applied.
 - An unreadable or unsupported settings file stays intact. The app shows a warning and accepts temporary assignments. To start over, quit, move the file aside and reopen the app.
 
-The current limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Both regular and recent recordings still use a single Format 0 track.
+The current limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. Crash recovery still exports a single merged track.
 
 ### Mix live parts during a take
 

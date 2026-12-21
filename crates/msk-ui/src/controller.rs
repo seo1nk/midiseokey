@@ -439,6 +439,9 @@ impl AppController {
 
         let (capture, capture_writer) = CaptureSettings::load(cx);
         let now_us = clock.now_us();
+        // Name computer-keyboard takes even when no hardware layout is restored.
+        let input_layout = InputLayout::default();
+        recorder.set_input_layout(&input_layout, now_us)?;
 
         let mut controller = Self {
             clock,
@@ -446,7 +449,7 @@ impl AppController {
             audio_device_name,
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
-            input_layout: InputLayout::default(),
+            input_layout,
             input_writer: None,
             input_warning: None,
             midi_ports,
@@ -1173,7 +1176,7 @@ impl AppController {
     /// Starts or stops explicit recording. The worker exports completed takes.
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         let next = !self.is_recording;
-        match self.recorder.set_recording(next) {
+        match self.recorder.set_recording_at(next, self.clock.now_us()) {
             Ok(()) => {
                 self.is_recording = next;
                 self.refresh_app_nap_guard();

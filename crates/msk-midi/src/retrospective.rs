@@ -52,7 +52,7 @@ pub struct ExtractedTake {
 #[derive(Debug, Clone)]
 pub struct RetrospectiveMidiBuffer {
     storage: Vec<TimestampedMidiEvent>,
-    before_oldest: Box<recent::CutState>,
+    before_oldest: Box<[recent::CutState; 2]>,
     write_pos: usize,
     total_pushed: u64,
 }
@@ -109,7 +109,8 @@ impl RetrospectiveMidiBuffer {
         if self.storage.len() < RETROSPECTIVE_CAPACITY {
             self.storage.push(event);
         } else {
-            self.before_oldest.apply(self.storage[self.write_pos]);
+            let oldest = self.storage[self.write_pos];
+            self.before_oldest[source(oldest)].apply(oldest);
             self.storage[self.write_pos] = event;
         }
         self.write_pos = (self.write_pos + 1) & (RETROSPECTIVE_CAPACITY - 1);
@@ -121,7 +122,7 @@ impl RetrospectiveMidiBuffer {
     pub fn clear(&mut self) {
         self.write_pos = 0;
         self.storage.clear();
-        *self.before_oldest = recent::CutState::default();
+        *self.before_oldest = Default::default();
         self.total_pushed = 0;
     }
 
@@ -175,7 +176,7 @@ impl RetrospectiveMidiBuffer {
                 ParsedMidiMessage::ControlChange {
                     controller: CC_HIGH_RES_VELOCITY,
                     ..
-                } if prev.port_id == anchor.port_id => {
+                } => {
                     start = prev_idx;
                 }
                 _ => {}
@@ -194,8 +195,8 @@ impl RetrospectiveMidiBuffer {
         }
 
         let mut takes = Vec::new();
-        let mut voices = ActiveVoiceBitset::new();
-        let mut sustain_cc64 = [0_u8; 16];
+        let mut voices = [ActiveVoiceBitset::new(), ActiveVoiceBitset::new()];
+        let mut sustain_cc64 = [[0_u8; 16]; 2];
 
         let mut current_start: Option<usize> = None;
         let mut current_last_active_idx: usize = 0;
@@ -229,15 +230,15 @@ impl RetrospectiveMidiBuffer {
                     velocity,
                 } => {
                     if velocity > 0 {
-                        voices.note_on(channel, pitch);
+                        voices[source(ev)].note_on(channel, pitch);
                         true
                     } else {
-                        voices.note_off(channel, pitch);
+                        voices[source(ev)].note_off(channel, pitch);
                         false
                     }
                 }
                 ParsedMidiMessage::NoteOff { channel, pitch, .. } => {
-                    voices.note_off(channel, pitch);
+                    voices[source(ev)].note_off(channel, pitch);
                     false
                 }
                 ParsedMidiMessage::ControlChange {
@@ -245,7 +246,7 @@ impl RetrospectiveMidiBuffer {
                     controller: CC_SUSTAIN,
                     value,
                 } => {
-                    sustain_cc64[(channel & 0x0F) as usize] = value;
+                    sustain_cc64[source(ev)][(channel & 0x0F) as usize] = value;
                     value >= SILENCE_PEDAL_THRESHOLD
                 }
                 _ => false,
@@ -253,7 +254,7 @@ impl RetrospectiveMidiBuffer {
 
             if current_start.is_none() {
                 // Begin a take on the first actual note or meaningful pedal press (or any event if active).
-                if is_activity_trigger || !voices.is_empty() {
+                if is_activity_trigger || voices.iter().any(|v| !v.is_empty()) {
                     let min_idx = takes
                         .last()
                         .map_or(0, |t: &RetrospectiveTakeRange| t.end_index);
@@ -267,8 +268,9 @@ impl RetrospectiveMidiBuffer {
 
             let all_pedals_up = sustain_cc64
                 .iter()
+                .flatten()
                 .all(|&val| val < SILENCE_PEDAL_THRESHOLD);
-            if voices.is_empty() && all_pedals_up {
+            if voices.iter().all(ActiveVoiceBitset::is_empty) && all_pedals_up {
                 if silence_since_us.is_none() {
                     silence_since_us = Some(ev.monotonic_us);
                 }
@@ -312,93 +314,17 @@ impl RetrospectiveMidiBuffer {
             };
         }
 
-        let mut pre_sustain = [0_u8; 16];
-        let mut pre_sostenuto = [0_u8; 16];
-        let mut pre_soft = [0_u8; 16];
-        let mut pre_pitch_bend = [PITCH_BEND_CENTER; 16];
-        let mut pre_program = [None; 16];
-
-        for idx in 0..start_idx {
-            if let Some(ev) = self.get(idx) {
-                match ev.parse() {
-                    ParsedMidiMessage::ControlChange {
-                        channel,
-                        controller,
-                        value,
-                    } => {
-                        let ch = (channel & 0x0F) as usize;
-                        match controller {
-                            CC_SUSTAIN => pre_sustain[ch] = value,
-                            CC_SOSTENUTO => pre_sostenuto[ch] = value,
-                            CC_SOFT => pre_soft[ch] = value,
-                            _ => {}
-                        }
-                    }
-                    ParsedMidiMessage::PitchBend { channel, value } => {
-                        pre_pitch_bend[(channel & 0x0F) as usize] = value;
-                    }
-                    ParsedMidiMessage::ProgramChange { channel, program } => {
-                        pre_program[(channel & 0x0F) as usize] = Some(program);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         let take_start_us = self.get(start_idx).map_or(0, |e| e.monotonic_us);
         let mut events = Vec::with_capacity((end_idx - start_idx) + 16);
 
-        // Leading CC / controller completion at take_start_us.
-        for ch in 0..16_u8 {
-            let idx = ch as usize;
-            if let Some(prog) = pre_program[idx] {
-                events.push(TimestampedMidiEvent::program_change(
-                    take_start_us,
-                    ch,
-                    prog,
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
-                ));
-            }
-            if pre_sustain[idx] > 0 {
-                events.push(TimestampedMidiEvent::control_change(
-                    take_start_us,
-                    ch,
-                    CC_SUSTAIN,
-                    pre_sustain[idx],
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
-                ));
-            }
-            if pre_sostenuto[idx] > 0 {
-                events.push(TimestampedMidiEvent::control_change(
-                    take_start_us,
-                    ch,
-                    CC_SOSTENUTO,
-                    pre_sostenuto[idx],
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
-                ));
-            }
-            if pre_soft[idx] > 0 {
-                events.push(TimestampedMidiEvent::control_change(
-                    take_start_us,
-                    ch,
-                    CC_SOFT,
-                    pre_soft[idx],
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
-                ));
-            }
-            if pre_pitch_bend[idx] != PITCH_BEND_CENTER {
-                events.push(TimestampedMidiEvent::pitch_bend(
-                    take_start_us,
-                    ch,
-                    pre_pitch_bend[idx],
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
-                ));
-            }
+        for owner in 0..2 {
+            seed_controllers(
+                self.iter_chronological()
+                    .take(start_idx)
+                    .filter(|e| source(*e) == owner),
+                take_start_us,
+                &mut events,
+            );
         }
         let leading_cc_count = events.len();
 
@@ -449,52 +375,106 @@ impl RetrospectiveMidiBuffer {
     }
 }
 
-/// Close all keys and pedals in the exported copy only.
-fn complete_release(events: &mut Vec<TimestampedMidiEvent>, now: u64) {
-    let mut active = ActiveVoiceBitset::new();
-    let mut pedals = [[0; 3]; 16];
-    for &event in events.iter() {
-        active.apply_event(event);
-        if let ParsedMidiMessage::ControlChange {
-            channel,
-            controller,
-            value,
-        } = event.parse()
-        {
-            let pedal = &mut pedals[channel as usize];
-            match controller {
-                CC_SUSTAIN => pedal[0] = value,
-                CC_SOSTENUTO => pedal[1] = value,
-                CC_SOFT => pedal[2] = value,
-                121 => *pedal = [0; 3],
-                _ => {}
+// Nonzero ports share routed channels, including separate pedal devices.
+fn source(event: TimestampedMidiEvent) -> usize {
+    usize::from(event.port_id != 0)
+}
+
+fn seed_controllers(
+    input: impl Iterator<Item = TimestampedMidiEvent>,
+    take_start_us: u64,
+    events: &mut Vec<TimestampedMidiEvent>,
+) {
+    let mut state = [[None; 5]; 16];
+    for event in input {
+        let Some(channel) = event.channel() else {
+            continue;
+        };
+        let row = &mut state[channel as usize];
+        match event.parse() {
+            ParsedMidiMessage::ProgramChange { .. } => row[0] = Some(event),
+            ParsedMidiMessage::ControlChange {
+                controller: controller @ (CC_SUSTAIN | CC_SOSTENUTO | CC_SOFT),
+                value,
+                ..
+            } => {
+                let i = match controller {
+                    CC_SUSTAIN => 1,
+                    CC_SOSTENUTO => 2,
+                    _ => 3,
+                };
+                row[i] = (value > 0).then_some(event);
             }
+            ParsedMidiMessage::PitchBend { value, .. } => {
+                row[4] = (value != PITCH_BEND_CENTER).then_some(event)
+            }
+            _ => {}
         }
     }
-    events.extend(active.drain_note_offs(now));
-    for (ch, values) in pedals.into_iter().enumerate() {
-        for (id, value) in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT].into_iter().zip(values) {
-            if value > 0 {
-                events.push(TimestampedMidiEvent::control_change(
-                    now,
-                    ch as u8,
-                    id,
-                    0,
-                    0,
-                    EVENT_FLAG_SYNTHETIC,
-                ));
+    for mut event in state.into_iter().flatten().flatten() {
+        event.monotonic_us = take_start_us;
+        event.flags = EVENT_FLAG_SYNTHETIC;
+        events.push(event);
+    }
+}
+
+/// Close all keys and pedals in the exported copy only.
+fn complete_release(events: &mut Vec<TimestampedMidiEvent>, now: u64) {
+    let len = events.len();
+    for owner in 0..2 {
+        let mut ports = [[0; 128]; 16];
+        let mut active = ActiveVoiceBitset::new();
+        let mut pedals = [[None; 3]; 16];
+        for &event in events[..len].iter().filter(|e| source(**e) == owner) {
+            if let ParsedMidiMessage::NoteOn { channel, pitch, .. } = event.parse() {
+                ports[channel as usize][pitch as usize] = event.port_id;
+            }
+            active.apply_event(event);
+            if let ParsedMidiMessage::ControlChange {
+                channel,
+                controller,
+                value,
+            } = event.parse()
+            {
+                let pedal = &mut pedals[channel as usize];
+                let value = (value > 0).then_some(event.port_id);
+                match controller {
+                    CC_SUSTAIN => pedal[0] = value,
+                    CC_SOSTENUTO => pedal[1] = value,
+                    CC_SOFT => pedal[2] = value,
+                    121 => *pedal = [None; 3],
+                    _ => {}
+                }
+            }
+        }
+        events.extend(active.drain_note_offs(now).into_iter().map(|mut e| {
+            e.port_id = ports[(e.bytes[0] & 15) as usize][e.bytes[1] as usize];
+            e
+        }));
+        for (ch, values) in pedals.into_iter().enumerate() {
+            for (id, value) in [CC_SUSTAIN, CC_SOSTENUTO, CC_SOFT].into_iter().zip(values) {
+                if let Some(port) = value {
+                    events.push(TimestampedMidiEvent::control_change(
+                        now,
+                        ch as u8,
+                        id,
+                        0,
+                        port,
+                        EVENT_FLAG_SYNTHETIC,
+                    ));
+                }
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::smf::load_smf_bytes;
 
     #[test]
-    fn same_tick_chord_preserves_both_velocity_prefixes_through_take_and_smf() -> Result<(), MidiError> {
+    fn same_tick_chord_preserves_both_velocity_prefixes_through_take_and_smf()
+    -> Result<(), MidiError> {
         let events = [
             TimestampedMidiEvent::control_change(100, 0, CC_HIGH_RES_VELOCITY, 30, 0, 0),
             TimestampedMidiEvent::note_on(101, 0, 65, 65, 0, 0),
@@ -509,16 +489,25 @@ mod tests {
         }
         let range = buf.detect_takes(DEFAULT_TAKE_SILENCE_GAP_US)[0];
         assert_eq!(range.start_index, 0);
-        let take = buf.extract_take(RetrospectiveTakeRange { start_index: 1, ..range });
+        let take = buf.extract_take(RetrospectiveTakeRange {
+            start_index: 1,
+            ..range
+        });
         assert_eq!(take.events, events);
-        let loaded = load_smf_bytes(&write_smf_960_from_events(&take.events, DEFAULT_TEMPO_US_PER_QUARTER)?)?;
+        let loaded = load_smf_bytes(&write_smf_960_from_events(
+            &take.events,
+            DEFAULT_TEMPO_US_PER_QUARTER,
+        )?)?;
         for (actual, expected) in loaded.events.iter().zip(events).take(4) {
             assert_eq!(actual.tick, 0);
             assert_eq!(actual.event.parse(), expected.parse());
         }
         assert_eq!(loaded.notes.len(), 2);
         for (note, (msb, lsb)) in loaded.notes.iter().zip([(65, 30), (77, 55)]) {
-            assert_eq!((note.velocity_norm * 16383.0).round() as u16, (msb << 7) | lsb);
+            assert_eq!(
+                (note.velocity_norm * 16383.0).round() as u16,
+                (msb << 7) | lsb
+            );
         }
         Ok(())
     }
@@ -530,7 +519,9 @@ mod tests {
         assert_eq!(buf.capacity(), 262_144);
 
         // Take 1: 0s..1s, soft pedal (CC67) left on at 90 before Take 2.
-        buf.push(TimestampedMidiEvent::control_change(0, 0, CC_SOFT, 90, 0, 0));
+        buf.push(TimestampedMidiEvent::control_change(
+            0, 0, CC_SOFT, 90, 0, 0,
+        ));
         buf.push(TimestampedMidiEvent::note_on(100_000, 0, 60, 80, 0, 0));
         buf.push(TimestampedMidiEvent::note_off(1_000_000, 0, 60, 0, 0, 0));
 
@@ -582,7 +573,9 @@ mod tests {
     #[test]
     fn held_sustain_pedal_prevents_premature_silence_split() {
         let mut buf = RetrospectiveMidiBuffer::new();
-        buf.push(TimestampedMidiEvent::control_change(0, 0, CC_SUSTAIN, 64, 0, 0));
+        buf.push(TimestampedMidiEvent::control_change(
+            0, 0, CC_SUSTAIN, 64, 0, 0,
+        ));
         buf.push(TimestampedMidiEvent::note_on(100_000, 0, 60, 80, 0, 0));
         buf.push(TimestampedMidiEvent::note_off(500_000, 0, 60, 0, 0, 0));
         // 6 seconds pass, BUT CC64 is still >= 10 -> still the SAME take!
@@ -642,24 +635,14 @@ mod tests {
             0,
         ));
         buf.push(TimestampedMidiEvent::control_change(
-            7_000_002,
-            0,
-            CC_SUSTAIN,
-            127,
-            0,
-            0,
+            7_000_002, 0, CC_SUSTAIN, 127, 0, 0,
         ));
         buf.push(TimestampedMidiEvent::note_on(7_000_003, 0, 65, 65, 0, 0));
         buf.push(TimestampedMidiEvent::note_on(7_000_004, 1, 77, 77, 0, 0));
         buf.push(TimestampedMidiEvent::note_off(7_200_000, 0, 65, 0, 0, 0));
         buf.push(TimestampedMidiEvent::note_off(7_200_000, 1, 77, 0, 0, 0));
         buf.push(TimestampedMidiEvent::control_change(
-            7_250_000,
-            0,
-            CC_SUSTAIN,
-            0,
-            0,
-            0,
+            7_250_000, 0, CC_SUSTAIN, 0, 0, 0,
         ));
 
         let takes = buf.detect_takes(DEFAULT_TAKE_SILENCE_GAP_US);

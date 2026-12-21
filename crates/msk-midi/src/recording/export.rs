@@ -6,11 +6,41 @@ use std::thread::{Builder, JoinHandle};
 /// Grow by 64 KiB at a time. Stopping moves only the chunk list to the writer.
 #[derive(Default)]
 pub(super) struct Take {
+    tracks: TrackHistory,
+    origin: Option<u64>,
     chunks: Vec<Vec<TimestampedMidiEvent>>,
     len: usize,
 }
 
 impl Take {
+    pub(super) fn new(tracks: TrackHistory, origin: Option<u64>) -> Self {
+        Self {
+            tracks,
+            origin,
+            ..Default::default()
+        }
+    }
+
+    fn write(mut self, stop: Option<u64>) -> Result<Vec<u8>, MidiError> {
+        // Complete only the exported take. Stop must not release the monitor,
+        // mutate the always-on buffer or interrupt an ongoing performance.
+        if let Some(now) = stop {
+            let mut held = [HeldMidi::default(), HeldMidi::default()];
+            for &event in self.chunks.iter().flatten() {
+                held[usize::from(event.port_id != 0)].apply(event);
+            }
+            for (port, source) in held.iter_mut().enumerate() {
+                source.release(now, port as u16, |e| self.push(e));
+            }
+        }
+        self.tracks.write(
+            self.chunks.iter().flatten().copied(),
+            self.len,
+            self.origin,
+            stop,
+        )
+    }
+
     pub(super) fn push(&mut self, event: TimestampedMidiEvent) {
         if self.chunks.last().is_none_or(|c| c.len() == c.capacity()) {
             self.chunks.push(Vec::with_capacity(4096));
@@ -27,22 +57,15 @@ impl Take {
 }
 
 enum Job {
-    Explicit(Take),
-    Retrospective(RetrospectiveMidiBuffer, Option<u64>),
+    Explicit(Take, Option<u64>),
+    Retrospective(RetrospectiveMidiBuffer, Option<u64>, TrackHistory),
 }
 
 impl Job {
     fn save(self, dir: &Path) -> Result<RecordingUpdate, MidiError> {
         let (prefix, bytes, truncated) = match self {
-            Self::Explicit(take) => {
-                let bytes = crate::smf::write_recorded_events(
-                    take.chunks.into_iter().flatten(),
-                    take.len,
-                    DEFAULT_TEMPO_US_PER_QUARTER,
-                )?;
-                ("rec", bytes, false)
-            }
-            Self::Retrospective(snapshot, Some(now)) => {
+            Self::Explicit(take, stop) => ("rec", take.write(stop)?, false),
+            Self::Retrospective(snapshot, Some(now), tracks) => {
                 let (events, truncated) = snapshot.recent(now);
                 let Some(events) = events else {
                     return Ok(RecordingUpdate::Status(if truncated {
@@ -51,17 +74,17 @@ impl Job {
                         "No live notes in the last 2 minutes".into()
                     }));
                 };
-                let bytes = write_smf_960_from_events(&events, DEFAULT_TEMPO_US_PER_QUARTER)?;
+                let bytes = tracks.write(events.iter().copied(), events.len(), None, None)?;
                 ("last_2min", bytes, truncated)
             }
-            Self::Retrospective(snapshot, None) => {
-                let Some(bytes) =
-                    snapshot.export_latest_take_smf_960(DEFAULT_TAKE_SILENCE_GAP_US)?
-                else {
+            Self::Retrospective(snapshot, None, tracks) => {
+                let Some(take) = snapshot.extract_latest_take(DEFAULT_TAKE_SILENCE_GAP_US) else {
                     return Ok(RecordingUpdate::Status(
                         "No retrospective MIDI events captured".into(),
                     ));
                 };
+                let bytes =
+                    tracks.write(take.events.iter().copied(), take.events.len(), None, None)?;
                 ("retro_take", bytes, false)
             }
         };
@@ -113,9 +136,9 @@ impl Exporter {
         })
     }
 
-    pub(super) fn explicit(&self, take: Take) -> Result<(), MidiError> {
+    pub(super) fn explicit(&self, take: Take, stop: Option<u64>) -> Result<(), MidiError> {
         self.tx
-            .send(Job::Explicit(take))
+            .send(Job::Explicit(take, stop))
             .map_err(|_| MidiError::RecorderOffline)
     }
 
@@ -123,6 +146,7 @@ impl Exporter {
         &self,
         ring: &RetrospectiveMidiBuffer,
         now: Option<u64>,
+        tracks: &TrackHistory,
     ) -> Result<(), MidiError> {
         // Repeated clicks cannot queue copies of the ring behind a slow disk.
         if self.pending.swap(true, Ordering::AcqRel) {
@@ -133,7 +157,7 @@ impl Exporter {
             .into());
         }
         self.tx
-            .send(Job::Retrospective(ring.clone(), now))
+            .send(Job::Retrospective(ring.clone(), now, tracks.clone()))
             .map_err(|_| MidiError::RecorderOffline)
     }
 
@@ -160,7 +184,7 @@ mod tests {
         };
         let (updates, _) = async_channel::unbounded();
         let mut recorder = Recorder::new(None, PathBuf::new(), updates, Arc::default(), exporter);
-        recorder.handle(Command::Start)?;
+        recorder.handle(Command::Start(None))?;
         recorder.capture(TimestampedMidiEvent::note_on(1, 0, 60, 120, 0, 0));
         recorder.handle(Command::Retrospective(Some(2)))?;
         for i in 3..10_003 {
@@ -172,11 +196,11 @@ mod tests {
                 .is_err()
         );
         recorder.capture(TimestampedMidiEvent::note_off(10_004, 0, 60, 0, 0, 0));
-        recorder.handle(Command::Stop)?;
+        recorder.handle(Command::Stop(None))?;
         assert_eq!(recorder.retrospective.len(), 10_002);
-        assert!(matches!(rx.try_recv(),Ok(Job::Retrospective(s,Some(2))) if s.len()==1));
+        assert!(matches!(rx.try_recv(),Ok(Job::Retrospective(s,Some(2),_)) if s.len()==1));
         assert!(
-            matches!(rx.try_recv(),Ok(Job::Explicit(take)) if take.len==10_002 && take.chunks.len()==3)
+            matches!(rx.try_recv(),Ok(Job::Explicit(take,_)) if take.len==10_002 && take.chunks.len()==3)
         );
         assert!(rx.try_recv().is_err());
         assert!(recorder.finish_exports());

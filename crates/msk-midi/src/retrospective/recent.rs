@@ -10,7 +10,8 @@ const CONTROLLERS: [u8; 9] = [0, 32, 1, 7, 10, 11, CC_SUSTAIN, CC_SOSTENUTO, CC_
 #[derive(Debug, Clone, Copy, Default)]
 struct Strike {
     velocity: u8,
-    prefix: Option<u8>,
+    port: u16,
+    prefix: Option<(u8, u16)>,
 }
 
 /// State immediately before the oldest retained event. Updated only on ring
@@ -18,24 +19,26 @@ struct Strike {
 #[derive(Debug, Clone)]
 pub(super) struct CutState {
     last_us: Option<u64>,
+    prefix_ports: [u16; 16],
     voices: ActiveVoiceBitset,
     strikes: [[Strike; 128]; 16],
     pending: Cc88StateMachine,
-    cc: [[Option<u8>; CONTROLLERS.len()]; 16],
-    program: [Option<u8>; 16],
-    bend: [u16; 16],
+    cc: [[Option<(u8, u16)>; CONTROLLERS.len()]; 16],
+    program: [Option<(u8, u16)>; 16],
+    bend: [(u16, u16); 16],
 }
 
 impl Default for CutState {
     fn default() -> Self {
         Self {
             last_us: None,
+            prefix_ports: [0; 16],
             voices: ActiveVoiceBitset::new(),
             strikes: [[Strike::default(); 128]; 16],
             pending: Cc88StateMachine::new(),
             cc: [[None; CONTROLLERS.len()]; 16],
             program: [None; 16],
-            bend: [PITCH_BEND_CENTER; 16],
+            bend: [(PITCH_BEND_CENTER, 0); 16],
         }
     }
 }
@@ -54,26 +57,34 @@ impl CutState {
         {
             self.strikes[channel as usize][pitch as usize] = Strike {
                 velocity: (velocity_14bit >> 7) as u8,
-                prefix: used_cc88.then_some((velocity_14bit & 127) as u8),
+                port: event.port_id,
+                prefix: used_cc88.then_some((
+                    (velocity_14bit & 127) as u8,
+                    self.prefix_ports[channel as usize],
+                )),
             };
         }
         match event.parse() {
             ParsedMidiMessage::ProgramChange { channel, program } => {
-                self.program[channel as usize] = Some(program)
+                self.program[channel as usize] = Some((program, event.port_id))
             }
-            ParsedMidiMessage::PitchBend { channel, value } => self.bend[channel as usize] = value,
+            ParsedMidiMessage::PitchBend { channel, value } => {
+                self.bend[channel as usize] = (value, event.port_id)
+            }
             ParsedMidiMessage::ControlChange {
                 channel,
                 controller,
                 value,
             } => {
                 let ch = channel as usize;
-                if controller == 121 {
+                if controller == CC_HIGH_RES_VELOCITY {
+                    self.prefix_ports[ch] = event.port_id;
+                } else if controller == 121 {
                     self.cc[ch][2..].fill(None);
-                    self.bend[ch] = PITCH_BEND_CENTER;
+                    self.bend[ch] = (PITCH_BEND_CENTER, 0);
                     self.pending.reset_channel(channel);
                 } else if let Some(index) = CONTROLLERS.iter().position(|&cc| cc == controller) {
-                    self.cc[ch][index] = Some(value);
+                    self.cc[ch][index] = Some((value, event.port_id));
                 }
             }
             _ => {}
@@ -84,25 +95,24 @@ impl CutState {
         const FLAG: u16 = EVENT_FLAG_SYNTHETIC;
         for channel in 0..16_u8 {
             let ch = channel as usize;
-            let cc =
-                |id, value| TimestampedMidiEvent::control_change(at, channel, id, value, 0, FLAG);
+
+            let cc = |id, (value, port)| {
+                TimestampedMidiEvent::control_change(at, channel, id, value, port, FLAG)
+            };
             for (id, value) in CONTROLLERS.into_iter().zip(self.cc[ch]) {
                 if let Some(value) = value {
                     out.push(cc(id, value));
                 }
             }
-            if let Some(program) = self.program[ch] {
+            if let Some((program, port)) = self.program[ch] {
                 out.push(TimestampedMidiEvent::program_change(
-                    at, channel, program, 0, FLAG,
+                    at, channel, program, port, FLAG,
                 ));
             }
-            if self.bend[ch] != PITCH_BEND_CENTER {
+            let (bend, port) = self.bend[ch];
+            if bend != PITCH_BEND_CENTER {
                 out.push(TimestampedMidiEvent::pitch_bend(
-                    at,
-                    channel,
-                    self.bend[ch],
-                    0,
-                    FLAG,
+                    at, channel, bend, port, FLAG,
                 ));
             }
             while let Some(pitch) = self.voices.first_pitch(channel) {
@@ -116,13 +126,13 @@ impl CutState {
                     channel,
                     pitch,
                     strike.velocity,
-                    0,
+                    strike.port,
                     FLAG,
                 ));
             }
             // A prefix just before the cut belongs to the next real event.
             if let Some(lsb) = self.pending.pending_lsb(channel) {
-                out.push(cc(CC_HIGH_RES_VELOCITY, lsb));
+                out.push(cc(CC_HIGH_RES_VELOCITY, (lsb, self.prefix_ports[ch])));
             }
         }
     }
@@ -139,13 +149,19 @@ impl RetrospectiveMidiBuffer {
         if !self.storage.is_sorted_by_key(|e| e.monotonic_us) {
             self.storage.sort_by_key(|e| e.monotonic_us);
         }
-        let truncated = self.before_oldest.last_us.is_some_and(|t| t >= start);
+        let truncated = self
+            .before_oldest
+            .iter()
+            .any(|state| state.last_us.is_some_and(|t| t >= start));
         let lo = self.storage.partition_point(|e| e.monotonic_us < start);
         let hi = self.storage.partition_point(|e| e.monotonic_us <= now);
         for &e in &self.storage[..lo] {
-            self.before_oldest.apply(e);
+            self.before_oldest[source(e)].apply(e);
         }
-        let held = !self.before_oldest.voices.is_empty();
+        let held = self
+            .before_oldest
+            .iter()
+            .any(|state| !state.voices.is_empty());
         let slice = &self.storage[lo..hi];
         if !held
             && !slice
@@ -161,7 +177,9 @@ impl RetrospectiveMidiBuffer {
             slice.first().map_or(start, |e| e.monotonic_us)
         };
         let mut events = Vec::with_capacity(slice.len() + 32);
-        self.before_oldest.seed(at, &mut events);
+        for state in self.before_oldest.iter_mut() {
+            state.seed(at, &mut events);
+        }
         events.extend_from_slice(slice);
         super::complete_release(&mut events, now);
         (Some(events), truncated)
@@ -282,5 +300,68 @@ mod tests {
         assert!(buf.clone().recent(NOW).1);
         buf.clear();
         assert_eq!(buf.recent(NOW), (None, false));
+    }
+
+    #[test]
+    fn cut_separates_identical_keys_and_keeps_pedal_and_prefix_ports() {
+        let off = Event::note_off(START + 1, 0, 60, 0, 0, 0);
+        let input = [
+            Event::control_change(1, 0, 64, 97, 0, 0),
+            Event::control_change(2, 0, 64, 110, 8, 0),
+            Event::control_change(3, 0, 88, 9, 7, 0),
+            Event::note_on(4, 0, 60, 81, 0, 0),
+            Event::note_on(5, 0, 60, 90, 7, 0),
+            off,
+        ];
+        let (events, _) = ring(&input).recent(NOW);
+        let events = events.unwrap_or_default();
+        let f = EVENT_FLAG_SYNTHETIC;
+        assert_eq!(
+            events,
+            [
+                Event::control_change(START, 0, 64, 97, 0, f),
+                Event::note_on(START, 0, 60, 81, 0, f),
+                Event::control_change(START, 0, 64, 110, 8, f),
+                Event::control_change(START, 0, 88, 9, 7, f),
+                Event::note_on(START, 0, 60, 90, 7, f),
+                off,
+                Event::control_change(NOW, 0, 64, 0, 0, f),
+                Event::note_off(NOW, 0, 60, 0, 7, f),
+                Event::control_change(NOW, 0, 64, 0, 8, f),
+            ]
+        );
+    }
+
+    #[test]
+    fn pc_release_does_not_split_held_hardware_take() -> Result<(), &'static str> {
+        let input = [
+            Event::program_change(1, 0, 11, 7, 0),
+            Event::program_change(2, 0, 22, 0, 0),
+            Event::control_change(3, 0, 88, 45, 7, 0),
+            Event::note_on(4, 0, 60, 81, 0, 0),
+            Event::note_on(5, 0, 60, 90, 7, 0),
+            Event::note_off(6, 0, 60, 0, 0, 0),
+            Event::control_change(START, 0, 64, 127, 8, 0),
+        ];
+        let take = ring(&input)
+            .extract_latest_take(DEFAULT_TAKE_SILENCE_GAP_US)
+            .ok_or("missing take")?;
+        let f = EVENT_FLAG_SYNTHETIC;
+        assert_eq!(
+            take.events[..2],
+            [
+                Event::program_change(3, 0, 22, 0, f),
+                Event::program_change(3, 0, 11, 7, f)
+            ]
+        );
+        assert_eq!(take.events[2..7], input[2..]);
+        assert_eq!(
+            take.events[7..],
+            [
+                Event::note_off(START + 1000, 0, 60, 0, 7, f),
+                Event::control_change(START + 1000, 0, 64, 0, 8, f)
+            ]
+        );
+        Ok(())
     }
 }

@@ -342,8 +342,14 @@ impl MidiStateChaseIndex {
     /// Looks up only sustain events, including those at `target_us`, without allocating.
     #[must_use]
     pub fn sustain_cc64_at(&self, target_us: u64) -> u8 {
+        self.sustain_for_channels(target_us, u16::MAX)
+    }
+
+    /// Maximum pedal value for the visible channels (bit 0 is MIDI channel 1).
+    #[must_use]
+    pub fn sustain_for_channels(&self, target_us: u64, channels: u16) -> u8 {
         let mut max_val = 0_u8;
-        let mut mask = self.active_channels;
+        let mut mask = self.active_channels & channels;
         while mask != 0 {
             let ch = mask.trailing_zeros() as u8;
             mask &= mask - 1;
@@ -489,24 +495,28 @@ mod tests {
                 tick: 0,
                 time_us: 0,
                 track_index: 0,
+                velocity_lsb: None,
                 event: TimestampedMidiEvent::control_change(0, 0, CC_SUSTAIN, 0, 0, 0),
             },
             SmfTimelineEvent {
                 tick: 480,
                 time_us: 250_000,
                 track_index: 0,
+                velocity_lsb: None,
                 event: TimestampedMidiEvent::control_change(250_000, 0, CC_SUSTAIN, 110, 0, 0),
             },
             SmfTimelineEvent {
                 tick: 960,
                 time_us: 500_000,
                 track_index: 0,
+                velocity_lsb: None,
                 event: TimestampedMidiEvent::pitch_bend(500_000, 0, 10_000, 0, 0),
             },
             SmfTimelineEvent {
                 tick: 1920,
                 time_us: 1_000_000,
                 track_index: 0,
+                velocity_lsb: None,
                 event: TimestampedMidiEvent::control_change(1_000_000, 0, CC_SUSTAIN, 0, 0, 0),
             },
         ];
@@ -538,6 +548,7 @@ mod tests {
             tick: 0,
             time_us: 0,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0),
         }];
         // Every excluded controller (CC88, 96, 97, and all channel-mode CCs 120..=127) at t = 1_000.
@@ -549,6 +560,7 @@ mod tests {
                 tick: 10,
                 time_us: 1_000,
                 track_index: 0,
+                velocity_lsb: None,
                 event: TimestampedMidiEvent::control_change(1_000, 0, cc, 64, 0, 0),
             });
         }
@@ -557,36 +569,42 @@ mod tests {
             tick: 100,
             time_us: 10_000,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::control_change(10_000, 0, CC_SUSTAIN, 127, 0, 0),
         });
         events.push(SmfTimelineEvent {
             tick: 100,
             time_us: 10_000,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::control_change(10_000, 0, CC_SOSTENUTO, 100, 0, 0),
         });
         events.push(SmfTimelineEvent {
             tick: 100,
             time_us: 10_000,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::control_change(10_000, 0, CC_SOFT, 80, 0, 0),
         });
         events.push(SmfTimelineEvent {
             tick: 100,
             time_us: 10_000,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::control_change(10_000, 0, 7, 95, 0, 0),
         });
         events.push(SmfTimelineEvent {
             tick: 100,
             time_us: 10_000,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::pitch_bend(10_000, 0, 12_000, 0, 0),
         });
         events.push(SmfTimelineEvent {
             tick: 100,
             time_us: 10_000,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::program_change(10_000, 0, 5, 0, 0),
         });
 
@@ -663,6 +681,7 @@ mod tests {
             tick: 0,
             time_us,
             track_index: 0,
+            velocity_lsb: None,
             event: TimestampedMidiEvent::control_change(time_us, channel, controller, value, 0, 0),
         });
         let index = MidiStateChaseIndex::from_events(&events);

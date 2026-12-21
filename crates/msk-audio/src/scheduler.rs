@@ -118,7 +118,6 @@ pub struct SampleAccurateScheduler {
     event_cursor: usize,
 
     live_cc88: Cc88StateMachine,
-    smf_cc88: Cc88StateMachine,
     accepted: AcceptedEvents,
 }
 
@@ -140,7 +139,6 @@ impl SampleAccurateScheduler {
             song_pos_us: 0.0,
             event_cursor: 0,
             live_cc88: Cc88StateMachine::new(),
-            smf_cc88: Cc88StateMachine::new(),
             accepted: AcceptedEvents {
                 live: ActiveVoiceBitset::new(),
                 hardware: ActiveVoiceBitset::new(),
@@ -170,7 +168,6 @@ impl SampleAccurateScheduler {
         self.is_playing = false;
         self.song_pos_us = 0.0;
         self.event_cursor = 0;
-        self.smf_cc88.reset();
         self.accepted.smf.clear();
         (old_smf, old_ab)
     }
@@ -211,7 +208,6 @@ impl SampleAccurateScheduler {
         out_events: &mut Vec<SampleAccurateEvent>,
     ) {
         self.accepted.release_smf(0, out_events);
-        self.smf_cc88.reset();
         for &ev in &seek.chase_events {
             if let Some(plugin_ev) = convert_non_note_chase_event(ev, 0) {
                 self.accepted.emit(Source::Smf, plugin_ev, out_events);
@@ -221,10 +217,9 @@ impl SampleAccurateScheduler {
         self.event_cursor = seek.event_cursor;
     }
 
-    /// Resets live and SMF voice bitsets and CA-031 state machines (called on emergency Panic).
+    /// Resets voice bitsets and live CA-031 state (called on emergency Panic).
     pub fn reset_panic(&mut self) {
         self.live_cc88.reset();
-        self.smf_cc88.reset();
         self.accepted.live.clear();
         self.accepted.hardware.clear();
         self.accepted.smf.clear();
@@ -332,7 +327,9 @@ impl SampleAccurateScheduler {
         velocity_curve: &RtVelocityCurve,
         out_events: &mut Vec<SampleAccurateEvent>,
     ) {
-        if let Some(ev) = translate_midi_event(event, 0, &mut self.live_cc88, velocity_curve) {
+        if let Some(ev) =
+            translate_midi_event(self.live_cc88.process_event(event), 0, velocity_curve)
+        {
             self.accepted.emit(Source::Live, ev, out_events);
         }
     }
@@ -357,7 +354,7 @@ impl SampleAccurateScheduler {
         velocity_curve: &RtVelocityCurve,
         out_events: &mut Vec<SampleAccurateEvent>,
     ) {
-        if let Some(mut ev) = translate_midi_event(event, 0, cc88, velocity_curve) {
+        if let Some(mut ev) = translate_midi_event(cc88.process_event(event), 0, velocity_curve) {
             ev.hardware_input = true;
             self.accepted.emit(Source::Live, ev, out_events);
         }
@@ -397,9 +394,12 @@ impl SampleAccurateScheduler {
                     if ev.time_us >= end || frame >= block_frames {
                         break;
                     }
-                    if let Some(event) = translate_midi_event(
-                        ev.event, frame as u32, &mut self.smf_cc88, velocity_curve,
-                    ) {
+                    // Resolved on the source track at load time, even when a seek
+                    // or loop lands between the CC88 prefix and its note.
+                    let resolved = Cc88StateMachine::resolve_with_prefix(ev.event, ev.velocity_lsb);
+                    if let Some(event) =
+                        translate_midi_event(resolved, frame as u32, velocity_curve)
+                    {
                         self.accepted.emit(Source::Smf, event, out_events);
                     }
                     self.event_cursor += 1;
@@ -439,7 +439,6 @@ impl SampleAccurateScheduler {
     fn wrap_loop(&mut self, frame: u32, out: &mut Vec<SampleAccurateEvent>) {
         let Some(ab) = &self.ab_loop else { return };
         self.accepted.release_smf(frame, out);
-        self.smf_cc88.reset();
         self.event_cursor = ab.start_cursor;
         for &event in &ab.loop_start_chase_events {
             if let Some(ev) = convert_non_note_chase_event(event, frame) {
@@ -520,12 +519,11 @@ impl AcceptedEvents {
 }
 
 fn translate_midi_event(
-    event: TimestampedMidiEvent,
+    resolved: ResolvedMidiEvent,
     sample_offset: u32,
-    cc88: &mut Cc88StateMachine,
     velocity_curve: &RtVelocityCurve,
 ) -> Option<SampleAccurateEvent> {
-    match cc88.process_event(event) {
+    match resolved {
         ResolvedMidiEvent::NoteOn {
             channel,
             pitch,
@@ -652,6 +650,63 @@ mod tests {
         // 960 us per quarter at 960 PPQN makes one tick exactly one microsecond.
         let bytes = write_smf_960_from_events(events, 960)?;
         Ok(PreparedSmfPlayback::from_smf(Arc::new(load_smf_bytes(&bytes)?)))
+    }
+
+    #[test]
+    fn smf_cc88_follows_its_track_across_seek_and_loop() -> Result<(), AudioError> {
+        use msk_midi::{SmfWriteEvent, write_smf_960_multitrack};
+        let event = |tick, event| SmfWriteEvent { tick, event };
+        let bytes = write_smf_960_multitrack(
+            &[
+                vec![
+                    event(0, TimestampedMidiEvent::control_change(0, 0, 88, 73, 0, 0)),
+                    event(2000, TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0)),
+                    event(4000, TimestampedMidiEvent::note_on(0, 0, 62, 100, 0, 0)),
+                ],
+                vec![event(
+                    1000,
+                    TimestampedMidiEvent::note_on(0, 0, 61, 100, 0, 0),
+                )],
+            ],
+            &[],
+            &[msk_core::TempoChange {
+                tick: 0,
+                us_per_quarter: 960,
+            }],
+        )?;
+        let pb = PreparedSmfPlayback::from_smf(Arc::new(load_smf_bytes(&bytes)?));
+        let ab = PreparedAbLoop::compute(&pb, AbLoopRange::new(1000, 3000, true)?);
+        let seek = PreparedSeek::compute(&pb, 1000);
+        let mut sched = SampleAccurateScheduler::new();
+        let mut out = Vec::with_capacity(64);
+        sched.load_smf(Box::new(pb), &mut out);
+        sched.set_ab_loop(Some(Box::new(ab)));
+        sched.set_playing(true, &mut out);
+        for pass in 0..2 {
+            if pass == 1 {
+                sched.apply_prepared_seek(&seek, &mut out);
+            }
+            out.clear();
+            sched.advance_smf_block(
+                if pass == 0 { 240 } else { 192 },
+                48_000,
+                &RtVelocityCurve::default(),
+                &mut out,
+            );
+            let notes: Vec<_> = out
+                .iter()
+                .filter_map(|event| match event.kind {
+                    PluginEventKind::NoteOn {
+                        pitch,
+                        velocity_14bit,
+                        ..
+                    } => Some((pitch, velocity_14bit)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notes, [(61, 12800), (60, 12873), (61, 12800), (60, 12873)]);
+        }
+        Ok(())
     }
 
     fn looping(end: u64) -> Result<SampleAccurateScheduler, AudioError> {

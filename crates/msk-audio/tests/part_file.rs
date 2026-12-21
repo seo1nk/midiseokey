@@ -105,6 +105,14 @@ fn named_parts_share_a_clock_through_export_and_playback() -> TestResult {
     for (smf, lead) in takes.into_iter().zip([250_000, 0]) {
         assert_eq!(smf.format, SmfFormat::Format1);
         assert_eq!(smf.track_count, 3);
+        assert_eq!(smf.parts.as_slice().len(), 2);
+        assert_eq!(smf.parts.part_index(1, 0), Some(0));
+        assert_eq!(smf.parts.part_index(2, 2), Some(1));
+        assert_eq!(smf.parts.as_slice()[0].name, "連弾 左");
+        assert_eq!(smf.parts.as_slice()[1].name, "연탄 오른쪽");
+        assert!(smf.parts.as_slice()[0].recorded_from(&layout.parts[0].id));
+        assert!(smf.parts.as_slice()[1].recorded_from(&layout.parts[2].id));
+        assert!(!smf.parts.as_slice()[1].recorded_from(&layout.parts[1].id));
         assert_eq!(
             smf.track_names,
             [None, Some("連弾 左".into()), Some("연탄 오른쪽".into())]
@@ -170,6 +178,15 @@ fn one_named_part_preserves_wire_channels_in_format_zero() -> TestResult {
     for smf in record(&layout, &["a"], &messages)? {
         assert_eq!(smf.format, SmfFormat::Format0);
         assert_eq!(smf.track_names, [Some("鍵盤".into())]);
+        assert_eq!(smf.parts.as_slice().len(), 2);
+        assert_eq!(smf.parts.as_slice()[0].name, "鍵盤 · Ch.4");
+        assert_eq!(smf.parts.as_slice()[1].name, "鍵盤 · Ch.16");
+        assert!(
+            smf.parts
+                .as_slice()
+                .iter()
+                .all(|p| p.recorded_from(&layout.parts[0].id))
+        );
         let bytes: Vec<_> = smf.events.iter().map(|e| e.event.bytes).collect();
         assert_eq!(bytes, messages.map(|(_, _, bytes)| bytes));
     }

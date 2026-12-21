@@ -121,6 +121,19 @@ impl Cc88StateMachine {
         self.pending_cc88_lsb[(channel & 0x0F) as usize]
     }
 
+    /// Resolve one pre-indexed song event independently of the playback cursor.
+    /// No pending prefix survives into another track or a later loop iteration.
+    #[inline]
+    pub fn resolve_with_prefix(
+        event: TimestampedMidiEvent,
+        prefix: Option<u8>,
+    ) -> ResolvedMidiEvent {
+        Self {
+            pending_cc88_lsb: [prefix; 16],
+        }
+        .process_event(event)
+    }
+
     /// Feeds a [`TimestampedMidiEvent`] through the CA-031 state machine.
     #[inline]
     pub fn process_event(&mut self, event: TimestampedMidiEvent) -> ResolvedMidiEvent {

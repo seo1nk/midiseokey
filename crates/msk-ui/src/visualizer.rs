@@ -26,6 +26,19 @@ struct WindowProjection {
     scene: VisualizerScene,
 }
 
+pub(crate) fn part_swatch(index: u16, theme: msk_core::ColorThemeId) -> impl IntoElement {
+    let shape = msk_scene::strings::Marker::for_part(index);
+    let color = rgba_to_hsla(ColorTheme::from_id(theme).note_color_for_track(index, 0.6));
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            strings::marker(window, shape, center.x.into(), center.y.into(), 5., color);
+        },
+    )
+    .size(px(14.))
+}
+
 impl WindowProjection {
     fn update(
         slot: &mut Option<Self>,
@@ -46,12 +59,20 @@ impl WindowProjection {
             surface.projector.set_config(frame.config.clone())?;
         }
         surface.projector.project_with_controls(
-            frame.song_notes.iter().copied().map(ProjectableNote::from),
+            frame.song_notes.iter().copied(),
             frame.song_time,
             frame.live_notes.iter()
                 .filter(|note| note.port_id == 0 || frame.visible_channels & (1 << note.channel) != 0)
                 .copied()
-                .map(ProjectableNote::from),
+                .map(|note| {
+                    let mut projected = ProjectableNote::from(note);
+                    if note.port_id == 0 {
+                        projected.part_index = frame.live_part_count;
+                    } else if frame.live_part_count == 1 {
+                        projected.part_index = 0;
+                    }
+                    projected
+                }),
             frame.live_time,
             frame.pedal,
             frame.timing,
@@ -476,6 +497,53 @@ mod tests {
     }
 
     #[test]
+    fn both_windows_use_song_part_colors_and_markers_on_a_shared_channel() -> Result<(), SceneError>
+    {
+        use msk_scene::{ColoringMode, VisualizerConfig, strings::Marker};
+        let config = VisualizerConfig {
+            coloring_mode: ColoringMode::Part,
+            ..Default::default()
+        };
+        let notes = [0, 1].map(|part_index| ProjectableNote {
+            start_us: 0,
+            end_us: Some(1_000_000),
+            track_index: part_index + 2,
+            part_index,
+            channel: 5,
+            pitch: 60,
+            velocity_norm: 0.7,
+        });
+        let mut appearances = Vec::new();
+        for (w, h) in [(960., 720.), (1920., 360.)] {
+            let mut surface = None;
+            let frame = VisualFrame {
+                config: &config,
+                song_notes: &notes,
+                song_time: Some(500_000),
+                visible_channels: 0,
+                live_part_count: 0,
+                live_notes: &[],
+                live_time: 0,
+                pedal: 0.,
+                timing: Default::default(),
+            };
+            WindowProjection::update(&mut surface, Viewport::new(w, h, 0.2)?, frame)?;
+            let bars: Vec<_> = surface
+                .iter()
+                .flat_map(|s| &s.scene.note_bars)
+                .map(|b| (b.track_index, b.trace.map(|t| t.marker), b.fill_rgba))
+                .collect();
+            assert_eq!(bars.len(), 2);
+            assert_eq!((bars[0].0, bars[0].1), (2, Some(Marker::Round)));
+            assert_eq!((bars[1].0, bars[1].1), (3, Some(Marker::Square)));
+            assert_ne!(bars[0].2, bars[1].2);
+            appearances.push(bars);
+        }
+        assert_eq!(appearances[0], appearances[1]);
+        Ok(())
+    }
+
+    #[test]
     fn two_windows_reuse_independent_layouts_and_read_the_same_live_frame() -> Result<(), SceneError>
     {
         let config = VisualizerConfig::default();
@@ -494,6 +562,7 @@ mod tests {
             song_notes: &[],
             song_time: None,
             visible_channels: u16::MAX,
+            live_part_count: 1,
             live_notes: &live,
             live_time: 500_100,
             pedal: 0.6,

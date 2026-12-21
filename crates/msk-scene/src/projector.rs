@@ -45,6 +45,8 @@ pub enum ColoringMode {
     Track,
     /// Per MIDI channel, including format-0 files and live controllers.
     Channel,
+    /// Performing track or channel, skipping conductor and control-only tracks.
+    Part,
 }
 
 /// Background rendering and OBS capture compositing mode.
@@ -183,6 +185,8 @@ pub struct ProjectableNote {
     pub end_us: Option<u64>,
     /// SMF track index (`0` for live input).
     pub track_index: u16,
+    /// Display part in this song, independent of the original track number.
+    pub part_index: u16,
     /// MIDI channel (`0..=15`).
     pub channel: u8,
     /// MIDI pitch (`0..=127`).
@@ -198,6 +202,7 @@ impl From<SmfNoteSpan> for ProjectableNote {
             start_us: s.start_us,
             end_us: Some(s.end_us),
             track_index: s.track_index,
+            part_index: s.track_index,
             channel: s.channel,
             pitch: s.pitch,
             velocity_norm: s.velocity_norm,
@@ -212,6 +217,7 @@ impl From<LiveNoteSpan> for ProjectableNote {
             start_us: s.start_us,
             end_us: s.end_us,
             track_index: 0,
+            part_index: u16::from(s.channel),
             channel: s.channel,
             pitch: s.pitch,
             velocity_norm: s.velocity_norm,
@@ -659,6 +665,7 @@ impl VisualizerProjector {
             let base_oklch = match self.config.coloring_mode {
                 ColoringMode::Velocity => theme.note_oklch_for_velocity(visual_vel),
                 ColoringMode::Track => theme.note_oklch_for_track(note.track_index, visual_vel),
+                ColoringMode::Part => theme.note_oklch_for_track(note.part_index, visual_vel),
                 ColoringMode::Channel => {
                     theme.note_oklch_for_track(u16::from(note.channel), visual_vel)
                 }
@@ -992,6 +999,7 @@ mod tests {
         )?;
 
         let smf_note = ProjectableNote {
+            part_index: 0,
             start_us: 0,
             end_us: Some(1_000_000),
             track_index: 1,
@@ -1015,6 +1023,7 @@ mod tests {
 
         assert!(scene.note_bars.is_empty());
         let live_note = ProjectableNote {
+            part_index: 0,
             start_us: 4_500_000,
             end_us: None,
             track_index: 0,

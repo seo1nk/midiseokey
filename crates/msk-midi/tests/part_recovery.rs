@@ -22,6 +22,15 @@ fn saved(updates: &Receiver<RecordingUpdate>) -> TestResult<LoadedSmf> {
 
 fn check_parts(song: &LoadedSmf) -> TestResult {
     assert_eq!(song.track_names.iter().flatten().count(), 3);
+    for (name, input) in [("피아노", "old"), ("弦楽器", "new"), ("Flûte", "stable")] {
+        let id = msk_core::part::PartId(format!("keyboard:{input}"));
+        assert!(
+            song.parts
+                .as_slice()
+                .iter()
+                .any(|p| p.name == name && p.recorded_from(&id))
+        );
+    }
     let messages = |name: &str| -> TestResult<Vec<(u64, [u8; 3])>> {
         let track = song
             .track_names

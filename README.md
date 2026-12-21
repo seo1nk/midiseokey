@@ -120,11 +120,11 @@ The app saves applied assignments and changes made in **Parts** to `midiseokey/m
 - For a replacement keyboard or pedal, go to **Offline devices**, choose **Move to** for an unused input and click **Apply**. All of the old device's parts move together. **Cancel** keeps the previous setup. **Remove** deletes the offline assignment when applied.
 - An unreadable or unsupported settings file stays intact. The app shows a warning and accepts temporary assignments. To start over, quit, move the file aside and reopen the app.
 
-The current limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. New recovery files preserve part names and assignments even if you change inputs during a session. Older recovery files open as a single track. When different parts used the same channel at different times, export gives them separate channels if available. With all 16 channels in use, tracks can share a channel.
+The live input limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. All parts share the selected instrument. The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. New recovery files preserve part names and assignments even if you change inputs during a session. Older recovery files open as a single track. When different parts used the same channel at different times, export gives them separate channels if available. With all 16 channels in use, tracks can share a channel.
 
 ### Mix live parts during a take
 
-Open **Parts** below the keyboard. Each row uses the same number and name as **Set up inputs…**. In setup, **Rename** edits a name, **Add layer** copies the current range and pedal source, and **Remove** deletes a part. Apply these changes between takes. A layer initially doubles the sound because all parts use the same instrument.
+Open **Parts → Live inputs** below the keyboard. Each row uses the same number and name as **Set up inputs…**. In setup, **Rename** edits a name, **Add layer** copies the current range and pedal source, and **Remove** deletes a part. Apply these changes between takes. A layer initially doubles the sound because all parts use the same instrument.
 
 | Control | What changes immediately |
 |---|---|
@@ -150,6 +150,16 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `./recordings/`. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
 
 The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Load demo song** returns to the built-in demo.
+
+### Follow individual parts during playback
+
+Open **Parts → MIDI file** to see each part's name, track and channels. Format 0 files have one part per channel that plays notes. Format 1 files have one part per track that plays notes. Tempo and controller tracks still affect playback.
+
+- Choose **Color by part** to match the list markers to the light strings. **Display → Color by** also offers velocity, track and channel modes.
+- Click **Shown** or **Hidden** to change what appears in Control and ViewOnly. The music and live recording continue unchanged. **Show all** restores the full display. Opening a file resets its visibility choices.
+- **Shared channel** means that parts have at least one MIDI channel in common. Pedals and other channel controls still reach every part on that channel.
+
+New recordings include a stable reference derived from each live part ID in MIDI sequencer metadata. It can link the same part across recordings. The reference omits the raw device ID. Track names remain readable. Files without this metadata use their track and channel numbers.
 
 ### CLI Modes & Verification
 

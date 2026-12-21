@@ -81,7 +81,7 @@ impl ControlWindowView {
         let body = match self.tab {
             Tab::Sound => self.sound_panel(cx),
             Tab::Input => self.input_panel(cx),
-            Tab::Mixer => self.mixer_panel(cx),
+            Tab::Mixer => self.parts_panel(cx),
             Tab::Display => self.display_panel(cx),
             Tab::Broadcast => self.broadcast_panel(cx),
             Tab::Instruments => self.instruments_panel(cx),
@@ -335,6 +335,7 @@ impl ControlWindowView {
         let mut colors = row().gap_1().child(caption("Color by").mr_2());
         for (name, mode) in [
             ("Velocity", ColoringMode::Velocity),
+            ("Part", ColoringMode::Part),
             ("Track", ColoringMode::Track),
             ("Channel", ColoringMode::Channel),
         ] {

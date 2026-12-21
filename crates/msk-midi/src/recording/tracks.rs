@@ -87,6 +87,7 @@ impl TrackHistory {
 
 pub(super) struct TrackMap {
     names: Vec<String>,
+    recording_keys: Vec<u128>,
     routes: Vec<(u64, [u16; 16])>,
     fallback: u16,
 }
@@ -97,12 +98,14 @@ impl TrackMap {
     ) -> Result<Self, MidiError> {
         // The newest name and order win, even when a retained part moved.
         let mut names = Vec::new();
+        let mut recording_keys = Vec::new();
         let mut indices = HashMap::new();
         let mut routes = Vec::new();
         for (cursor, parts) in changes.rev() {
             let mut tags = [0; 16];
             for (i, (id, name)) in parts.iter().enumerate() {
                 let tag = *indices.entry(id).or_insert_with(|| {
+                    recording_keys.push(crate::playback_parts::recording_key(id));
                     names.push(name.clone());
                     names.len()
                 });
@@ -123,6 +126,7 @@ impl TrackMap {
         names.push("Computer keyboard".into());
         Ok(Self {
             names,
+            recording_keys,
             routes,
             fallback,
         })
@@ -223,7 +227,7 @@ impl TrackMap {
             }
             (track, event)
         });
-        crate::smf::write_recorded_parts(mapped, &self.names, origin, stop)
+        crate::smf::write_recorded_parts(mapped, &self.names, &self.recording_keys, origin, stop)
     }
 }
 

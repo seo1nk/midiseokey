@@ -9,6 +9,7 @@ mod icons;
 mod inputs;
 mod part_name;
 mod mixer;
+mod song_parts;
 mod reassign;
 mod sound;
 mod transport;
@@ -111,6 +112,7 @@ pub struct ControlWindowView {
     response_channel: Option<usize>,
     show_keys: Option<bool>,
     part_drag: Option<mixer::PartDrag>,
+    show_song_parts: Option<bool>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
     #[cfg(target_os = "macos")]
     au_page: usize,
@@ -163,6 +165,7 @@ impl ControlWindowView {
             response_channel: None,
             show_keys: None,
             part_drag: None,
+            show_song_parts: None,
             dragging: None,
             #[cfg(target_os = "macos")]
             au_page: 0,

@@ -20,7 +20,7 @@ fn glow(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, color: Hsla) {
     );
 }
 
-fn marker(window: &mut Window, shape: Marker, x: f32, y: f32, r: f32, fill: Hsla) {
+pub(super) fn marker(window: &mut Window, shape: Marker, x: f32, y: f32, r: f32, fill: Hsla) {
     if shape == Marker::Diamond {
         let mut path = gpui::PathBuilder::fill();
         path.move_to(point(px(x), px(y - r * 1.14)));

@@ -35,7 +35,7 @@ pub(crate) use inputs::{PartChange, unique_port};
 use inputs::LiveInput;
 use msk_core::routing::InputLayout;
 use msk_core::{
-    CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother, SmfNoteSpan,
+    CC_SUSTAIN, ColorThemeId, EVENT_FLAG_LIVE_INPUT, PedalSmoother,
     TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset,
 };
 pub use msk_midi::recording::RecoveryInfo as CrashRecoveryInfo;
@@ -51,7 +51,7 @@ use msk_plugin::{
 };
 use msk_scene::{
     BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, LiveSyncTiming,
-    LiveVisualDelayQueue, VisualizerConfig, compute_smf_visual_time_us,
+    LiveVisualDelayQueue, ProjectableNote, VisualizerConfig, compute_smf_visual_time_us,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -284,6 +284,8 @@ struct IndexedSong {
     notes: SmfNoteIndex,
     minimap: NoteDensityMinimap,
     controls: msk_scene::StringControls,
+    visible_parts: Vec<bool>,
+    visible_channels: u16,
 }
 
 impl IndexedSong {
@@ -303,6 +305,12 @@ impl IndexedSong {
         }
         Ok(Self {
             controls,
+            visible_parts: vec![true; smf.parts.as_slice().len()],
+            visible_channels: smf
+                .parts
+                .as_slice()
+                .iter()
+                .fold(0, |mask, p| mask | p.channels),
             notes: smf.build_note_index(),
             minimap: compute_note_density_minimap(
                 &smf.notes,
@@ -312,14 +320,50 @@ impl IndexedSong {
             playback: PreparedSmfPlayback::from_smf(Arc::new(smf)),
         })
     }
+
+    fn set_visibility(&mut self, index: Option<usize>) {
+        match index {
+            Some(i) => {
+                let Some(visible) = self.visible_parts.get_mut(i) else {
+                    return;
+                };
+                *visible = !*visible;
+            }
+            None => self.visible_parts.fill(true),
+        }
+        self.visible_channels = self
+            .playback
+            .smf
+            .parts
+            .as_slice()
+            .iter()
+            .zip(&self.visible_parts)
+            .filter(|(_, shown)| **shown)
+            .fold(0, |mask, (part, _)| mask | part.channels);
+    }
+
+    fn project_notes(&self, lo: u64, hi: u64, out: &mut Vec<ProjectableNote>) {
+        let map = &self.playback.smf.parts;
+        self.notes.for_each_overlapping(lo, hi, |note| {
+            if let Some(index) = map.part_index(note.track_index, note.channel)
+                && self.visible_parts[index]
+            {
+                out.push(ProjectableNote {
+                    part_index: index as u16,
+                    ..note.into()
+                });
+            }
+        });
+    }
 }
 
 /// Borrowed for one paint. Neither window owns the clock or consumes MIDI.
 pub(crate) struct VisualFrame<'a> {
     pub config: &'a VisualizerConfig,
-    pub song_notes: &'a [SmfNoteSpan],
+    pub song_notes: &'a [ProjectableNote],
     pub song_time: Option<u64>,
     pub visible_channels: u16,
+    pub live_part_count: u16,
     pub live_notes: &'a [msk_scene::LiveNoteSpan],
     pub live_time: u64,
     pub pedal: f32,
@@ -378,7 +422,7 @@ pub struct AppController {
     last_pedal_target: f32,
     hardware_scratch: Vec<TimestampedMidiEvent>,
     ready_visual_scratch: Vec<msk_scene::ScheduledVisualEvent>,
-    visible_notes: Vec<SmfNoteSpan>,
+    visible_notes: Vec<ProjectableNote>,
     last_frame_us: u64,
     cached_telemetry: AudioTelemetrySnapshot,
 
@@ -712,9 +756,12 @@ impl AppController {
                 // The horizon light outlives the physical bar, including in falling mode.
                 let release_lo =
                     t.saturating_sub((tail_us as f64 * telemetry.playback_speed) as u64);
-                song.notes
-                    .query_overlapping_into(lo.min(release_lo), hi, &mut self.visible_notes);
-                cc64 = cc64.max(song.playback.chase_index.sustain_cc64_at(t));
+                song.project_notes(lo.min(release_lo), hi, &mut self.visible_notes);
+                cc64 = cc64.max(
+                    song.playback
+                        .chase_index
+                        .sustain_for_channels(t, song.visible_channels),
+                );
             }
         }
         self.last_pedal_target = f32::from(cc64) / 127.0;
@@ -728,6 +775,7 @@ impl AppController {
             song_time: (self.requested_playing.is_none() && self.cached_telemetry.is_playing)
                 .then_some(self.last_song_us),
             visible_channels: self.input_layout.visible_channels(),
+            live_part_count: self.input_layout.parts.len() as u16,
             live_notes: self.live_tracker.spans(),
             live_time: self.last_frame_us,
             pedal: self.pedal_smoother.value(),
@@ -1952,6 +2000,19 @@ impl AppController {
         &self.loaded_smf_name
     }
 
+    pub(crate) fn song_parts(&self) -> Option<(&msk_midi::PlaybackParts, &[bool])> {
+        self.song
+            .as_ref()
+            .map(|s| (&s.playback.smf.parts, s.visible_parts.as_slice()))
+    }
+
+    pub(crate) fn change_song_visibility(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(song) = &mut self.song {
+            song.set_visibility(index);
+            cx.notify();
+        }
+    }
+
     /// Returns the total duration of the loaded SMF in microseconds (`0` if none).
     #[must_use]
     pub fn song_duration_us(&self) -> u64 {
@@ -2235,6 +2296,67 @@ mod tests {
             assert_eq!(pc_key_to_midi_pitch(label), pitch);
             assert_eq!(pc_key_to_midi_pitch(&label.to_lowercase()), pitch);
         }
+    }
+
+    #[test]
+    fn song_visibility_filters_notes_and_only_unshared_pedals() -> Result<(), UiError> {
+        use msk_midi::{SmfWriteEvent, load_smf_bytes, write_smf_960_multitrack};
+        let note = |channel| {
+            vec![
+                SmfWriteEvent {
+                    tick: 0,
+                    event: TimestampedMidiEvent::note_on(0, channel, 60, 80, 0, 0),
+                },
+                SmfWriteEvent {
+                    tick: 960,
+                    event: TimestampedMidiEvent::note_off(0, channel, 60, 0, 0, 0),
+                },
+            ]
+        };
+        let pedal = |channel, value| SmfWriteEvent {
+            tick: 0,
+            event: TimestampedMidiEvent::control_change(0, channel, 64, value, 0, 0),
+        };
+        // Conductor and controller tracks don't count as parts.
+        let bytes = write_smf_960_multitrack(
+            &[
+                vec![],
+                vec![pedal(5, 90), pedal(8, 120)],
+                note(5),
+                note(5),
+                note(8),
+            ],
+            &[],
+            &[],
+        )?;
+        let mut song = IndexedSong::new(load_smf_bytes(&bytes)?)?;
+        let visible = |s: &IndexedSong| {
+            let mut notes = Vec::new();
+            s.project_notes(10, 20, &mut notes);
+            let mut parts: Vec<_> = notes
+                .iter()
+                .map(|n| (n.track_index, n.channel, n.part_index))
+                .collect();
+            parts.sort_unstable();
+            (
+                parts,
+                s.playback
+                    .chase_index
+                    .sustain_for_channels(10, s.visible_channels),
+            )
+        };
+        let all = visible(&song);
+        assert_eq!(all, (vec![(2, 5, 0), (3, 5, 1), (4, 8, 2)], 120));
+        song.set_visibility(Some(2));
+        song.set_visibility(Some(0));
+        assert_eq!(visible(&song), (vec![(3, 5, 1)], 90));
+        song.set_visibility(Some(1));
+        assert_eq!(visible(&song), (vec![], 0));
+        assert_eq!(song.playback.chase_index.sustain_cc64_at(10), 120);
+        assert_eq!(song.playback.smf.notes.len(), 3);
+        song.set_visibility(None);
+        assert_eq!(visible(&song), all);
+        Ok(())
     }
 
     #[test]

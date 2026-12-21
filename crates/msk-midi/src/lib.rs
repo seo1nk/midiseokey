@@ -14,6 +14,7 @@ pub mod demo;
 pub mod error;
 pub mod hardware;
 pub mod minimap;
+mod playback_parts;
 pub mod recording;
 pub mod retrospective;
 mod session;
@@ -31,6 +32,7 @@ pub use hardware::{
     VisualMidiReceiver, list_input_ports, stamp_raw_midi_message,
 };
 pub use minimap::{DensityBucket, NoteDensityMinimap, compute_note_density_minimap};
+pub use playback_parts::{PlaybackPart, PlaybackParts};
 pub use retrospective::{
     DEFAULT_TAKE_SILENCE_GAP_US, ExtractedTake, RETROSPECTIVE_CAPACITY, RetrospectiveMidiBuffer,
     RetrospectiveTakeRange, SILENCE_PEDAL_THRESHOLD,

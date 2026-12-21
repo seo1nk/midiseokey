@@ -162,6 +162,18 @@ pub enum Marker {
     Diamond,
 }
 
+impl Marker {
+    /// Default silhouette shared by the note endpoints and the part list.
+    #[must_use]
+    pub const fn for_part(index: u16) -> Self {
+        match index % 3 {
+            0 => Self::Round,
+            1 => Self::Square,
+            _ => Self::Diamond,
+        }
+    }
+}
+
 /// Fixed-size samples from top to bottom of the clipped strand.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StringTrace {
@@ -295,13 +307,10 @@ impl<'a> Envelope<'a> {
         let part = match coloring {
             ColoringMode::Velocity => 0,
             ColoringMode::Track => self.note.track_index,
+            ColoringMode::Part => self.note.part_index,
             ColoringMode::Channel => u16::from(self.note.channel),
         };
-        let marker = match part % 3 {
-            0 => Marker::Round,
-            1 => Marker::Square,
-            _ => Marker::Diamond,
-        };
+        let marker = Marker::for_part(part);
         StringTrace {
             marker,
             levels,
@@ -375,6 +384,7 @@ mod tests {
 
     fn note(pitch: u8, channel: u8) -> ProjectableNote {
         ProjectableNote {
+            part_index: 0,
             start_us: 100_000,
             end_us: Some(1_100_000),
             channel,

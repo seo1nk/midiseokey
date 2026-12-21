@@ -52,7 +52,7 @@ impl ControlWindowView {
             .child(pill_btn(("test", i), "Test", false, ACCENT_CYAN).on_click(
                 cx.listener(move |v, _, _, cx| v.route_action(OutputAction::Test(bus), cx)),
             ));
-        if levels.failed {
+        if levels.failed && bus == OutputBus::Monitor {
             controls = controls.child(
                 caption("Output failed. Reconnect and reopen this device.")
                     .text_color(rgb(ACCENT_AMBER)),
@@ -113,20 +113,23 @@ impl ControlWindowView {
                     .child(self.bus_controls(OutputBus::Monitor, cx)),
             );
             let active = ctrl.master_device();
-            let master_status = ctrl.output_levels(OutputBus::Master).unwrap_or_default();
+            let pending = ctrl.pending_master_device();
+            let failed = ctrl
+                .output_levels(OutputBus::Master)
+                .is_some_and(|s| s.failed);
+            let retry = active
+                .filter(|_| failed)
+                .or_else(|| ctrl.master_error_device());
+            let (status, warning) = Self::master_status(ctrl);
             let mut master = group()
                 .child(
                     row()
                         .justify_between()
-                        .child(if master_status.failed {
-                            "Master · Disconnected"
-                        } else if master_status.muted || master_status.gain_percent == 0 {
-                            "Master · Muted"
-                        } else if active.is_some() {
-                            "Master · On"
-                        } else {
-                            "Master · Off"
-                        })
+                        .child(
+                            div()
+                                .child(status)
+                                .when(warning, |d| d.text_color(rgb(ACCENT_AMBER))),
+                        )
                         .child(
                             pill_btn("refresh-master", "Refresh", false, ACCENT_CYAN)
                                 .on_click(cx.listener(|v, _, _, cx| v.open_routing(cx))),
@@ -137,16 +140,58 @@ impl ControlWindowView {
                     active.unwrap_or("No output"),
                     monitor.sample_rate
                 )));
-            if active.is_some() {
+            if let Some(name) = pending {
                 master = master
-                    .child(self.bus_controls(OutputBus::Master, cx))
-                    .child(choices().child(
-                        pill_btn("disable", "Disable Master", false, ACCENT_AMBER).on_click(
-                            cx.listener(|v, _, _, cx| {
-                                v.route_action(OutputAction::Route(None), cx)
-                            }),
-                        ),
-                    ));
+                    .child(caption(format!("Connecting… {name}")).text_color(rgb(ACCENT_CYAN)));
+            } else if let Some(error) = ctrl.master_error() {
+                master = master.child(caption(error.to_owned()).text_color(rgb(ACCENT_AMBER)));
+            }
+            if active.is_some() && !failed {
+                master = master.child(self.bus_controls(OutputBus::Master, cx));
+                if ctrl.master_overloaded() {
+                    let drops = ctrl.monitor_status().map_or(0, |s| s.dropped_blocks);
+                    let warning = if drops == 0 {
+                        "Output gaps detected · Resuming automatically".to_owned()
+                    } else {
+                        format!(
+                            "Audio gaps detected · Auto recovery · Render drops this session {drops}"
+                        )
+                    };
+                    master = master.child(caption(warning).text_color(rgb(ACCENT_AMBER)));
+                }
+            }
+            let mut actions = choices();
+            if let Some(name) = retry.filter(|_| pending.is_none()) {
+                let name = name.to_owned();
+                actions = actions.child(
+                    pill_btn("retry-master", "Retry Master", true, ACCENT_AMBER)
+                        .tooltip(hint(format!("Reconnect to {name}")))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.route_action(OutputAction::Route(Some(name.clone())), cx)
+                        })),
+                );
+            }
+            if pending.is_some() || ctrl.master_error().is_some() {
+                let label = if pending.is_some() {
+                    "Cancel connection"
+                } else {
+                    "Dismiss"
+                };
+                actions = actions.child(
+                    pill_btn("cancel-master", label, false, ACCENT_CYAN).on_click(cx.listener(
+                        |v, _, _, cx| v.route_action(OutputAction::CancelConnection, cx),
+                    )),
+                );
+            }
+            if active.is_some() {
+                actions = actions.child(
+                    pill_btn("disable", "Disable Master", false, ACCENT_AMBER).on_click(
+                        cx.listener(|v, _, _, cx| v.route_action(OutputAction::Route(None), cx)),
+                    ),
+                );
+            }
+            if active.is_some() || pending.is_some() || retry.is_some() {
+                master = master.child(actions);
             }
             let mut picker = choices();
             let mut found = false;
@@ -185,11 +230,9 @@ impl ControlWindowView {
                 master = master
                     .child(label("Choose a separate output"))
                     .child(picker);
-                if let Some(name) = panel
-                    .selected
-                    .clone()
-                    .filter(|s| Some(s.as_str()) != active)
-                {
+                if let Some(name) = panel.selected.clone().filter(|s| {
+                    pending.is_none() && Some(s.as_str()) != active && Some(s.as_str()) != retry
+                }) {
                     master = master.child(
                         choices().child(
                             pill_btn(

@@ -27,8 +27,27 @@ impl ControlWindowView {
         cx.notify();
     }
 
+    pub(super) fn master_status(ctrl: &AppController) -> (&'static str, bool) {
+        let levels = ctrl
+            .output_levels(msk_audio::OutputBus::Master)
+            .unwrap_or_default();
+        let warning = ctrl.master_error().is_some() || ctrl.master_overloaded();
+        if ctrl.master_device().is_none() {
+            ("Master off", warning)
+        } else if levels.failed {
+            ("Master disconnected", true)
+        } else if levels.muted || levels.gain_percent == 0 {
+            ("Master muted", true)
+        } else if ctrl.master_overloaded() {
+            ("Master overloaded", true)
+        } else {
+            ("Master on", warning)
+        }
+    }
+
     pub(super) fn render_studio_dock(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
+        let (_, master_warning) = Self::master_status(ctrl);
         let mut nav = row()
             .px_4()
             .gap_2()
@@ -57,6 +76,9 @@ impl ControlWindowView {
                         TEXT_MUTED
                     })))
                     .child(label)
+                    .when(tab == Tab::Broadcast && master_warning, |d| {
+                        d.child(div().text_color(rgb(ACCENT_AMBER)).child("!"))
+                    })
                     .on_click(cx.listener(move |v, _, _, cx| v.select_tab(tab, cx))),
             );
         }
@@ -486,13 +508,15 @@ impl ControlWindowView {
         let (width, height) = vo_preset.dimensions_px();
         let [x, y] = ctrl_ref.capture_origin();
         let capture_status = ctrl_ref.capture_status();
-        let master = ctrl_ref.master_device().and_then(|_| ctrl_ref.output_levels(msk_audio::OutputBus::Master));
-        let (routing_label, routing_color) = match master {
-            Some(s) if s.failed => ("Audio routing · Disconnected", ACCENT_AMBER),
-            Some(s) if s.muted || s.gain_percent == 0 => ("Audio routing · Master muted", ACCENT_AMBER),
-            Some(_) => ("Audio routing · Master on", ACCENT_GREEN),
-            None => ("Audio routing", ACCENT_GREEN),
+        let (status, warning) = Self::master_status(ctrl_ref);
+        let routing_label = if ctrl_ref.pending_master_device().is_some() {
+            "Audio routing · Connecting…".to_owned()
+        } else if ctrl_ref.master_error().is_some() {
+            "Audio routing · Connection failed".to_owned()
+        } else {
+            format!("Audio routing · {status}")
         };
+        let routing_color = if warning { ACCENT_AMBER } else { ACCENT_GREEN };
         let mut geometry = div().flex().flex_wrap().items_center().gap_1();
         for (field, label, value) in [
             (CaptureField::Width, "W", width),
@@ -589,7 +613,7 @@ impl ControlWindowView {
                         pill_btn(
                             "routing",
                             routing_label,
-                            master.is_some(),
+                            ctrl_ref.master_device().is_some() || ctrl_ref.master_error().is_some(),
                             routing_color,
                         )
                         .on_click(cx.listener(|v, _, _, cx| v.open_routing(cx))),

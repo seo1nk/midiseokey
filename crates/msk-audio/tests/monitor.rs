@@ -1,4 +1,4 @@
-//! OUT-01 offline monitor and master routing.
+//! OUT-01 and OUT-03 offline monitor and master routing.
 use msk_audio::{AudioEngineConfig, create_audio_engine};
 use msk_midi::{load_smf_bytes, stamp_raw_midi_message};
 use msk_plugin::{
@@ -287,5 +287,133 @@ fn panic_discards_in_flight_master_audio_without_silencing_the_next_note() -> Te
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
+    Ok(())
+}
+
+#[test]
+fn master_overload_preserves_live_piano_and_both_midi_takes() -> TestResult {
+    use msk_audio::create_default_audio_engine;
+    use msk_midi::{
+        HardwareMidiFanout, load_smf_file,
+        recording::{RecordingUpdate, RecordingWorker},
+    };
+
+    let root = tempfile::tempdir()?;
+    let (mut recorder, updates) =
+        RecordingWorker::start(Some(root.path().join("wal")), root.path().join("mid"))?;
+    let (mut handle, mut audio) = create_audio_engine(AudioEngineConfig::default())?;
+    let (mut baseline, mut reference) = create_default_audio_engine(AudioEngineConfig::default())?;
+    baseline.remove_slot(1, None)?; // Dry piano only.
+    let mut direct = baseline.connect_hardware_midi()?;
+    let (mut input, _view) =
+        HardwareMidiFanout::new(handle.connect_hardware_midi()?, recorder.connect(1, 0)?, 16);
+    let mut master = handle.take_master_output().ok_or("missing master")?;
+    let (calls, rx) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    handle.insert_processor(
+        0,
+        Box::new(Probe {
+            calls,
+            gate: Some(gate),
+        }),
+        None,
+    )?;
+    handle.set_split_monitor(
+        true,
+        f64::from(msk_plugin::piano::DEFAULT_VOLUME_PERCENT) / 100.,
+    )?;
+    recorder.set_recording_at(true, 0)?;
+
+    let mut render = |frame: u64, message: Option<[u8; 3]>| -> TestResult {
+        let now = frame * 1000 / 48;
+        if let Some(bytes) = message {
+            let event = stamp_raw_midi_message(&bytes, now, 1).ok_or("invalid MIDI")?;
+            direct(event);
+            input.push(event);
+        }
+        let mut expected = [0.; 512];
+        let mut actual = [0.; 512];
+        reference.process_interleaved(&mut expected, 2, now);
+        audio.process_interleaved(&mut actual, 2, now);
+        assert_eq!(actual, expected, "frame {frame}");
+        if message.is_some_and(|bytes| bytes[0] == 0x90) {
+            assert!(actual.iter().any(|s| s.abs() > 1e-5));
+        }
+        Ok(())
+    };
+    let messages = [
+        [0x90, 60, 100],
+        [0x80, 60, 0],
+        [0x90, 64, 90],
+        [0x80, 64, 0],
+        [0x90, 67, 80],
+        [0x80, 67, 0],
+    ];
+    render(0, Some(messages[0]))?;
+    assert_ne!(rx.recv_timeout(TIMEOUT)?.thread, thread::current().id());
+    let mut frame = 256;
+    while handle.monitor_status().dropped_blocks == 0 {
+        assert!(frame < 256 * 4096);
+        render(frame, None)?;
+        frame += 256;
+    }
+    for message in &messages[1..4] {
+        render(frame, Some(*message))?;
+        frame += 256;
+    }
+    assert!(master.try_read().is_none());
+    release.send(())?;
+    let recovery = frame;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        render(frame, None)?;
+        frame += 256;
+        let mut resumed = false;
+        while let Some(block) = master.try_read() {
+            assert_eq!(block.left(), [0.125; 256]);
+            assert_eq!(block.right(), [-0.25; 256]);
+            resumed |= block.start_frame >= recovery;
+        }
+        if resumed {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    for message in &messages[4..] {
+        render(frame, Some(*message))?;
+        frame += 256;
+    }
+    assert_eq!(handle.telemetry_snapshot().event_drop_count, 0);
+    let end = frame * 1000 / 48;
+    recorder.set_recording_at(false, end)?;
+    recorder.save_recent(end)?;
+    recorder.shutdown(end)?;
+    let done = recorder.completion();
+    let deadline = Instant::now() + TIMEOUT;
+    while done.try_recv().is_err() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut saves = 0;
+    while let Ok(update) = updates.try_recv() {
+        match update {
+            RecordingUpdate::Saved(path) => {
+                let song = load_smf_file(&path)?;
+                assert_eq!(song.notes.len(), 3);
+                assert_eq!(
+                    song.events
+                        .iter()
+                        .map(|e| e.event.bytes)
+                        .collect::<Vec<_>>(),
+                    messages
+                );
+                saves += 1;
+            }
+            RecordingUpdate::Status(message) => return Err(message.into()),
+            RecordingUpdate::Recovery(_) => {}
+        }
+    }
+    assert_eq!(saves, 2);
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -48,11 +49,39 @@ struct Bus {
     errors: AtomicU64,
     underruns: AtomicU64,
     failed: AtomicBool,
+    clock: msk_midi::MonotonicClock,
+    callback_us: AtomicU64,
     ready: AtomicBool,
     armed: AtomicBool,
 }
 
+const CALLBACK_TIMEOUT_US: u64 = 2_000_000;
+
 impl Bus {
+    fn fail(&self) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        self.armed.store(false, Ordering::Release);
+        self.test.store(false, Ordering::Release);
+    }
+
+    // Some drivers stop calling the stream without delivering an error. Latch
+    // the failure even if a callback eventually resumes after a long gap.
+    fn check_at(&self, now: u64) {
+        let last = self.callback_us.load(Ordering::Acquire);
+        if self.ready.load(Ordering::Acquire) && now.saturating_sub(last) > CALLBACK_TIMEOUT_US {
+            self.fail();
+        }
+    }
+
+    fn heartbeat(&self) {
+        let now = self.clock.now_us();
+        self.check_at(now);
+        self.callback_us.store(now, Ordering::Release);
+        self.ready.store(true, Ordering::Release);
+    }
+
     fn new(gain: u8, muted: bool) -> Self {
         Self {
             gain: AtomicU8::new(gain),
@@ -192,7 +221,20 @@ impl Feed {
         self.reset.fetch_add(1, Ordering::Release);
     }
 
-    pub fn publish(&self, left: &[f32], right: &[f32]) {
+    pub fn epoch(&self) -> u64 {
+        self.reset.load(Ordering::Acquire)
+    }
+
+    pub fn invalidate(&self) {
+        self.reset.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn publish(&self, left: &[f32], right: &[f32]) {
+        self.publish_for(self.epoch(), left, right);
+    }
+
+    pub fn publish_for(&self, generation: u64, left: &[f32], right: &[f32]) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
@@ -200,16 +242,18 @@ impl Feed {
             return;
         };
         if let Some(send) = slot.as_mut()
+            && generation == self.epoch()
             && !send.bus.failed.load(Ordering::Acquire)
         {
             match send.tx.write_chunk_uninit(left.len()) {
                 Ok(chunk) => {
-                    let generation = self.reset.load(Ordering::Acquire);
                     chunk.fill_from_iter(
                         left.iter().zip(right).map(|(&l, &r)| (generation, [l, r])),
                     );
                 }
                 Err(_) => {
+                    // A resumed consumer must never drain seconds-old music.
+                    self.invalidate();
                     send.bus.errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -230,6 +274,16 @@ impl Feed {
             }
             thread::yield_now();
         };
+        if let Some(candidate) = &next {
+            candidate.bus.check_at(candidate.bus.clock.now_us());
+            if candidate.bus.failed.load(Ordering::Acquire) {
+                self.slot.store(Some(slot));
+                return Err(AudioError::Stream(
+                    "Master stopped before startup completed.".into(),
+                ));
+            }
+        }
+        self.invalidate();
         if let Some(old) = slot.as_ref() {
             old.bus.armed.store(false, Ordering::Release);
         }
@@ -282,22 +336,21 @@ impl Reader {
     fn fill(&mut self, left: &mut [f32], right: &mut [f32], rate: u32) {
         left.fill(0.);
         right.fill(0.);
+        if !self.bus.armed.load(Ordering::Acquire) || self.bus.failed.load(Ordering::Acquire) {
+            return;
+        }
         let generation = self.feed.reset.load(Ordering::Acquire);
         if generation != self.generation {
             // Keep notes already submitted after All notes off.
             if let Ok(chunk) = self.rx.read_chunk(self.rx.slots()) {
                 let (a, b) = chunk.as_slices();
-                let stale = a
-                    .iter()
-                    .chain(b)
-                    .take_while(|(g, _)| *g != generation)
-                    .count();
+                let stale = a.partition_point(|(g, _)| *g < generation)
+                    + b.partition_point(|(g, _)| *g < generation);
                 chunk.commit(stale);
             }
             self.generation = generation;
             self.primed = false;
             self.stage = Stage::default();
-            self.bus.test.store(false, Ordering::Release);
         }
         // Allow for unrelated callback phases and different buffer lengths.
         let frames = left.len();
@@ -319,9 +372,11 @@ impl Reader {
             let take = frames.min(available);
             if let Ok(chunk) = self.rx.read_chunk(take) {
                 let (a, b) = chunk.as_slices();
-                for (i, &(_, [l, r])) in a.iter().chain(b).enumerate() {
-                    left[i] = l;
-                    right[i] = r;
+                for (i, &(tag, [l, r])) in a.iter().chain(b).enumerate() {
+                    if tag == generation {
+                        left[i] = l;
+                        right[i] = r;
+                    }
                 }
                 chunk.commit_all();
             }
@@ -348,7 +403,7 @@ impl Reader {
                 config,
                 move |out: &mut [T], _| {
                     out.fill(T::from_sample(0.));
-                    self.bus.ready.store(true, Ordering::Release);
+                    self.bus.heartbeat();
                     if !self.bus.armed.load(Ordering::Acquire)
                         || self.bus.failed.load(Ordering::Acquire)
                     {
@@ -367,92 +422,17 @@ impl Reader {
                         }
                     }
                 },
-                move |_| {
-                    err.errors.fetch_add(1, Ordering::Relaxed);
-                    err.failed.store(true, Ordering::Release);
-                },
+                move |_| err.fail(),
                 None,
             )
             .map_err(|e| AudioError::Stream(e.to_string()))
     }
 }
 
-pub(crate) struct Device {
-    _stream: cpal::Stream,
-    name: String,
-    bus: Arc<Bus>,
-}
+mod connection;
+pub(crate) use connection::{Device, Pending};
 
 impl CpalAudioStream {
-    /// Active destination for Master PCM. Off at startup.
-    pub fn master_device(&self) -> Option<&str> {
-        self.master.as_ref().map(|d| d.name.as_str())
-    }
-
-    /// Use a named independent output at the engine rate, or stop sending.
-    /// The OS default is never substituted for a missing destination.
-    pub fn set_master_device(&mut self, name: Option<&str>) -> Result<(), AudioError> {
-        let Some(name) = name else {
-            self.feed.replace(None)?;
-            self.master = None;
-            return Ok(());
-        };
-        if name == self.device_name {
-            return Err(AudioError::Stream(
-                "Choose a different device for Master.".into(),
-            ));
-        }
-        let settings = OutputSettings {
-            device_name: name.to_owned(),
-            sample_rate: self.sample_rate,
-            buffer_frames: 0,
-        };
-        let (device, format) = crate::output::resolve(&settings)?;
-        self.open_master(settings.device_name, device, format)
-    }
-
-    fn open_master(
-        &mut self,
-        name: String,
-        device: cpal::Device,
-        format: cpal::SupportedStreamConfig,
-    ) -> Result<(), AudioError> {
-        let config = format.config();
-        let previous = self.output_levels(OutputBus::Master);
-        let bus = Arc::new(Bus::new(previous.gain_percent, previous.muted));
-        let (send, reader) = channel(self.feed.clone(), bus.clone());
-        let stream = match format.sample_format() {
-            cpal::SampleFormat::F32 => reader.open::<f32>(&device, &config),
-            cpal::SampleFormat::I16 => reader.open::<i16>(&device, &config),
-            cpal::SampleFormat::U16 => reader.open::<u16>(&device, &config),
-            _ => {
-                return Err(AudioError::Stream(
-                    "Unsupported Master output format.".into(),
-                ));
-            }
-        }?;
-        stream
-            .play()
-            .map_err(|e| AudioError::Stream(e.to_string()))?;
-        let start = Instant::now();
-        while !bus.ready.load(Ordering::Acquire)
-            && !bus.failed.load(Ordering::Acquire)
-            && start.elapsed() < Duration::from_millis(500)
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
-        if !bus.ready.load(Ordering::Acquire) || bus.failed.load(Ordering::Acquire) {
-            return Err(AudioError::Stream("Master output did not start.".into()));
-        }
-        self.feed.replace(Some(send))?;
-        self.master = Some(Device {
-            _stream: stream,
-            name,
-            bus,
-        });
-        Ok(())
-    }
-
     fn bus(&self, which: OutputBus) -> Option<&Bus> {
         match which {
             OutputBus::Monitor => Some(&self.feed.local),

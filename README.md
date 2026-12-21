@@ -271,6 +271,16 @@ Use a second audio output with a matching input that OBS can capture. This can b
 
 Monitor and Master currently require distinct device names. The Master uses the first two channels of its device, or a mono downmix on a single-channel device. The separate output buffers audio independently. ViewOnly still shares the control window's timing, so verify sync on a recording before streaming.
 
+### Recover a Master output
+
+Check **Broadcast → Audio routing** when the Broadcast tab shows a warning.
+
+- **Master overloaded** indicates recent audio gaps. The send automatically resumes with fresh audio once processing catches up. Missing audio cannot be recovered. With a heavy VST3, use **Sound → Monitor → Low latency** to keep the local piano independent of plug-in processing.
+- **Master disconnected** means the driver failed or stopped delivering callbacks for more than two seconds. Reconnect the device, then click **Retry Master**. The app uses the same device name, volume and mute setting. It never substitutes your speakers or sends the Monitor mix. Check the meters before continuing the broadcast.
+- **Connecting…** opens a silent candidate in the background. **Cancel connection** keeps the preceding route. If opening a replacement fails, you can retry it or dismiss the error and continue with the working device. **Disable Master** turns off the send and cancels any pending connection.
+
+MIDI recording and the retrospective buffer continue independently of the Master device. In **Direct**, the selected plug-in runs on the local audio path, so a plug-in stall can still interrupt local sound.
+
 ### Capture the ViewOnly window
 
 1. In **Broadcast**, click **Open ViewOnly** and choose `1280×720`, `1920×1080`, or `1920×360`. For a custom size, click **W** or **H**, type a pixel count and press **Enter**. **Esc** cancels the edit.

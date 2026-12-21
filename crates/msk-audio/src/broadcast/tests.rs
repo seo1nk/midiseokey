@@ -169,8 +169,15 @@ fn slow_or_failed_master_never_stalls_the_monitor() -> Result<(), AudioError> {
     }
     assert!(reader.bus.levels().errors > 0);
     reader.fill(&mut l, &mut r, 48_000);
+    assert_eq!(reader.rx.slots(), 0);
+    assert_eq!(l, [0.; 512]);
+    // After a full queue the consumer primes again with fresh PCM only.
+    feed.publish(&[0.75; 512], &[0.5; 512]);
+    feed.publish(&[0.75; 512], &[0.5; 512]);
+    reader.fill(&mut l, &mut r, 48_000);
+    assert_eq!(l, [0.75; 512]);
     assert_eq!(reader.rx.slots(), 512);
-    reader.bus.failed.store(true, Ordering::Release);
+    reader.bus.fail();
     kernel.process_stereo(&mut l, &mut r, 900_000);
     assert_eq!(l, [0.5; 512]);
     assert_eq!(reader.rx.slots(), 512);
@@ -208,18 +215,34 @@ fn silent_secondary_callback_and_route_guards() -> Result<(), AudioError> {
     assert_eq!(local.master_device(), None);
     // Exercise the second CPAL callback without requiring a virtual cable.
     // The production picker excludes the local device. No tones or notes.
-    let (device, format) = crate::output::resolve(&settings)?;
-    local.open_master("Silent test".to_owned(), device, format)?;
+    // Give the local test stream a distinct display label only after
+    // exercising the public same-device guard above.
+    local.device_name = "Silent monitor fixture".to_owned();
+    local.begin_master_device(&settings.device_name)?;
+    assert_eq!(
+        local.pending_master_device(),
+        Some(settings.device_name.as_str())
+    );
+    assert!(local.begin_master_device(&settings.device_name).is_err());
+    let poll = |local: &mut CpalAudioStream| -> Result<(), AudioError> {
+        let start = Instant::now();
+        loop {
+            if let Some(result) = local.poll_master_device() {
+                return result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6));
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    poll(&mut local)?;
     local.set_output_mute(OutputBus::Master, true);
     local.set_output_gain(OutputBus::Monitor, 40);
     assert_eq!(local.output_levels(OutputBus::Monitor).gain_percent, 40);
     assert!(!local.output_levels(OutputBus::Monitor).muted);
     assert!(local.output_levels(OutputBus::Master).muted);
     assert!(local.set_master_device(Some("still-missing")).is_err());
-    assert_eq!(local.master_device(), Some("Silent test"));
-    let mut collision = settings.clone();
-    collision.device_name = "Silent test".to_owned();
-    assert!(local.switch_output(&collision, clock, |_| Ok(())).is_err());
+    assert_eq!(local.master_device(), Some(settings.device_name.as_str()));
+    assert!(local.switch_output(&settings, clock, |_| Ok(())).is_err());
     let start = Instant::now();
     let first = handle.telemetry_snapshot().total_frames_processed;
     while handle.telemetry_snapshot().total_frames_processed < first + 8192 {
@@ -229,9 +252,85 @@ fn silent_secondary_callback_and_route_guards() -> Result<(), AudioError> {
     let master = local.output_levels(OutputBus::Master);
     assert!(!master.failed);
     assert_eq!(master.errors, 0);
+    let previous = local
+        .master
+        .as_ref()
+        .ok_or(AudioError::Offline)?
+        .bus
+        .clone();
+    previous.fail();
+    assert!(local.output_levels(OutputBus::Master).failed);
+    local.begin_master_device(&settings.device_name)?;
+    local.set_output_gain(OutputBus::Master, 35);
+    poll(&mut local)?;
+    let resumed = local.output_levels(OutputBus::Master);
+    assert!(!resumed.failed && resumed.muted);
+    assert_eq!(resumed.gain_percent, 35);
+    assert_eq!(local.output_levels(OutputBus::Monitor).gain_percent, 40);
+    assert!(!previous.armed.load(Ordering::Acquire));
+    // Cancelling even a ready candidate cannot re-enable output on a later poll.
+    local.begin_master_device(&settings.device_name)?;
+    local.cancel_master_connection();
+    assert_eq!(local.master_device(), Some(settings.device_name.as_str()));
+    assert!(local.poll_master_device().is_none());
+    assert_eq!(local.output_levels(OutputBus::Master).gain_percent, 35);
     local.set_master_device(None)?;
     assert_eq!(local.master_device(), None);
     drop(handle);
     assert!(local.stop().join().is_ok());
+    Ok(())
+}
+
+#[test]
+fn watchdog_silences_a_driver_that_stops_calling_back_until_explicit_retry()
+-> Result<(), AudioError> {
+    let feed = Arc::<Feed>::default();
+    let mut old = attach(&feed)?;
+    old.bus.heartbeat();
+    let last = old.bus.callback_us.load(Ordering::Acquire);
+    old.bus.check_at(last + CALLBACK_TIMEOUT_US);
+    assert!(!old.bus.levels().failed);
+    old.bus.test()?;
+    feed.publish(&[1.; 512], &[1.; 512]);
+    let before = feed.epoch();
+    old.bus.check_at(last + CALLBACK_TIMEOUT_US + 1);
+    old.bus.heartbeat();
+    old.bus.fail();
+    assert!(old.bus.levels().failed);
+    assert_eq!(old.bus.levels().errors, 1);
+    assert!(!old.bus.armed.load(Ordering::Acquire));
+    let mut l = [0.; 256];
+    let mut r = [0.; 256];
+    old.fill(&mut l, &mut r, 48_000);
+    assert_eq!(l, [0.; 256]);
+    assert_eq!(r, [0.; 256]);
+    let mut new = attach(&feed)?;
+    // A delayed worker completion from before reconnect must never reach the new device.
+    feed.publish_for(before, &[1.; 512], &[1.; 512]);
+    assert_eq!(new.rx.slots(), 0);
+    feed.publish(&[0.25; 512], &[0.125; 512]);
+    new.fill(&mut l, &mut r, 48_000);
+    assert_eq!(l, [0.25; 256]);
+    assert_eq!(r, [0.125; 256]);
+    assert_eq!(new.bus.levels().errors, 0);
+    Ok(())
+}
+
+#[test]
+fn dead_candidate_does_not_disarm_a_working_send() -> Result<(), AudioError> {
+    let feed = Arc::<Feed>::default();
+    let mut current = attach(&feed)?;
+    let stamp = feed.epoch();
+    let (next, reader) = channel(feed.clone(), Arc::new(Bus::new(100, false)));
+    reader.bus.fail();
+    assert!(feed.replace(Some(next)).is_err());
+    assert_eq!(stamp, feed.epoch());
+    assert!(current.bus.armed.load(Ordering::Acquire));
+    feed.publish(&[0.5; 512], &[0.25; 512]);
+    let mut l = [0.; 256];
+    let mut r = [0.; 256];
+    current.fill(&mut l, &mut r, 48_000);
+    assert_eq!(l, [0.5; 256]);
+    assert_eq!(r, [0.25; 256]);
     Ok(())
 }

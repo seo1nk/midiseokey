@@ -28,9 +28,10 @@ use msk_audio::{
     AudioEngineHandle, AudioError, AudioTelemetry, AudioTelemetrySnapshot, CpalAudioStream,
     OutputSettings, PluginSlot, PreparedSmfPlayback,
 };
-mod inputs;
-mod input_session;
 mod appearance;
+mod broadcast;
+mod input_session;
+mod inputs;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
@@ -242,6 +243,7 @@ pub fn pc_key_to_midi_pitch(key: &str) -> Option<u8> {
 }
 
 pub(crate) enum OutputAction {
+    CancelConnection,
     Route(Option<String>),
     Gain(msk_audio::OutputBus, u8),
     Mute(msk_audio::OutputBus, bool),
@@ -387,6 +389,7 @@ pub struct AppController {
     clock: MonotonicClock,
     audio: Option<(AudioEngineHandle, CpalAudioStream)>,
     audio_device_name: String,
+    broadcast: broadcast::Broadcast,
     pub(crate) audio_warning: Option<String>,
     sample_rate: u32,
 
@@ -506,6 +509,7 @@ impl AppController {
             clock,
             audio,
             audio_device_name,
+            broadcast: Default::default(),
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             input_layout,
@@ -1402,44 +1406,6 @@ impl AppController {
         false
     }
 
-    pub(crate) fn master_device(&self) -> Option<&str> {
-        self.audio.as_ref()?.1.master_device()
-    }
-
-    pub(crate) fn output_levels(&self, bus: msk_audio::OutputBus) -> Option<msk_audio::OutputLevels> {
-        Some(self.audio.as_ref()?.1.output_levels(bus))
-    }
-
-    pub(crate) fn update_output(
-        &mut self,
-        action: OutputAction,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let (_, stream) = self
-            .audio
-            .as_mut()
-            .ok_or("Start audio in Audio output first.")?;
-        match action {
-            OutputAction::Route(name) => {
-                stream.set_master_device(name.as_deref()).map_err(|e| e.to_string())?;
-                self.status_message = name.map_or_else(|| "Master output off".into(), |n| format!("Master → {n}"));
-                Ok(())
-            }
-            OutputAction::Gain(bus, value) => {
-                stream.set_output_gain(bus, value);
-                Ok(())
-            }
-            OutputAction::Mute(bus, muted) => {
-                stream.set_output_mute(bus, muted);
-                Ok(())
-            }
-            OutputAction::Test(bus) => stream.test_output(bus),
-        }
-        .map_err(|err| err.to_string())?;
-        cx.notify();
-        Ok(())
-    }
-
     pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
         self.audio.as_ref().map(|(_, stream)| stream.settings())
     }
@@ -2333,7 +2299,6 @@ fn spawn_recording_task(
 fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
     cx.spawn(async move |this, cx| {
         let mut last_drops = 0;
-        let mut master_failed = false;
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let connected = this.update(cx, |controller, _| {
@@ -2357,14 +2322,7 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
                 }
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();
-                let failed = controller.output_levels(msk_audio::OutputBus::Master).is_some_and(|s| s.failed);
-                if failed != master_failed {
-                    master_failed = failed;
-                    if failed {
-                        controller.status_message = "Master disconnected · Check Broadcast → Audio routing".into();
-                    }
-                    cx.notify();
-                }
+                controller.check_master_health(cx);
                 let drops = controller.monitor_status().map_or(0, |s| s.dropped_blocks);
                 if prev_playing != controller.cached_telemetry.is_playing || drops != last_drops {
                     last_drops = drops;

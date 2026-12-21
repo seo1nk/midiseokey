@@ -223,6 +223,7 @@ fn publish(
     state: &State,
     output: &mut Option<Producer<MasterBlock>>,
     start_frame: u64,
+    output_epoch: u64,
     left: &[f32],
     right: &[f32],
 ) {
@@ -230,7 +231,7 @@ fn publish(
         let value = channel.iter().fold(0f32, |v, s| v.max(s.abs()));
         peak.store(value.to_bits(), Ordering::Relaxed);
     }
-    state.feed.publish(left, right);
+    state.feed.publish_for(output_epoch, left, right);
     if !state.tapped.load(Ordering::Acquire) {
         return;
     }
@@ -274,6 +275,7 @@ struct Header {
     frames: usize,
     events: usize,
     generation: u64,
+    output_epoch: u64,
     gains: [[f32; 2]; 16],
 }
 
@@ -404,6 +406,7 @@ impl Monitor {
                 &self.state,
                 &mut self.output,
                 t.continuous_time_samples as u64,
+                self.state.feed.epoch(),
                 l,
                 r,
             );
@@ -416,6 +419,7 @@ impl Monitor {
         // worker never sees a partial slice, even when a burst fills either FIFO.
         if split.blocks.slots() == 0 || split.events.push_entire_slice(events).is_err() {
             split.handoff.generation.fetch_add(1, Ordering::Release);
+            self.state.feed.invalidate();
             self.state.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -425,6 +429,7 @@ impl Monitor {
             events: events.len(),
             gains: *gains,
             generation: split.handoff.generation.load(Ordering::Relaxed),
+            output_epoch: self.state.feed.epoch(),
         });
     }
 }
@@ -527,6 +532,7 @@ impl Worker {
                 &self.state,
                 &mut rack.output,
                 block.transport.continuous_time_samples as u64,
+                block.output_epoch,
                 l,
                 r,
             );

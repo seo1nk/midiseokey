@@ -1100,6 +1100,7 @@ impl CallbackSlot {
 pub struct CpalAudioStream {
     pub(crate) feed: Arc<crate::broadcast::Feed>,
     pub(crate) master: Option<crate::broadcast::Device>,
+    pub(crate) master_pending: Option<crate::broadcast::Pending>,
     stream: Stream,
     slot: Arc<CallbackSlot>,
     config: AudioEngineConfig,
@@ -1221,6 +1222,7 @@ impl CpalAudioStream {
         let output = Self {
             feed: kernel.monitor.feed(),
             master: None,
+            master_pending: None,
             stream,
             slot,
             config,

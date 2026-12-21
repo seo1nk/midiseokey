@@ -14,6 +14,13 @@ struct Strike {
     prefix: Option<(u8, u16)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Setting {
+    value: u8,
+    port: u16,
+    cursor: u64,
+}
+
 /// State immediately before the oldest retained event. Updated only on ring
 /// overwrite. No event history or heap growth is needed to carry a held key.
 #[derive(Debug, Clone)]
@@ -23,8 +30,8 @@ pub(super) struct CutState {
     voices: ActiveVoiceBitset,
     strikes: [[Strike; 128]; 16],
     pending: Cc88StateMachine,
-    cc: [[Option<(u8, u16)>; CONTROLLERS.len()]; 16],
-    program: [Option<(u8, u16)>; 16],
+    cc: [[Option<Setting>; CONTROLLERS.len()]; 16],
+    program: [Option<Setting>; 16],
     bend: [(u16, u16); 16],
 }
 
@@ -45,6 +52,16 @@ impl Default for CutState {
 
 impl CutState {
     pub(super) fn apply(&mut self, event: TimestampedMidiEvent) {
+        // Retained events already carry their resolved track when cropping.
+        self.apply_at(event, 0);
+    }
+
+    pub(super) fn apply_at(&mut self, event: TimestampedMidiEvent, cursor: u64) {
+        let setting = |value| Setting {
+            value,
+            port: event.port_id,
+            cursor,
+        };
         self.last_us = Some(self.last_us.unwrap_or_default().max(event.monotonic_us));
         self.voices.apply_event(event);
         if let ResolvedMidiEvent::NoteOn {
@@ -66,7 +83,7 @@ impl CutState {
         }
         match event.parse() {
             ParsedMidiMessage::ProgramChange { channel, program } => {
-                self.program[channel as usize] = Some((program, event.port_id))
+                self.program[channel as usize] = Some(setting(program))
             }
             ParsedMidiMessage::PitchBend { channel, value } => {
                 self.bend[channel as usize] = (value, event.port_id)
@@ -84,14 +101,37 @@ impl CutState {
                     self.bend[ch] = (PITCH_BEND_CENTER, 0);
                     self.pending.reset_channel(channel);
                 } else if let Some(index) = CONTROLLERS.iter().position(|&cc| cc == controller) {
-                    self.cc[ch][index] = Some((value, event.port_id));
+                    self.cc[ch][index] = if matches!(
+                        controller,
+                        CC_SUSTAIN | CC_SOFT | CC_SOSTENUTO
+                    ) && value == 0
+                    {
+                        None
+                    } else {
+                        Some(setting(value))
+                    };
                 }
             }
             _ => {}
         }
     }
 
-    fn seed(&mut self, at: u64, out: &mut Vec<TimestampedMidiEvent>) {
+    pub(super) fn voices(&self) -> ActiveVoiceBitset {
+        self.voices.clone()
+    }
+
+    pub(super) fn sustain(&self) -> [u8; 16] {
+        let index = CONTROLLERS.iter().position(|&cc| cc == CC_SUSTAIN);
+        self.cc
+            .map(|row| index.and_then(|i| row[i]).map_or(0, |s| s.value))
+    }
+
+    pub(super) fn seed(
+        &mut self,
+        at: u64,
+        out: &mut Vec<TimestampedMidiEvent>,
+        include_pending: bool,
+    ) {
         const FLAG: u16 = EVENT_FLAG_SYNTHETIC;
         for channel in 0..16_u8 {
             let ch = channel as usize;
@@ -100,13 +140,13 @@ impl CutState {
                 TimestampedMidiEvent::control_change(at, channel, id, value, port, FLAG)
             };
             for (id, value) in CONTROLLERS.into_iter().zip(self.cc[ch]) {
-                if let Some(value) = value {
-                    out.push(cc(id, value));
+                if let Some(s) = value {
+                    out.push(cc(id, (s.value, s.port)));
                 }
             }
-            if let Some((program, port)) = self.program[ch] {
+            if let Some(s) = self.program[ch] {
                 out.push(TimestampedMidiEvent::program_change(
-                    at, channel, program, port, FLAG,
+                    at, channel, s.value, s.port, FLAG,
                 ));
             }
             let (bend, port) = self.bend[ch];
@@ -131,7 +171,7 @@ impl CutState {
                 ));
             }
             // A prefix just before the cut belongs to the next real event.
-            if let Some(lsb) = self.pending.pending_lsb(channel) {
+            if include_pending && let Some(lsb) = self.pending.pending_lsb(channel) {
                 out.push(cc(CC_HIGH_RES_VELOCITY, (lsb, self.prefix_ports[ch])));
             }
         }
@@ -139,6 +179,53 @@ impl CutState {
 }
 
 impl RetrospectiveMidiBuffer {
+    /// Resolve assignment changes against the original write positions on
+    /// the exporter thread. Synthetic notes and controllers inherit these tags.
+    pub(crate) fn prepare_export(&mut self, tag: impl Fn(u64, u8) -> u16) {
+        let start = self.total_pushed - self.storage.len() as u64;
+        let first = self.oldest_physical_index();
+        self.storage.rotate_left(first);
+        self.write_pos = self.storage.len() & (RETROSPECTIVE_CAPACITY - 1);
+        for (index, event) in self.storage.iter_mut().enumerate() {
+            if event.port_id != 0 {
+                event.port_id = tag(start + index as u64, event.channel().unwrap_or(0));
+            }
+        }
+        if start != 0 {
+            // Any key still held through ring overwrite belongs to the
+            // assignment immediately preceding the first retained event.
+            let hardware = &mut self.before_oldest[1];
+            for ch in 0..16 {
+                let part = tag(start - 1, ch as u8);
+                hardware.prefix_ports[ch] = part;
+                for strike in &mut hardware.strikes[ch] {
+                    strike.port = part;
+                    if let Some((_, port)) = &mut strike.prefix {
+                        *port = part;
+                    }
+                }
+                // Unlike held keys and pedals, expression and program changes
+                // need not have a matching release when the owner changes.
+                for (cc, setting) in CONTROLLERS.into_iter().zip(&mut hardware.cc[ch]) {
+                    if let Some(s) = setting {
+                        s.port = if matches!(cc, CC_SUSTAIN | CC_SOFT | CC_SOSTENUTO) {
+                            part
+                        } else {
+                            tag(s.cursor, ch as u8)
+                        };
+                    }
+                }
+                if let Some(s) = &mut hardware.program[ch] {
+                    s.port = tag(s.cursor, ch as u8);
+                }
+                hardware.bend[ch].1 = part;
+            }
+        }
+        if !self.storage.is_sorted_by_key(|e| e.monotonic_us) {
+            self.storage.sort_by_key(|e| e.monotonic_us);
+        }
+    }
+
     /// Consumes an export snapshot. The right edge is the time of the request,
     /// never the time of the last key press or the eventual disk write.
     pub(crate) fn recent(mut self, now: u64) -> (Option<Vec<TimestampedMidiEvent>>, bool) {
@@ -178,7 +265,7 @@ impl RetrospectiveMidiBuffer {
         };
         let mut events = Vec::with_capacity(slice.len() + 32);
         for state in self.before_oldest.iter_mut() {
-            state.seed(at, &mut events);
+            state.seed(at, &mut events, true);
         }
         events.extend_from_slice(slice);
         super::complete_release(&mut events, now);

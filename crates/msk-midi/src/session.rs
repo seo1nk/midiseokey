@@ -2,6 +2,7 @@
 
 use crate::{MidiError, MidiWalWriter, WalRecoveryReport, recover_wal_bytes};
 use msk_core::TimestampedMidiEvent;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,15 +103,35 @@ pub(crate) fn discover(dir: &Path, mut warn: impl FnMut(MidiError)) -> io::Resul
     Ok(found)
 }
 
+type Parts = Vec<(String, String)>;
+
 #[derive(Default)]
 pub(crate) struct Journal {
     current: Option<(PathBuf, MidiWalWriter)>,
     pending: Vec<TimestampedMidiEvent>,
     appended: usize,
+    staged: Option<Parts>,
+    assignments: VecDeque<(usize, Parts)>,
+    written_assignment: Option<Parts>,
 }
 
 impl Journal {
+    /// Only the last edit before an event affects its recovery.
+    pub fn set_assignment(&mut self, parts: Parts) {
+        self.staged = Some(parts);
+    }
+
     pub fn push(&mut self, event: TimestampedMidiEvent) {
+        if let Some(parts) = self.staged.take() {
+            let previous = self
+                .assignments
+                .back()
+                .map(|(_, parts)| parts)
+                .or(self.written_assignment.as_ref());
+            if previous != Some(&parts) {
+                self.assignments.push_back((self.pending.len(), parts));
+            }
+        }
         self.pending.push(event);
     }
 
@@ -123,6 +144,9 @@ impl Journal {
         dir: &Path,
         sync: impl FnOnce(&mut MidiWalWriter) -> Result<(), MidiError>,
     ) -> Result<(), MidiError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         if self.current.is_none() {
             // Distinguish a blocked parent directory from a filename collision.
             fs::create_dir_all(dir)?;
@@ -139,10 +163,15 @@ impl Journal {
                 }
             }
         }
-        if let Some((_, writer)) = &mut self.current
-            && !self.pending.is_empty()
-        {
-            // A sync error must not cause the already written frame to be appended twice.
+        if let Some((_, writer)) = &mut self.current {
+            // Advance each cursor only after its frame succeeds, including
+            // when a later frame or the final sync needs to be retried.
+            while let Some(&(index, ref parts)) = self.assignments.front() {
+                writer.append_batch(&self.pending[self.appended..index])?;
+                self.appended = index;
+                writer.append_assignment(parts)?;
+                self.written_assignment = self.assignments.pop_front().map(|(_, parts)| parts);
+            }
             writer.append_batch(&self.pending[self.appended..])?;
             self.appended = self.pending.len();
             sync(writer)?;
@@ -175,6 +204,73 @@ mod tests {
         assert_eq!(fs::read(first)?, b"one");
         assert_eq!(fs::read(second)?, b"two");
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn assignments_follow_event_order_across_checkpoints_and_sync_retry() -> Result<(), MidiError> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::default();
+        let parts = |name: &str| vec![("id".to_owned(), name.to_owned())];
+        let note = TimestampedMidiEvent::note_on(1, 0, 60, 100, 1, 0);
+        journal.set_assignment(parts("unused"));
+        journal.checkpoint(dir.path())?;
+        assert!(journal.current.is_none());
+        journal.set_assignment(parts("first"));
+        journal.push(note);
+        journal.set_assignment(parts("second"));
+        journal.push(note);
+        assert!(
+            journal
+                .checkpoint_with(dir.path(), |_| Err(io::Error::other("sync failed").into()))
+                .is_err()
+        );
+        journal.set_assignment(parts("second"));
+        journal.push(note);
+        journal.set_assignment(parts("unused"));
+        journal.checkpoint(dir.path())?;
+        journal.set_assignment(parts("third"));
+        journal.push(note);
+        journal.checkpoint(dir.path())?;
+        let (path, _) = journal
+            .current
+            .ok_or_else(|| io::Error::other("missing WAL"))?;
+        let report = recover_wal_file(path)?;
+        assert_eq!(report.events, [note; 4]);
+        let assignments: Vec<_> = report
+            .assignments
+            .into_iter()
+            .map(|a| (a.event_index, a.parts))
+            .collect();
+        assert_eq!(
+            assignments,
+            [
+                (0, parts("first")),
+                (1, parts("second")),
+                (3, parts("third"))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_assignment_append_retries_from_the_last_complete_batch() -> Result<(), MidiError> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::default();
+        let note = TimestampedMidiEvent::note_on(1, 0, 60, 100, 1, 0);
+        journal.push(note);
+        // Force a frame error after the first batch has been written.
+        journal.set_assignment(vec![("id".into(), "name".into()); 17]);
+        journal.push(note);
+        assert!(journal.checkpoint(dir.path()).is_err());
+        journal.assignments[0].1.truncate(1);
+        journal.checkpoint(dir.path())?;
+        let (path, _) = journal
+            .current
+            .ok_or_else(|| io::Error::other("missing WAL"))?;
+        let report = recover_wal_file(path)?;
+        assert_eq!(report.events, [note; 2]);
+        assert_eq!(report.assignments[0].event_index, 1);
         Ok(())
     }
 

@@ -354,10 +354,10 @@ impl ControlWindowView {
                         .text_xs()
                         .text_color(rgb(0xFDE68A))
                         .child(format!(
-                            "⚠ Crash Recovery WAL detected: {} MIDI events ({} valid frames, {} truncated tail bytes)",
+                            "Unsaved performance · {} MIDI events · {}{}",
                             info.events.len(),
-                            info.valid_frames,
-                            info.truncated_tail_bytes
+                            if info.assignments.is_empty() { "Single track" } else { "Part names saved" },
+                            if info.truncated_tail_bytes > 0 { " · Incomplete ending" } else { "" }
                         )),
                 )
                 .child(

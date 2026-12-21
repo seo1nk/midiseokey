@@ -33,7 +33,7 @@ impl Take {
                 source.release(now, port as u16, |e| self.push(e));
             }
         }
-        self.tracks.write(
+        self.tracks.compile()?.write_take(
             self.chunks.iter().flatten().copied(),
             self.len,
             self.origin,
@@ -56,7 +56,10 @@ impl Take {
     }
 }
 
+type ExportResult = Result<RecordingUpdate, MidiError>;
+
 enum Job {
+    Recovery(Arc<WalRecoveryReport>, mpsc::Sender<ExportResult>),
     Explicit(Take, Option<u64>),
     Retrospective(RetrospectiveMidiBuffer, Option<u64>, TrackHistory),
 }
@@ -64,8 +67,11 @@ enum Job {
 impl Job {
     fn save(self, dir: &Path) -> Result<RecordingUpdate, MidiError> {
         let (prefix, bytes, truncated) = match self {
+            Self::Recovery(report, _) => ("recovered", recovered_smf(&report)?, false),
             Self::Explicit(take, stop) => ("rec", take.write(stop)?, false),
-            Self::Retrospective(snapshot, Some(now), tracks) => {
+            Self::Retrospective(mut snapshot, Some(now), tracks) => {
+                let tracks = tracks.compile()?;
+                tracks.prepare(&mut snapshot);
                 let (events, truncated) = snapshot.recent(now);
                 let Some(events) = events else {
                     return Ok(RecordingUpdate::Status(if truncated {
@@ -74,17 +80,18 @@ impl Job {
                         "No live notes in the last 2 minutes".into()
                     }));
                 };
-                let bytes = tracks.write(events.iter().copied(), events.len(), None, None)?;
+                let bytes = tracks.write_clip(&events)?;
                 ("last_2min", bytes, truncated)
             }
-            Self::Retrospective(snapshot, None, tracks) => {
+            Self::Retrospective(mut snapshot, None, tracks) => {
+                let tracks = tracks.compile()?;
+                tracks.prepare(&mut snapshot);
                 let Some(take) = snapshot.extract_latest_take(DEFAULT_TAKE_SILENCE_GAP_US) else {
                     return Ok(RecordingUpdate::Status(
                         "No retrospective MIDI events captured".into(),
                     ));
                 };
-                let bytes =
-                    tracks.write(take.events.iter().copied(), take.events.len(), None, None)?;
+                let bytes = tracks.write_clip(&take.events)?;
                 ("retro_take", bytes, false)
             }
         };
@@ -117,6 +124,13 @@ impl Exporter {
                 let mut success = true;
                 for job in rx {
                     let retrospective = matches!(job, Job::Retrospective(..));
+                    if let Job::Recovery(_, ref done) = job {
+                        // Keep the old WAL locked until the recorder processes
+                        // the result. A failed recovery never taints a live take.
+                        let done = done.clone();
+                        let _ = done.send(job.save(&dir));
+                        continue;
+                    }
                     let result = job.save(&dir);
                     if retrospective {
                         busy.store(false, Ordering::Release);
@@ -134,6 +148,17 @@ impl Exporter {
             thread,
             pending,
         })
+    }
+
+    pub(super) fn recover(
+        &self,
+        report: Arc<WalRecoveryReport>,
+    ) -> Result<mpsc::Receiver<ExportResult>, MidiError> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Job::Recovery(report, tx))
+            .map_err(|_| MidiError::RecorderOffline)?;
+        Ok(rx)
     }
 
     pub(super) fn explicit(&self, take: Take, stop: Option<u64>) -> Result<(), MidiError> {
@@ -173,6 +198,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_recovery_keeps_its_wal_and_allows_a_new_take() -> Result<(), MidiError> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("session_1000_42.wal");
+        let mut writer = crate::MidiWalWriter::create(&path)?;
+        writer.append_event(TimestampedMidiEvent::note_on(0, 0, 60, 90, 0, 0))?;
+        writer.flush()?;
+        drop(writer);
+
+        let (tx, rx) = mpsc::channel();
+        let exporter = Exporter {
+            tx,
+            thread: std::thread::spawn(|| true),
+            pending: Arc::default(),
+        };
+        let (updates, _) = async_channel::unbounded();
+        let mut recorder = Recorder::new(None, updates, Arc::default(), exporter);
+        recorder.candidates = session::discover(root.path(), |_| {})?;
+        recorder.resolve(&path, true)?;
+        let Ok(Job::Recovery(_, done)) = rx.try_recv() else {
+            return Err(MidiError::RecorderOffline);
+        };
+        // Deliberately withhold the acknowledgement while capturing a new take.
+        recorder.resolve(&path, false)?;
+        recorder.resolve(&path, true)?;
+        recorder.handle(Command::Start(Some(1)))?;
+        recorder.capture(TimestampedMidiEvent::note_on(2, 0, 72, 90, 0, 0));
+        recorder.capture(TimestampedMidiEvent::note_off(3, 0, 72, 0, 0, 0));
+        recorder.handle(Command::Stop(Some(4)))?;
+        assert!(matches!(rx.try_recv(), Ok(Job::Explicit(take, Some(4))) if take.len == 2));
+        assert!(path.exists());
+        assert!(done.send(Err(MidiError::RecorderOffline)).is_ok());
+        recorder.poll_recovery();
+        assert!(path.exists());
+        recorder.resolve(&path, true)?;
+        assert!(matches!(rx.try_recv(), Ok(Job::Recovery(..))));
+        assert!(recorder.finish_exports());
+        Ok(())
+    }
+
+    #[test]
     fn stalled_writer_does_not_block_capture_or_queue_repeated_snapshots() -> Result<(), MidiError>
     {
         // The receiver deliberately does not consume a single job during capture.
@@ -183,7 +248,7 @@ mod tests {
             pending: Arc::default(),
         };
         let (updates, _) = async_channel::unbounded();
-        let mut recorder = Recorder::new(None, PathBuf::new(), updates, Arc::default(), exporter);
+        let mut recorder = Recorder::new(None, updates, Arc::default(), exporter);
         recorder.handle(Command::Start(None))?;
         recorder.capture(TimestampedMidiEvent::note_on(1, 0, 60, 120, 0, 0));
         recorder.handle(Command::Retrospective(Some(2)))?;

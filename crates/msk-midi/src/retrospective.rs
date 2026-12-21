@@ -42,7 +42,7 @@ pub struct RetrospectiveTakeRange {
 pub struct ExtractedTake {
     /// Complete chronological event list ready for `960 PPQN` SMF export.
     pub events: Vec<TimestampedMidiEvent>,
-    /// Number of synthetic leading CC/PitchBend/Program events prepended.
+    /// Number of synthetic leading controller, program and pitch bend messages.
     pub leading_cc_count: usize,
     /// Number of synthetic trailing NoteOff / pedal-release events appended.
     pub trailing_completion_count: usize,
@@ -110,7 +110,8 @@ impl RetrospectiveMidiBuffer {
             self.storage.push(event);
         } else {
             let oldest = self.storage[self.write_pos];
-            self.before_oldest[source(oldest)].apply(oldest);
+            self.before_oldest[source(oldest)]
+                .apply_at(oldest, self.total_pushed - RETROSPECTIVE_CAPACITY as u64);
             self.storage[self.write_pos] = event;
         }
         self.write_pos = (self.write_pos + 1) & (RETROSPECTIVE_CAPACITY - 1);
@@ -195,10 +196,14 @@ impl RetrospectiveMidiBuffer {
         }
 
         let mut takes = Vec::new();
-        let mut voices = [ActiveVoiceBitset::new(), ActiveVoiceBitset::new()];
-        let mut sustain_cc64 = [[0_u8; 16]; 2];
-
-        let mut current_start: Option<usize> = None;
+        let mut voices = self.before_oldest.each_ref().map(recent::CutState::voices);
+        let mut sustain_cc64 = self.before_oldest.each_ref().map(recent::CutState::sustain);
+        let crosses_start = voices.iter().any(|v| !v.is_empty())
+            || sustain_cc64
+                .iter()
+                .flatten()
+                .any(|&value| value >= SILENCE_PEDAL_THRESHOLD);
+        let mut current_start = crosses_start.then_some(0);
         let mut current_last_active_idx: usize = 0;
         let mut silence_since_us: Option<u64> = None;
 
@@ -222,32 +227,25 @@ impl RetrospectiveMidiBuffer {
                 silence_since_us = None;
             }
 
-            // Update musical state from this event.
+            let owner = source(ev);
+            voices[owner].apply_event(ev);
             let is_activity_trigger = match ev.parse() {
-                ParsedMidiMessage::NoteOn {
-                    channel,
-                    pitch,
-                    velocity,
-                } => {
-                    if velocity > 0 {
-                        voices[source(ev)].note_on(channel, pitch);
-                        true
-                    } else {
-                        voices[source(ev)].note_off(channel, pitch);
-                        false
-                    }
-                }
-                ParsedMidiMessage::NoteOff { channel, pitch, .. } => {
-                    voices[source(ev)].note_off(channel, pitch);
-                    false
-                }
+                ParsedMidiMessage::NoteOn { velocity: 1.., .. } => true,
                 ParsedMidiMessage::ControlChange {
                     channel,
                     controller: CC_SUSTAIN,
                     value,
                 } => {
-                    sustain_cc64[source(ev)][(channel & 0x0F) as usize] = value;
+                    sustain_cc64[owner][usize::from(channel)] = value;
                     value >= SILENCE_PEDAL_THRESHOLD
+                }
+                ParsedMidiMessage::ControlChange {
+                    channel,
+                    controller: msk_core::CC_RESET_CONTROLLERS,
+                    ..
+                } => {
+                    sustain_cc64[owner][usize::from(channel)] = 0;
+                    false
                 }
                 _ => false,
             };
@@ -317,16 +315,19 @@ impl RetrospectiveMidiBuffer {
         let take_start_us = self.get(start_idx).map_or(0, |e| e.monotonic_us);
         let mut events = Vec::with_capacity((end_idx - start_idx) + 16);
 
-        for owner in 0..2 {
-            seed_controllers(
-                self.iter_chronological()
-                    .take(start_idx)
-                    .filter(|e| source(*e) == owner),
-                take_start_us,
-                &mut events,
-            );
+        let mut state = self.before_oldest.clone();
+        for event in self.iter_chronological().take(start_idx) {
+            state[source(event)].apply(event);
         }
-        let leading_cc_count = events.len();
+        for owner in state.iter_mut() {
+            // Only an overwritten prefix can precede the retained start.
+            // Never carry an orphan CC88 through a silence gap.
+            owner.seed(take_start_us, &mut events, start_idx == 0);
+        }
+        let leading_cc_count = events
+            .iter()
+            .filter(|e| !matches!(e.parse(), ParsedMidiMessage::NoteOn { .. }))
+            .count();
 
         let mut last_us = take_start_us;
         for event in self.iter_chronological().take(end_idx).skip(start_idx) {
@@ -378,44 +379,6 @@ impl RetrospectiveMidiBuffer {
 // Nonzero ports share routed channels, including separate pedal devices.
 fn source(event: TimestampedMidiEvent) -> usize {
     usize::from(event.port_id != 0)
-}
-
-fn seed_controllers(
-    input: impl Iterator<Item = TimestampedMidiEvent>,
-    take_start_us: u64,
-    events: &mut Vec<TimestampedMidiEvent>,
-) {
-    let mut state = [[None; 5]; 16];
-    for event in input {
-        let Some(channel) = event.channel() else {
-            continue;
-        };
-        let row = &mut state[channel as usize];
-        match event.parse() {
-            ParsedMidiMessage::ProgramChange { .. } => row[0] = Some(event),
-            ParsedMidiMessage::ControlChange {
-                controller: controller @ (CC_SUSTAIN | CC_SOSTENUTO | CC_SOFT),
-                value,
-                ..
-            } => {
-                let i = match controller {
-                    CC_SUSTAIN => 1,
-                    CC_SOSTENUTO => 2,
-                    _ => 3,
-                };
-                row[i] = (value > 0).then_some(event);
-            }
-            ParsedMidiMessage::PitchBend { value, .. } => {
-                row[4] = (value != PITCH_BEND_CENTER).then_some(event)
-            }
-            _ => {}
-        }
-    }
-    for mut event in state.into_iter().flatten().flatten() {
-        event.monotonic_us = take_start_us;
-        event.flags = EVENT_FLAG_SYNTHETIC;
-        events.push(event);
-    }
 }
 
 /// Close all keys and pedals in the exported copy only.

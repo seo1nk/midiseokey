@@ -40,4 +40,4 @@ pub use smf::{
     load_smf_bytes, load_smf_file, write_smf_960_from_events, write_smf_960_multitrack,
     write_smf_file,
 };
-pub use wal::{MidiWalWriter, WalRecoveryReport, recover_wal_bytes, recover_wal_file, recover_wal_to_smf_960};
+pub use wal::{MidiWalWriter, WalAssignment, WalRecoveryReport, recover_wal_bytes, recover_wal_file, recover_wal_to_smf_960};

@@ -6,19 +6,30 @@
 //! reconstruct a `960 PPQN` Standard MIDI File.
 
 use crate::error::MidiError;
-use crate::smf::write_smf_960_from_events;
-use msk_core::{DEFAULT_TEMPO_US_PER_QUARTER, TimestampedMidiEvent};
+use msk_core::TimestampedMidiEvent;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WAL_MAGIC: [u8; 8] = *b"MSKWAL01";
-const WAL_VERSION: u32 = 1;
+const WAL_VERSION: u32 = 2;
+// In v2 the high bit marks assignment frames. The low bits then count
+// payload bytes. The existing CRC covers both the tag and length.
+const ASSIGNMENT: u32 = 1 << 31;
 const WAL_HEADER_SIZE: usize = 24;
 const FRAME_MAGIC: u32 = 0x4D53_4B46; // "MSKF"
 const FRAME_HEADER_SIZE: usize = 12; // magic(4) + count(4) + crc32(4)
 const EVENT_WIRE_SIZE: usize = 16;
+
+/// Routing in effect from a particular event boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalAssignment {
+    /// Number of events preceding this change.
+    pub event_index: usize,
+    /// Part IDs and UTF-8 names in routing order. Empty for PC-only input.
+    pub parts: Vec<(String, String)>,
+}
 
 /// Summary produced when recovering a crash-recovery WAL file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +40,8 @@ pub struct WalRecoveryReport {
     pub valid_frames: usize,
     /// All intact events recovered in chronological write order.
     pub events: Vec<TimestampedMidiEvent>,
+    /// Intact assignment frames in write order. Empty for v1 journals.
+    pub assignments: Vec<WalAssignment>,
     /// Trailing bytes ignored due to incomplete write or CRC mismatch (0 on clean shutdown).
     pub truncated_tail_bytes: usize,
 }
@@ -51,6 +64,7 @@ pub(crate) fn open_locked(path: &Path, create: bool) -> std::io::Result<File> {
 /// Append-only WAL writer for crash-safe MIDI session persistence.
 pub struct MidiWalWriter {
     writer: File,
+    version: u32,
     retry_offset: Option<u64>,
     events_written: u64,
 }
@@ -72,6 +86,7 @@ impl MidiWalWriter {
         writer.sync_data()?;
         Ok(Self {
             writer,
+            version: WAL_VERSION,
             retry_offset: None,
             events_written: 0,
         })
@@ -95,11 +110,12 @@ impl MidiWalWriter {
             .map_err(|_| MidiError::InvalidWalHeader {
                 reason: "file shorter than 24-byte header",
             })?;
-        parse_header(&header_buf)?;
+        let (version, _) = parse_header(&header_buf)?;
         file.seek(SeekFrom::End(0))?;
 
         Ok(Self {
             writer: file,
+            version,
             retry_offset: None,
             events_written: 0,
         })
@@ -115,17 +131,56 @@ impl MidiWalWriter {
         if events.is_empty() {
             return Ok(());
         }
-        let count = u32::try_from(events.len()).map_err(|_| {
-            MidiError::InvalidWalHeader {
-                reason: "batch size exceeds u32::MAX",
-            }
+        let count = u32::try_from(events.len()).map_err(|_| MidiError::InvalidWalHeader {
+            reason: "batch size exceeds u32::MAX",
         })?;
 
+        if self.version >= 2 && count >= ASSIGNMENT {
+            return Err(MidiError::InvalidWalHeader {
+                reason: "batch too large for WAL v2",
+            });
+        }
         let mut payload = Vec::with_capacity(events.len() * EVENT_WIRE_SIZE);
         for &ev in events {
             encode_event_le(ev, &mut payload);
         }
-        let crc = compute_frame_crc(count, &payload);
+        self.append_frame(count, &payload)?;
+        self.events_written = self.events_written.saturating_add(events.len() as u64);
+        Ok(())
+    }
+
+    pub(crate) fn append_assignment(
+        &mut self,
+        parts: &[(String, String)],
+    ) -> Result<(), MidiError> {
+        if self.version < 2 || parts.len() > 16 {
+            return Err(MidiError::InvalidWalHeader {
+                reason: "assignment requires WAL v2 and at most 16 parts",
+            });
+        }
+        // One part count byte, then u32-length-prefixed ID and name pairs.
+        let mut payload = vec![parts.len() as u8];
+        for (i, (id, name)) in parts.iter().enumerate() {
+            if id.trim().is_empty() || parts[..i].iter().any(|(prev, _)| prev == id) {
+                return Err(MidiError::InvalidWalHeader {
+                    reason: "part IDs must be nonempty and unique",
+                });
+            }
+            for field in [id, name] {
+                if field.len() >= (ASSIGNMENT as usize).saturating_sub(payload.len() + 4) {
+                    return Err(MidiError::InvalidWalHeader {
+                        reason: "assignment too large",
+                    });
+                }
+                payload.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                payload.extend_from_slice(field.as_bytes());
+            }
+        }
+        self.append_frame(ASSIGNMENT | payload.len() as u32, &payload)
+    }
+
+    fn append_frame(&mut self, count: u32, payload: &[u8]) -> Result<(), MidiError> {
+        let crc = compute_frame_crc(count, payload);
 
         // Never append behind a torn frame. Only the current writer's own
         // incomplete tail can be rolled back, never an earlier session.
@@ -137,9 +192,8 @@ impl MidiWalWriter {
         self.writer.write_all(&FRAME_MAGIC.to_le_bytes())?;
         self.writer.write_all(&count.to_le_bytes())?;
         self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&payload)?;
+        self.writer.write_all(payload)?;
         self.retry_offset = None;
-        self.events_written = self.events_written.saturating_add(events.len() as u64);
         Ok(())
     }
 
@@ -174,11 +228,12 @@ pub fn recover_wal_bytes(data: &[u8]) -> Result<WalRecoveryReport, MidiError> {
             reason: "WAL shorter than 24-byte header",
         });
     }
-    let session_started_unix_sec = parse_header(&data[..WAL_HEADER_SIZE])?;
+    let (version, session_started_unix_sec) = parse_header(&data[..WAL_HEADER_SIZE])?;
 
     let mut offset = WAL_HEADER_SIZE;
     let mut valid_frames = 0_usize;
     let mut events = Vec::new();
+    let mut assignments = Vec::new();
 
     while offset < data.len() {
         if data.len() - offset < FRAME_HEADER_SIZE {
@@ -191,8 +246,14 @@ pub fn recover_wal_bytes(data: &[u8]) -> Result<WalRecoveryReport, MidiError> {
         let count = read_u32_le(&data[offset + 4..offset + 8]);
         let expected_crc = read_u32_le(&data[offset + 8..offset + 12]);
 
-        let Some(payload_len) = (count as usize).checked_mul(EVENT_WIRE_SIZE) else {
-            break;
+        let assignment = version >= 2 && count & ASSIGNMENT != 0;
+        let payload_len = if assignment {
+            (count & !ASSIGNMENT) as usize
+        } else {
+            let Some(len) = (count as usize).checked_mul(EVENT_WIRE_SIZE) else {
+                break;
+            };
+            len
         };
         let payload_start = offset + FRAME_HEADER_SIZE;
         let Some(frame_end) = payload_start.checked_add(payload_len) else {
@@ -207,11 +268,20 @@ pub fn recover_wal_bytes(data: &[u8]) -> Result<WalRecoveryReport, MidiError> {
             break;
         }
 
-        events.reserve(count as usize);
-        for chunk in payload.chunks_exact(EVENT_WIRE_SIZE) {
-            events.push(decode_event_le(chunk));
+        if assignment {
+            let Some(parts) = decode_assignment(payload) else {
+                break;
+            };
+            assignments.push(WalAssignment {
+                event_index: events.len(),
+                parts,
+            });
+        } else {
+            events.reserve(count as usize);
+            for chunk in payload.chunks_exact(EVENT_WIRE_SIZE) {
+                events.push(decode_event_le(chunk));
+            }
         }
-
         valid_frames += 1;
         offset = frame_end;
     }
@@ -221,6 +291,7 @@ pub fn recover_wal_bytes(data: &[u8]) -> Result<WalRecoveryReport, MidiError> {
         session_started_unix_sec,
         valid_frames,
         events,
+        assignments,
         truncated_tail_bytes,
     })
 }
@@ -232,7 +303,7 @@ pub fn recover_wal_to_smf_960(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>,
     if report.events.is_empty() {
         return Ok(None);
     }
-    let smf = write_smf_960_from_events(&report.events, DEFAULT_TEMPO_US_PER_QUARTER)?;
+    let smf = crate::recording::recovered_smf(&report)?;
     Ok(Some(smf))
 }
 
@@ -247,7 +318,7 @@ fn write_header<W: Write>(writer: &mut W) -> Result<(), MidiError> {
     Ok(())
 }
 
-fn parse_header(buf: &[u8]) -> Result<u64, MidiError> {
+fn parse_header(buf: &[u8]) -> Result<(u32, u64), MidiError> {
     if buf.len() < WAL_HEADER_SIZE {
         return Err(MidiError::InvalidWalHeader {
             reason: "header too short",
@@ -259,12 +330,34 @@ fn parse_header(buf: &[u8]) -> Result<u64, MidiError> {
         });
     }
     let version = read_u32_le(&buf[8..12]);
-    if version != WAL_VERSION {
+    if version != 1 && version != WAL_VERSION {
         return Err(MidiError::InvalidWalHeader {
             reason: "unsupported WAL format version",
         });
     }
-    Ok(read_u64_le(&buf[16..24]))
+    Ok((version, read_u64_le(&buf[16..24])))
+}
+
+fn decode_assignment(payload: &[u8]) -> Option<Vec<(String, String)>> {
+    let (&count, mut rest) = payload.split_first()?;
+    if count > 16 {
+        return None;
+    }
+    let mut field = || {
+        let (length, data) = rest.split_at_checked(4)?;
+        let (bytes, tail) = data.split_at_checked(read_u32_le(length) as usize)?;
+        rest = tail;
+        Some(std::str::from_utf8(bytes).ok()?.to_owned())
+    };
+    let mut parts = Vec::with_capacity(count.into());
+    for _ in 0..count {
+        let id = field()?;
+        if id.trim().is_empty() || parts.iter().any(|(existing, _)| existing == &id) {
+            return None;
+        }
+        parts.push((id, field()?));
+    }
+    rest.is_empty().then_some(parts)
 }
 
 fn encode_event_le(ev: TimestampedMidiEvent, out: &mut Vec<u8>) {
@@ -327,6 +420,110 @@ mod tests {
     use msk_core::{CC_SUSTAIN, EVENT_FLAG_LIVE_INPUT};
 
     #[test]
+    fn assignment_round_trip_preserves_order_and_event_boundaries() -> Result<(), MidiError> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("parts.wal");
+        let mut writer = MidiWalWriter::create(&path)?;
+        let parts = vec![("弦".into(), "비올라".into()), ("2".into(), "Flöte".into())];
+        assert!(
+            writer
+                .append_assignment(&[(" ".into(), "A".into())])
+                .is_err()
+        );
+        assert!(
+            writer
+                .append_assignment(&[parts[0].clone(), parts[0].clone()])
+                .is_err()
+        );
+        writer.append_assignment(&parts)?;
+        writer.append_event(TimestampedMidiEvent::note_on(
+            1,
+            0,
+            60,
+            90,
+            0,
+            EVENT_FLAG_LIVE_INPUT,
+        ))?;
+        writer.append_assignment(&[])?;
+        assert_eq!(writer.events_written(), 1);
+        let report = recover_wal_file(path)?;
+        assert_eq!(
+            report.assignments,
+            [
+                WalAssignment {
+                    event_index: 0,
+                    parts
+                },
+                WalAssignment {
+                    event_index: 1,
+                    parts: vec![]
+                },
+            ]
+        );
+        assert_eq!(report.valid_frames, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_assignment_stops_recovery_before_later_events() -> Result<(), MidiError> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("damaged.wal");
+        let mut writer = MidiWalWriter::create(&path)?;
+        let on = TimestampedMidiEvent::note_on(1, 0, 60, 90, 0, EVENT_FLAG_LIVE_INPUT);
+        writer.append_event(on)?;
+        let start = writer.writer.stream_position()? as usize;
+        writer.append_assignment(&[("id".into(), "name".into())])?;
+        let end = writer.writer.stream_position()? as usize;
+        writer.append_event(on)?;
+        let mut bytes = std::fs::read(path)?;
+        for cut in start + 1..end {
+            let report = recover_wal_bytes(&bytes[..cut])?;
+            assert_eq!(report.events, [on]);
+            assert_eq!(report.truncated_tail_bytes, cut - start);
+        }
+        bytes[end - 1] ^= 1;
+        assert_eq!(
+            recover_wal_bytes(&bytes)?.truncated_tail_bytes,
+            bytes.len() - start
+        );
+        // Even a CRC-valid payload with malformed UTF-8 ends the safe prefix.
+        bytes[end - 1] = 0xff;
+        let crc = compute_frame_crc(
+            read_u32_le(&bytes[start + 4..]),
+            &bytes[start + FRAME_HEADER_SIZE..end],
+        );
+        bytes[start + 8..start + 12].copy_from_slice(&crc.to_le_bytes());
+        let report = recover_wal_bytes(&bytes)?;
+        assert!(report.assignments.is_empty());
+        assert_eq!(report.events, [on]);
+        assert_eq!(report.truncated_tail_bytes, bytes.len() - start);
+        Ok(())
+    }
+
+    #[test]
+    fn v1_remains_appendable_for_events() -> Result<(), MidiError> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("legacy.wal");
+        let mut header = [0; WAL_HEADER_SIZE];
+        header[..8].copy_from_slice(b"MSKWAL01");
+        header[8] = 1;
+        std::fs::write(&path, header)?;
+        let on = TimestampedMidiEvent::note_on(1, 0, 60, 90, 0, EVENT_FLAG_LIVE_INPUT);
+        let mut writer = MidiWalWriter::open_or_create(&path)?;
+        writer.append_event(on)?;
+        assert!(writer.append_assignment(&[]).is_err());
+        let report = recover_wal_file(&path)?;
+        assert!(report.assignments.is_empty());
+        assert_eq!(report.events, [on]);
+        let bytes = recover_wal_to_smf_960(&path)?
+            .ok_or_else(|| MidiError::SmfWrite("empty v1 export".into()))?;
+        let legacy = crate::load_smf_bytes(&bytes)?;
+        assert_eq!(legacy.format, crate::SmfFormat::Format0);
+        assert_eq!(legacy.events[0].event.bytes, on.bytes);
+        Ok(())
+    }
+
+    #[test]
     fn retry_after_torn_write_preserves_the_last_complete_frame() -> Result<(), MidiError> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("test.wal");
@@ -360,11 +557,25 @@ mod tests {
 
         let batch1 = [
             TimestampedMidiEvent::note_on(1_000, 0, 60, 90, 1, EVENT_FLAG_LIVE_INPUT),
-            TimestampedMidiEvent::control_change(2_000, 0, CC_SUSTAIN, 127, 1, EVENT_FLAG_LIVE_INPUT),
+            TimestampedMidiEvent::control_change(
+                2_000,
+                0,
+                CC_SUSTAIN,
+                127,
+                1,
+                EVENT_FLAG_LIVE_INPUT,
+            ),
         ];
         let batch2 = [
             TimestampedMidiEvent::note_off(500_000, 0, 60, 40, 1, EVENT_FLAG_LIVE_INPUT),
-            TimestampedMidiEvent::control_change(600_000, 0, CC_SUSTAIN, 0, 1, EVENT_FLAG_LIVE_INPUT),
+            TimestampedMidiEvent::control_change(
+                600_000,
+                0,
+                CC_SUSTAIN,
+                0,
+                1,
+                EVENT_FLAG_LIVE_INPUT,
+            ),
         ];
 
         {

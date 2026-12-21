@@ -24,6 +24,7 @@ use std::sync::{
     mpsc,
 };
 use std::time::{Duration, Instant};
+pub(crate) use tracks::recovered_smf;
 use tracks::{Assignment, TrackHistory};
 
 /// Prior session offered to the user. Cloning shares the recovered events.
@@ -132,7 +133,7 @@ impl RecordingWorker {
         let (updates, events) = async_channel::unbounded();
         let (finish, done) = async_channel::bounded(1);
         let count = Arc::new(AtomicUsize::new(0));
-        let exporter = Exporter::start(recordings.clone(), updates.clone())?;
+        let exporter = Exporter::start(recordings, updates.clone())?;
         let pending = Arc::new(AtomicUsize::new(0));
         let worker_pending = pending.clone();
         let worker_count = count.clone();
@@ -141,7 +142,7 @@ impl RecordingWorker {
             .spawn(move || {
                 let dir = recovery
                     .or_else(|| dirs::data_local_dir().map(|p| p.join("midiseokey/recovery")));
-                let mut worker = Recorder::new(dir, recordings, updates, worker_count, exporter);
+                let mut worker = Recorder::new(dir, updates, worker_count, exporter);
                 worker.run(rx, &worker_pending);
                 drop(worker);
                 let _ = finish.try_send(());
@@ -304,7 +305,7 @@ impl RecordingWorker {
 
 struct Recorder {
     recovery: Option<PathBuf>,
-    recordings: PathBuf,
+    recovering: Option<mpsc::Receiver<Result<RecordingUpdate, MidiError>>>,
     updates: Sender<RecordingUpdate>,
     count: Arc<AtomicUsize>,
     channels: u16,
@@ -321,14 +322,13 @@ struct Recorder {
 impl Recorder {
     fn new(
         recovery: Option<PathBuf>,
-        recordings: PathBuf,
         updates: Sender<RecordingUpdate>,
         count: Arc<AtomicUsize>,
         exporter: Exporter,
     ) -> Self {
         Self {
             recovery,
-            recordings,
+            recovering: None,
             updates,
             count,
             channels: u16::MAX,
@@ -384,6 +384,10 @@ impl Recorder {
                 next = Instant::now() + Duration::from_secs(1);
             }
             let mut wait = next.saturating_duration_since(Instant::now());
+            if self.recovering.is_some() {
+                self.poll_recovery();
+                wait = wait.min(Duration::from_millis(4));
+            }
             if self.sources.iter().any(Option::is_some) {
                 let published = self.boundary();
                 if pending.load(Ordering::SeqCst) == 0 {
@@ -536,7 +540,10 @@ impl Recorder {
             }
             Command::Pc(event) => self.capture(event),
             Command::Channels(mask, now, assignment) => {
-                let disabled = self.channels & !mask;
+                let disabled = (self.channels & !mask)
+                    | assignment
+                        .as_ref()
+                        .map_or(0, |next| self.tracks.changed_channels(next));
                 self.channels = mask;
                 if disabled != 0 {
                     for slot in 0..INPUTS {
@@ -551,7 +558,8 @@ impl Recorder {
                     }
                 }
                 if let Some(assignment) = assignment {
-                    self.tracks.apply(assignment, now, &self.retrospective);
+                    self.journal.set_assignment(assignment.parts.clone());
+                    self.tracks.apply(assignment, &self.retrospective);
                 }
             }
             Command::Start(origin) => {
@@ -568,11 +576,6 @@ impl Recorder {
             Command::Shutdown(_) => {}
         }
         Ok(())
-    }
-
-    fn export(&self, prefix: &str, events: &[TimestampedMidiEvent]) -> Result<PathBuf, MidiError> {
-        let bytes = write_smf_960_from_events(events, DEFAULT_TEMPO_US_PER_QUARTER)?;
-        Ok(session::save(&self.recordings, prefix, &bytes)?)
     }
 
     fn stop(&mut self, now: Option<u64>) -> Result<(), MidiError> {
@@ -594,21 +597,57 @@ impl Recorder {
         let Some(candidate) = self.candidates.last().filter(|c| c.path == path) else {
             return Ok(());
         };
-        if export {
-            let saved = self.export("recovered", &candidate.report.events)?;
-            self.notify(RecordingUpdate::Saved(saved));
+        if self.recovering.is_some() {
+            return Ok(());
         }
-        fs::remove_file(path)?;
-        self.candidates.pop();
-        self.announce_candidate();
-        if !export {
+        if export {
+            self.recovering = Some(
+                self.exporter
+                    .as_ref()
+                    .ok_or(MidiError::RecorderOffline)?
+                    .recover(candidate.report.clone())?,
+            );
+        } else {
+            self.remove_candidate()?;
             self.status("Recovery discarded");
         }
         Ok(())
     }
 
+    fn remove_candidate(&mut self) -> Result<(), MidiError> {
+        if let Some(candidate) = self.candidates.last() {
+            fs::remove_file(&candidate.path)?;
+            self.candidates.pop();
+            self.announce_candidate();
+        }
+        Ok(())
+    }
+
+    fn poll_recovery(&mut self) {
+        let Some(rx) = &self.recovering else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(MidiError::RecorderOffline),
+        };
+        self.recovering = None;
+        match result {
+            Ok(saved) => {
+                self.notify(saved);
+                if let Err(err) = self.remove_candidate() {
+                    self.status(format!(
+                        "Recovered MIDI saved, could not remove WAL ({err})"
+                    ));
+                }
+            }
+            Err(err) => self.status(format!("MIDI recovery failed ({err})")),
+        }
+    }
+
     fn finish_exports(&mut self) -> bool {
-        self.exporter.take().is_some_and(Exporter::finish)
+        let saved = self.exporter.take().is_some_and(Exporter::finish);
+        self.poll_recovery();
+        saved
     }
 
     fn finish(&mut self, now: u64) -> Result<(), MidiError> {

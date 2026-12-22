@@ -191,19 +191,20 @@ Turn the open MIDI file into an audio file, or into a finished video on macOS, w
    - **MOV** is a video with uncompressed 24-bit sound, for YouTube and editing.
    - **MP4** is a video with AAC sound, for social media.
    - Videos are 1080p or 4K at 60 fps.
-4. Choose a speed. **Fast** finishes sooner. **Real time** takes as long as the song and is safer for instruments that stream large sample libraries. It is preselected when the shared sound uses plug-ins.
+4. Choose a speed. **Fast** finishes sooner. **Real time** takes as long as the song and is safer for instruments that stream large sample libraries. It is preselected when the shared sound uses plug-ins. With **Real time** you can turn on **Listen** to hear the export.
 5. Click **Export WAV…**, **Export MOV…** or **Export MP4…** and choose where to save.
 
 The file holds the whole song at 1×, with your touch response. Practice speed, the A–B loop, hidden parts and volume faders for live parts do not change it. Plug-in delay is removed from the start. The file continues until the last sound dies away, for at most 15 seconds after the song, and ends with a half-second fade.
 
 - **What a video shows.** The keyboard and the notes look as chosen in **Display**, with the colors and shapes of each part. Hidden parts stay hidden, although you hear them. With a **Transparent** background the video is dark. It lasts until the last note has left the screen and the last sound has died away.
 - **How long a video takes.** On an Apple M2, 1080p takes about a third of the song’s length and 4K about as long as the song. At 1080p, a minute of video is about 190 MB. At 4K it is about 520 MB.
-- **While it runs.** You can keep playing and recording MIDI. You hear Grand Piano without effects, and the sound cannot be changed. **Cancel** stops the export and removes the unfinished file. An existing file is replaced only when the new one is complete.
+- **While it runs.** The app shows the progress and roughly how long it takes. You can keep playing and recording MIDI. You hear Grand Piano without effects, and the sound cannot be changed. **Listen** can be switched at any time in **Real time** and never changes the file. A Mac does not fall asleep by itself, but closing the lid still puts it to sleep. **Cancel** stops the export and removes the unfinished file. An existing file is replaced only when the new one is complete.
 - **Before it starts.** Stop WAV recording and disable Master in **Broadcast**. Both need the same instruments. A playing song is paused.
 - **Parts with their own instrument.** Those instruments are for live playing. The song uses the instrument and effects in **Sound**, as it does in playback.
 - **Warnings.** The app tells you if the file clips at 0 dBFS or a plug-in changed its delay during the export. If notes are missing with **Fast**, try **Real time**.
+- **If it fails.** The app tells you why, for example that the disk is full. **Try again** makes the same file once more while the song is still open.
 
-If the app crashes during an export, an unfinished file with `.part` in its name may stay in the chosen folder. You can delete it.
+If the app crashes during an export, the next launch removes the unfinished file and shows **Export failed** below the song title. If the file was on a drive that is not connected, it is removed at a later launch. The app remembers the kind of file, the video size and **Listen**.
 
 ### CLI Modes & Verification
 

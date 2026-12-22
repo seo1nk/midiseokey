@@ -257,7 +257,10 @@ fn reason(writer: &AVAssetWriter) -> UiError {
     unsafe { writer.error() }.map_or_else(
         || failed("write the video"),
         |error| {
-            let text = error.localizedDescription().to_string();
+            let mut text = error.localizedDescription().to_string();
+            if !text.ends_with(['.', '。']) {
+                text.push('.');
+            }
             let why = error.localizedFailureReason();
             UiError::Video(why.map_or(text.clone(), |why| format!("{text} {why}")))
         },

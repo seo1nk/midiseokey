@@ -4,7 +4,11 @@
 use crate::{
     AudioError, PreparedSmfPlayback, RtVelocityCurve, SampleAccurateScheduler, SlotArena,
     engine::BLOCK_EVENT_SCRATCH_CAPACITY,
-    recording::{WavFormat, wav::WavFile},
+    monitor::Speaker,
+    recording::{
+        WavFormat,
+        wav::{UNFINISHED, WavFile},
+    },
 };
 use msk_core::VelocityCurve;
 use msk_plugin::MAX_PLUGIN_BLOCK_FRAMES;
@@ -32,6 +36,8 @@ const REPORT: Duration = Duration::from_millis(100);
 pub struct ExportRequest {
     /// The finished file. An existing one is replaced only on success.
     pub path: PathBuf,
+    /// Its name until then, from [`unfinished_export`].
+    pub unfinished: PathBuf,
     /// What kind of file.
     pub output: ExportOutput,
     /// The song, always rendered in full and at its own tempo.
@@ -41,6 +47,20 @@ pub struct ExportRequest {
     /// Render no faster than the song lasts. Instruments that stream samples
     /// from a disk may drop notes otherwise.
     pub real_time: bool,
+    /// Let the player hear it meanwhile. Needs [`Self::real_time`].
+    pub listen: bool,
+}
+
+/// A name beside `path` that no other export uses. If the app crashes, files
+/// that begin with it are all that is left.
+#[must_use]
+pub fn unfinished_export(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let kind = path.extension().unwrap_or_default().to_string_lossy();
+    let id = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    path.with_file_name(format!("{stem}_{id}.{}.part", kind.to_lowercase()))
 }
 
 /// What becomes of the sound.
@@ -63,8 +83,12 @@ pub type OpenWriter =
 pub trait ExportWriter {
     /// The next samples. May wait, since nobody listens to this sound.
     fn write(&mut self, left: &[f32], right: &[f32]) -> io::Result<()>;
-    /// Completes the file.
-    fn finish(self: Box<Self>) -> io::Result<Written>;
+    /// Share of the file that is done, 0..1, if it lags behind the sound.
+    fn progress(&self) -> Option<f32> {
+        None
+    }
+    /// Completes the file. If that takes a while, tells the share done.
+    fn finish(self: Box<Self>, tell: &mut dyn FnMut(f32)) -> io::Result<Written>;
 }
 
 /// What a writer did to the sound.
@@ -82,16 +106,16 @@ struct WavWriter {
 }
 
 impl WavWriter {
-    fn create(path: &Path, format: WavFormat, rate: u32) -> io::Result<Self> {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let id = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let file = WavFile::create(dir, &format!("{stem}_{id}"), format, rate)?;
+    fn create(request: &ExportRequest, format: WavFormat, rate: u32) -> io::Result<Self> {
+        let part = &request.unfinished;
+        let name = part.file_name().and_then(|name| name.to_str());
+        let name = name
+            .and_then(|name| name.strip_suffix(UNFINISHED))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = part.parent().unwrap_or(Path::new("."));
         Ok(Self {
-            file: Some(file),
-            path: path.into(),
+            file: Some(WavFile::create(dir, name, format, rate)?),
+            path: request.path.clone(),
         })
     }
 }
@@ -103,7 +127,7 @@ impl ExportWriter for WavWriter {
             .map_or(Ok(()), |file| file.write(left, right))
     }
 
-    fn finish(mut self: Box<Self>) -> io::Result<Written> {
+    fn finish(mut self: Box<Self>, _: &mut dyn FnMut(f32)) -> io::Result<Written> {
         let Some(file) = self.file.take() else {
             return Ok(Written::default());
         };
@@ -127,7 +151,7 @@ impl Drop for WavWriter {
 /// News from a running export. Exactly one of the others follows the progress.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExportUpdate {
-    /// Share of the song that is done, 0..1.
+    /// Share that is done, 0..1. At 1 the last sound may still ring.
     Progress(f32),
     /// The file is complete.
     Finished(ExportResult),
@@ -157,12 +181,20 @@ pub struct ExportResult {
 }
 
 /// A running export. Dropping it cancels.
-pub struct Export(Arc<AtomicBool>);
+pub struct Export {
+    cancel: Arc<AtomicBool>,
+    listen: Arc<AtomicBool>,
+}
 
 impl Export {
     /// Stops soon and removes the unfinished file.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Starts or stops letting the player hear it. See [`ExportRequest::listen`].
+    pub fn listen(&self, on: bool) {
+        self.listen.store(on, Ordering::Release);
     }
 }
 
@@ -198,6 +230,7 @@ impl Drop for Report {
 pub struct ExportJob {
     request: ExportRequest,
     cancel: Arc<AtomicBool>,
+    listen: Arc<AtomicBool>,
     report: Report,
 }
 
@@ -219,26 +252,33 @@ impl ExportJob {
             return Err(AudioError::Stream("The file has no name".into()));
         }
         let cancel = Arc::<AtomicBool>::default();
+        let listen = Arc::new(AtomicBool::new(request.listen));
         let job = Self {
             request,
             cancel: cancel.clone(),
+            listen: listen.clone(),
             report: Report {
                 tell: Box::new(report),
                 ended: false,
             },
         };
-        Ok((Box::new(job), Export(cancel)))
+        Ok((Box::new(job), Export { cancel, listen }))
     }
 
     /// `alive` tells whether anyone still waits for the instrument, and is
     /// called for every block.
-    pub(crate) fn run(mut self, arena: &mut SlotArena, alive: impl FnMut() -> bool) -> Ending {
+    pub(crate) fn run(
+        mut self,
+        arena: &mut SlotArena,
+        speaker: &mut Speaker,
+        alive: impl FnMut() -> bool,
+    ) -> Ending {
         // The shortcut for playing live has no place in a finished file.
         let bypass = arena.pdc_status().live_bypass_active;
         arena.set_live_bypass_high_pdc(false);
         arena.refresh_latencies();
         arena.reset_all();
-        let ending = match self.render(arena, alive) {
+        let ending = match self.render(arena, speaker, alive) {
             Ok(Some(result)) => ExportUpdate::Finished(result),
             Ok(None) => ExportUpdate::Cancelled,
             Err(_) if self.cancel.load(Ordering::Acquire) => ExportUpdate::Cancelled,
@@ -252,6 +292,7 @@ impl ExportJob {
     fn render(
         &mut self,
         arena: &mut SlotArena,
+        speaker: &mut Speaker,
         alive: impl FnMut() -> bool,
     ) -> io::Result<Option<ExportResult>> {
         let rate = arena.sample_rate();
@@ -260,15 +301,17 @@ impl ExportJob {
             ExportOutput::Wav(WavFormat::default()),
         );
         let mut writer: Box<dyn ExportWriter> = match output {
-            ExportOutput::Wav(format) => {
-                Box::new(WavWriter::create(&self.request.path, format, rate)?)
-            }
+            ExportOutput::Wav(format) => Box::new(WavWriter::create(&self.request, format, rate)?),
             ExportOutput::Writer(open) => open(rate, self.cancel.clone())?,
         };
-        let Some(mut result) = self.render_into(&mut *writer, arena, alive)? else {
+        let rendered = self.render_into(&mut *writer, arena, speaker, alive);
+        speaker.stop();
+        let Some(mut result) = rendered? else {
             return Ok(None);
         };
-        let written = writer.finish()?;
+        let written = writer.finish(&mut |share| {
+            (self.report.tell)(ExportUpdate::Progress(share.clamp(0., 1.)));
+        })?;
         let silence = Duration::from_secs_f64(written.silence as f64 / f64::from(rate));
         result.clipped = written.clipped;
         result.length += silence;
@@ -280,6 +323,7 @@ impl ExportJob {
         &mut self,
         file: &mut dyn ExportWriter,
         arena: &mut SlotArena,
+        speaker: &mut Speaker,
         mut alive: impl FnMut() -> bool,
     ) -> io::Result<Option<ExportResult>> {
         let rate = arena.sample_rate();
@@ -303,6 +347,9 @@ impl ExportJob {
         let mut frame = 0u64;
         let start = Instant::now();
         let mut reported = start;
+        if self.request.real_time && self.listen.load(Ordering::Acquire) {
+            speaker.begin();
+        }
         while !ending.done() {
             if self.cancel.load(Ordering::Acquire) || !alive() {
                 return Ok(None);
@@ -315,13 +362,23 @@ impl ExportJob {
             arena.process_subblock(&mut left, &mut right, &events, &transport);
             // What comes out first is older than the song.
             let skip = latency.saturating_sub(frame).min(left.len() as u64) as usize;
-            ending.push(&left[skip..], &right[skip..], file)?;
+            // Heard exactly as written, faded end included.
+            let listen = self.request.real_time && self.listen.load(Ordering::Acquire);
+            ending.push(&left[skip..], &right[skip..], |left, right| {
+                if listen {
+                    speaker.play(left, right);
+                } else {
+                    speaker.stop();
+                }
+                file.write(left, right)
+            })?;
             frame += left.len() as u64;
 
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();
-                let share = ending.frames as f32 / end.max(1) as f32;
-                (self.report.tell)(ExportUpdate::Progress(share.min(1.)));
+                let sound = ending.frames as f32 / end.max(1) as f32;
+                let share = file.progress().unwrap_or(sound);
+                (self.report.tell)(ExportUpdate::Progress(share.clamp(0., 1.)));
             }
             if self.request.real_time {
                 thread::sleep(seconds(frame).saturating_sub(start.elapsed()));
@@ -399,7 +456,12 @@ impl Tail {
         self.done
     }
 
-    fn push(&mut self, left: &[f32], right: &[f32], file: &mut dyn ExportWriter) -> io::Result<()> {
+    fn push(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        mut write: impl FnMut(&[f32], &[f32]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut out = ([0.; MAX_PLUGIN_BLOCK_FRAMES], [0.; MAX_PLUGIN_BLOCK_FRAMES]);
         let mut ready = 0;
         for (&l, &r) in left.iter().zip(right) {
@@ -424,7 +486,7 @@ impl Tail {
                 break;
             }
         }
-        file.write(&out.0[..ready], &out.1[..ready])?;
+        write(&out.0[..ready], &out.1[..ready])?;
         if self.done {
             let length = self.held.len() as f32;
             let (left, right): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
@@ -435,7 +497,7 @@ impl Tail {
                     (l * gain, r * gain)
                 })
                 .unzip();
-            file.write(&left, &right)?;
+            write(&left, &right)?;
         }
         Ok(())
     }

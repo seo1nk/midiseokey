@@ -2,15 +2,21 @@
 //! worker for that time, as in Low latency, so the player keeps a piano.
 use super::*;
 use crate::VideoSize;
-use msk_audio::{Export, ExportOutput, ExportRequest, ExportResult, ExportUpdate, WavFormat};
+use crate::export_preferences::ExportSettings;
+use crate::export_remains::{self, Remains};
+use msk_audio::{
+    Export, ExportOutput, ExportRequest, ExportResult, ExportUpdate, WavFormat, unfinished_export,
+};
+use msk_midi::LoadedSmf;
 use std::path::Path;
+use std::sync::Weak;
 use std::time::Instant;
 
 /// A callback that never comes must not leave the export waiting forever.
 const HANDOFF: Duration = Duration::from_secs(5);
 
 /// Kinds of file. Video needs an encoder that only macOS has so far.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ExportKind {
     #[default]
     Wav,
@@ -39,16 +45,63 @@ impl ExportKind {
 
 #[derive(Default)]
 pub(super) struct Exports {
-    kind: ExportKind,
-    video_size: VideoSize,
+    settings: ExportSettings,
     running: Option<Running>,
     outcome: Option<Outcome>,
+    /// The outcome is bad news that the player has not seen yet.
+    unseen: bool,
+    /// What to do again after a failure.
+    failed: Option<Attempt>,
     /// Chosen by the player. Without a choice plug-ins get real time.
     real_time: Option<bool>,
 }
 
+impl Exports {
+    pub fn load() -> Self {
+        Self {
+            settings: ExportSettings::load(),
+            ..Self::default()
+        }
+    }
+
+    /// Removes what a crashed export left behind, and tells the player.
+    pub fn clean_up(cx: &mut Context<AppController>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let lost = cx.background_spawn(async { export_remains::clean_up() });
+            let Some(outcome) = interrupted(&lost.await) else {
+                return;
+            };
+            let _ = this.update(cx, |controller, cx| {
+                let exports = &mut controller.exports;
+                if exports.running.is_none() && exports.outcome.is_none() {
+                    controller.status_message = outcome.text.clone();
+                    exports.outcome = Some(outcome);
+                    exports.unseen = true;
+                    cx.notify();
+                }
+            });
+        })
+    }
+}
+
+/// A file that the player asked for, and of which song.
+#[derive(Clone)]
+struct Attempt {
+    path: PathBuf,
+    kind: ExportKind,
+    video_size: VideoSize,
+    song: Weak<LoadedSmf>,
+}
+
 struct Running {
     progress: f32,
+    started: Instant,
+    real_time: bool,
+    attempt: Attempt,
+    cancelled: bool,
+    /// Forgotten once the export has ended in any way but a crash.
+    _remains: Option<Remains>,
+    _awake: AppNapGuard,
     /// Dropping it cancels. None until the instrument has moved.
     export: Option<Export>,
     /// The player heard the instrument before and will again.
@@ -63,6 +116,35 @@ pub(crate) struct Outcome {
     pub path: Option<PathBuf>,
     pub text: String,
     pub warning: bool,
+}
+
+fn interrupted(lost: &[PathBuf]) -> Option<Outcome> {
+    let name = lost.first()?.file_name()?.to_string_lossy();
+    let more = match lost.len() - 1 {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(Outcome {
+        path: None,
+        text: format!(
+            "The app closed while exporting {name}{more}. The unfinished file was removed. Open \
+             the song and export it again."
+        ),
+        warning: true,
+    })
+}
+
+/// Rough on purpose. Nothing is said before the pace is known.
+fn time_left(elapsed: Duration, share: f32) -> Option<String> {
+    if elapsed < Duration::from_secs(2) || !(0.01..1.).contains(&share) {
+        return None;
+    }
+    let left = elapsed.as_secs_f32() / share * (1. - share);
+    Some(match left.ceil() as u64 {
+        0..=10 => "a few seconds left".into(),
+        left @ 11..=90 => format!("about {} s left", left.div_ceil(10) * 10),
+        left => format!("about {} min left", left.div_ceil(60)),
+    })
 }
 
 fn seconds(time: Duration) -> String {
@@ -139,22 +221,44 @@ impl AppController {
         self.exports.outcome.as_ref()
     }
 
-    pub(crate) fn export_kind(&self) -> ExportKind {
-        self.exports.kind
+    /// How long the running export may still take.
+    pub(crate) fn export_time_left(&self) -> Option<String> {
+        let running = self.exports.running.as_ref()?;
+        time_left(running.started.elapsed(), running.progress)
     }
 
-    pub(crate) fn set_export_kind(&mut self, kind: ExportKind, cx: &mut Context<Self>) {
-        self.exports.kind = kind;
+    /// Bad news about an export that the player has not looked at.
+    pub(crate) fn export_unseen(&self) -> bool {
+        self.exports.unseen
+    }
+
+    pub(crate) fn see_export(&mut self) {
+        self.exports.unseen = false;
+    }
+
+    pub(crate) fn export_settings(&self) -> ExportSettings {
+        self.exports.settings
+    }
+
+    pub(crate) fn set_export_settings(&mut self, new: ExportSettings, cx: &mut Context<Self>) {
+        self.exports.settings = new;
+        if let Some(export) = self
+            .exports
+            .running
+            .as_ref()
+            .and_then(|r| r.export.as_ref())
+        {
+            export.listen(new.listen);
+        }
+        if let Err(err) = new.save() {
+            self.status_message = format!("The export settings were not saved. {err}");
+        }
         cx.notify();
     }
 
-    pub(crate) fn export_video_size(&self) -> VideoSize {
-        self.exports.video_size
-    }
-
-    pub(crate) fn set_export_video_size(&mut self, size: VideoSize, cx: &mut Context<Self>) {
-        self.exports.video_size = size;
-        cx.notify();
+    /// Whether the running export can be heard.
+    pub(crate) fn export_can_be_heard(&self) -> bool {
+        self.exports.running.as_ref().is_some_and(|r| r.real_time)
     }
 
     pub(crate) fn export_in_real_time(&self) -> bool {
@@ -210,7 +314,7 @@ impl AppController {
     }
 
     pub(crate) fn start_export(&mut self, mut path: PathBuf, cx: &mut Context<Self>) {
-        let kind = self.exports.kind;
+        let kind = self.exports.settings.kind;
         let mut problem = self.export_locked().err();
         if problem.is_none() {
             problem = self.export_problem().map(str::to_owned);
@@ -226,6 +330,10 @@ impl AppController {
         if problem.is_none() {
             problem = self.begin_export(path, cx).err();
         }
+        self.show_export_start(problem, cx);
+    }
+
+    fn show_export_start(&mut self, problem: Option<String>, cx: &mut Context<Self>) {
         if let Some(problem) = problem {
             self.exports.outcome = Some(Outcome {
                 path: None,
@@ -240,13 +348,27 @@ impl AppController {
 
     fn begin_export(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
         let song = self.song.as_ref().ok_or("Open a MIDI file first.")?;
-        let kind = self.exports.kind;
+        let ExportSettings {
+            kind,
+            video_size,
+            listen,
+        } = self.exports.settings;
+        let attempt = Attempt {
+            path: path.clone(),
+            kind,
+            video_size,
+            song: Arc::downgrade(&song.playback.smf),
+        };
+        let real_time = self.export_in_real_time();
+        let unfinished = unfinished_export(&path);
         let request = ExportRequest {
-            output: self.export_output(song, &path),
+            output: self.export_output(song, &path, &unfinished),
             path,
+            unfinished,
             song: song.playback.clone(),
             velocity: VelocityCurve::from_preset(self.audio_curve_preset),
-            real_time: self.export_in_real_time(),
+            real_time,
+            listen,
         };
         let playing = self.playing_requested();
         let direct = !self.engine_monitor().is_some_and(|s| s.split);
@@ -261,6 +383,7 @@ impl AppController {
                 .set_split_monitor(true, volume)
                 .map_err(|err| err.to_string())?;
         }
+        let remains = Remains::expect(&request.path, &request.unfinished);
         let task = cx.spawn(async move |this, cx| {
             let (tx, updates) = async_channel::unbounded();
             let ending = match Self::hand_over(&this, request, tx, cx).await {
@@ -283,8 +406,16 @@ impl AppController {
             let _ = this.update(cx, |controller, cx| controller.end_export(ending, cx));
         });
         self.exports.outcome = None;
+        self.exports.unseen = false;
+        self.exports.failed = None;
         self.exports.running = Some(Running {
             progress: 0.,
+            started: Instant::now(),
+            real_time,
+            attempt,
+            cancelled: false,
+            _remains: remains,
+            _awake: AppNapGuard::keep_awake("midiseokey export"),
             export: None,
             direct,
             _task: task,
@@ -294,18 +425,26 @@ impl AppController {
         Ok(())
     }
 
-    fn export_output(&self, song: &IndexedSong, path: &Path) -> ExportOutput {
-        match self.exports.kind {
+    fn export_output(&self, song: &IndexedSong, path: &Path, unfinished: &Path) -> ExportOutput {
+        // Only a video needs them. The engine writes WAV files itself.
+        let _ = (song, path, unfinished);
+        match self.exports.settings.kind {
             ExportKind::Wav => ExportOutput::Wav(self.recording_settings().format),
             // Later changes to the display do not reach the video.
             #[cfg(target_os = "macos")]
             ExportKind::Movie(format) => {
-                let (song, path) = (song.clone(), path.to_owned());
+                let song = song.clone();
+                let file = crate::movie::MovieFile {
+                    path: path.into(),
+                    unfinished: unfinished.into(),
+                    format,
+                    real_time: self.export_in_real_time(),
+                };
                 let config = self.visualizer_config.clone();
-                let size = self.exports.video_size;
+                let size = self.exports.settings.video_size;
                 ExportOutput::Writer(Box::new(move |rate, cancel| {
                     let video = Video::new(song, config, size, rate);
-                    let movie = crate::movie::Movie::open(video, path, format, rate, cancel)?;
+                    let movie = crate::movie::Movie::open(video, file, rate, cancel)?;
                     Ok(Box::new(movie))
                 }))
             }
@@ -360,7 +499,17 @@ impl AppController {
         let Some(running) = self.exports.running.take() else {
             return;
         };
+        let ending = match ending {
+            ExportUpdate::Cancelled if !running.cancelled => {
+                ExportUpdate::Failed("The audio output was closed.".into())
+            }
+            ending => ending,
+        };
+        if matches!(ending, ExportUpdate::Failed(_)) {
+            self.exports.failed = Some(running.attempt);
+        }
         let outcome = outcome(ending);
+        self.exports.unseen = outcome.warning;
         self.status_message = outcome.text.clone();
         self.exports.outcome = Some(outcome);
         if running.direct {
@@ -373,13 +522,39 @@ impl AppController {
         cx.notify();
     }
 
+    /// Whether the last export failed and its song is still open.
+    pub(crate) fn can_retry_export(&self) -> bool {
+        let song = self.song.as_ref().map(|song| &song.playback.smf);
+        let failed = self.exports.failed.as_ref();
+        failed
+            .and_then(|failed| failed.song.upgrade())
+            .zip(song)
+            .is_some_and(|(failed, song)| Arc::ptr_eq(&failed, song))
+    }
+
+    /// The same file once more. The player has already agreed to its name.
+    pub(crate) fn retry_export(&mut self, cx: &mut Context<Self>) {
+        let failed = self.exports.failed.clone();
+        let Some(failed) = failed.filter(|_| self.can_retry_export()) else {
+            return;
+        };
+        let (kind, video_size) = (failed.kind, failed.video_size);
+        self.set_export_settings(
+            ExportSettings {
+                kind,
+                video_size,
+                ..self.exports.settings
+            },
+            cx,
+        );
+        self.start_export(failed.path, cx);
+    }
+
     pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
-        if let Some(export) = self
-            .exports
-            .running
-            .as_ref()
-            .and_then(|r| r.export.as_ref())
+        if let Some(running) = &mut self.exports.running
+            && let Some(export) = &running.export
         {
+            running.cancelled = true;
             export.cancel();
             self.status_message = "Cancelling the export…".into();
             cx.notify();
@@ -389,16 +564,17 @@ impl AppController {
     /// Folder and name to suggest, beside the song if it has a file.
     pub(crate) fn export_target(&self) -> (PathBuf, String) {
         if let Some(song) = self.song_file() {
-            let path = song.with_extension(self.exports.kind.extension());
+            let path = song.with_extension(self.exports.settings.kind.extension());
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let dir = path.parent().unwrap_or(Path::new("."));
             return (dir.to_owned(), name.into_owned());
         }
         let dir = dirs::document_dir().or_else(dirs::home_dir);
         let name = self.loaded_smf_name.trim_start_matches("Demo: ");
+        let kind = self.exports.settings.kind;
         (
             dir.unwrap_or_default(),
-            format!("{name}.{}", self.exports.kind.extension()),
+            format!("{name}.{}", kind.extension()),
         )
     }
 
@@ -446,5 +622,26 @@ mod tests {
         assert!(!cancelled.warning && cancelled.path.is_none());
         let failed = outcome(ExportUpdate::Failed("disk full".into()));
         assert!(failed.warning && failed.text.contains("disk full"));
+    }
+
+    #[test]
+    fn the_time_left_is_rough_and_silent_until_the_pace_is_known() {
+        let left = |elapsed, share| time_left(Duration::from_secs(elapsed), share);
+        assert_eq!(left(1, 0.5), None);
+        assert_eq!(left(30, 0.), None);
+        // The last sound rings, or the file is being completed.
+        assert_eq!(left(30, 1.), None);
+        assert_eq!(left(30, 0.9).as_deref(), Some("a few seconds left"));
+        assert_eq!(left(30, 0.5).as_deref(), Some("about 30 s left"));
+        assert_eq!(left(60, 0.25).as_deref(), Some("about 3 min left"));
+    }
+
+    #[test]
+    fn an_interrupted_export_is_named() {
+        assert_eq!(interrupted(&[]), None);
+        let one = interrupted(&["/songs/夜想曲.mov".into()]);
+        assert!(one.is_some_and(|o| o.warning && o.text.contains("exporting 夜想曲.mov. ")));
+        let two = interrupted(&["a.mov".into(), "b.wav".into()]);
+        assert!(two.is_some_and(|o| o.text.contains("a.mov and 1 more")));
     }
 }

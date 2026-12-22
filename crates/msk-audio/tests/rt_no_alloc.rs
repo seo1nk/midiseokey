@@ -423,3 +423,45 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
     assert_eq!(handle.collect_garbage(), 4);
     Ok(())
 }
+
+#[test]
+fn listening_to_an_export_does_not_allocate_on_callback() -> Result<(), Box<dyn std::error::Error>> {
+    use msk_audio::{ExportOutput, ExportRequest, PreparedSmfPlayback, WavFormat};
+    use std::time::{Duration, Instant};
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig::default())?;
+    let (mut l, mut r) = ([0.; 512], [0.; 512]);
+    handle.set_split_monitor(true, 0.9)?;
+    kernel.process_stereo(&mut l, &mut r, 0);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("song.wav");
+    let export = handle.export(
+        ExportRequest {
+            unfinished: msk_audio::unfinished_export(&path),
+            path,
+            output: ExportOutput::Wav(WavFormat::Pcm24),
+            song: PreparedSmfPlayback::from_smf(Arc::new(generate_expressive_piano_demo()?)),
+            velocity: VelocityCurve::from_preset(VelocityCurvePreset::Linear),
+            real_time: true,
+            listen: true,
+        },
+        |_| {},
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut loud = 0;
+    let mut quiet = 0;
+    while loud == 0 || quiet < 5 {
+        assert!(Instant::now() < deadline, "{loud} {quiet}");
+        assert_no_rt_alloc("mix the export into the output", || {
+            kernel.process_stereo(&mut l, &mut r, 0);
+        });
+        if l.iter().any(|s| *s != 0.) {
+            loud += 1;
+            export.listen(false);
+        } else if loud > 0 {
+            quiet += 1;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(export);
+    Ok(())
+}

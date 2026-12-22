@@ -40,7 +40,7 @@ pub use engine::{
 pub use error::AudioError;
 pub use export::{
     Export, ExportOutput, ExportRequest, ExportResult, ExportUpdate, ExportWriter, OpenWriter,
-    Written,
+    Written, unfinished_export,
 };
 pub use latency::{
     HardwareLatencyInfo, OutputDeviceCandidate, OutputDeviceLatency, query_default_output_latency,
@@ -49,7 +49,7 @@ pub use latency::{
 pub use monitor::{MasterBlock, MasterOutput, MonitorStatus};
 pub use output::{AudioOutputDeviceInfo, OutputMode, OutputSettings, list_output_devices};
 pub use recording::{
-    MasterRecorder, WavFormat, WavRequest, WavResult, WavUpdate, pcm24, recover_wav,
+    MasterRecorder, WavFormat, WavRequest, WavResult, WavUpdate, open_exclusive, pcm24, recover_wav,
     unfinished_wavs,
 };
 pub use scheduler::{

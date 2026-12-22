@@ -12,17 +12,18 @@ mod writer;
 use crate::controller::Video;
 use crate::error::UiError;
 use msk_audio::{ExportWriter, Written};
+use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use writer::MovieWriter;
 
 /// Container and sound of a video file. The picture is H.264 in both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MovieFormat {
     /// QuickTime with 24-bit PCM sound, for YouTube and for editing.
     #[default]
@@ -43,6 +44,13 @@ impl MovieFormat {
 /// Stretches of sound that may wait for their pictures, each 1/20 s long.
 const WAITING: usize = 10;
 
+/// The same in real time, up to a minute. A slow encoder must not disturb the
+/// pace of the instrument, nor the player who listens.
+const WAITING_IN_REAL_TIME: usize = 1200;
+
+/// Between two reports of the pictures that are left after the sound.
+const REPORT: Duration = Duration::from_millis(100);
+
 /// Between two looks at an encoder that is busy.
 const PAUSE: Duration = Duration::from_millis(1);
 
@@ -57,6 +65,16 @@ enum Sound {
     End,
 }
 
+/// Where a video goes, and how.
+pub(crate) struct MovieFile {
+    pub path: PathBuf,
+    /// Its name until it is complete.
+    pub unfinished: PathBuf,
+    pub format: MovieFormat,
+    /// The sound arrives no faster than it plays.
+    pub real_time: bool,
+}
+
 /// Takes the sound of an export and turns it into a video file.
 pub(crate) struct Movie {
     sound: Option<SyncSender<Sound>>,
@@ -64,28 +82,35 @@ pub(crate) struct Movie {
     block_size: usize,
     thread: Option<JoinHandle<Result<Written, UiError>>>,
     cancel: Arc<AtomicBool>,
+    /// Share of the pictures that are done, as f32 bits.
+    share: Arc<AtomicU32>,
 }
 
 impl Movie {
     /// Setting `cancel` ends it early and removes the unfinished file.
     pub fn open(
         video: Video,
-        path: PathBuf,
-        format: MovieFormat,
+        file: MovieFile,
         sample_rate: u32,
         cancel: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let (sound, sounds) = sync_channel(WAITING);
-        let cancelled = cancel.clone();
+        let (sound, sounds) = sync_channel(if file.real_time {
+            WAITING_IN_REAL_TIME
+        } else {
+            WAITING
+        });
+        let share = Arc::<AtomicU32>::default();
+        let (cancelled, done) = (cancel.clone(), share.clone());
         let thread = std::thread::Builder::new()
             .name("msk-video".into())
-            .spawn(move || record(video, &path, format, &sounds, &cancelled))?;
+            .spawn(move || record(video, file, &sounds, &cancelled, &done))?;
         Ok(Self {
             sound: Some(sound),
             block: Vec::new(),
             block_size: (sample_rate as usize / 20).max(1) * 2,
             thread: Some(thread),
             cancel,
+            share,
         })
     }
 
@@ -122,10 +147,22 @@ impl ExportWriter for Movie {
         self.send(Sound::Samples(block))
     }
 
-    fn finish(mut self: Box<Self>) -> io::Result<Written> {
+    fn progress(&self) -> Option<f32> {
+        Some(f32::from_bits(self.share.load(Ordering::Relaxed)))
+    }
+
+    fn finish(mut self: Box<Self>, tell: &mut dyn FnMut(f32)) -> io::Result<Written> {
         let rest = std::mem::take(&mut self.block);
         self.send(Sound::Samples(rest))?;
         self.send(Sound::End)?;
+        let mut told = Instant::now();
+        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            if told.elapsed() >= REPORT {
+                told = Instant::now();
+                tell(f32::from_bits(self.share.load(Ordering::Relaxed)));
+            }
+            std::thread::sleep(PAUSE);
+        }
         self.join()
     }
 }
@@ -142,17 +179,6 @@ impl Drop for Movie {
 
 /// Written under a temporary name and removed unless it is completed.
 struct Unfinished(PathBuf);
-
-impl Unfinished {
-    fn beside(path: &Path) -> Self {
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let kind = path.extension().unwrap_or_default().to_string_lossy();
-        let id = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        Self(path.with_file_name(format!("{stem}_{id}.{kind}.part")))
-    }
-}
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
@@ -172,13 +198,13 @@ impl Drop for Unfinished {
 
 fn record(
     mut video: Video,
-    path: &Path,
-    format: MovieFormat,
+    file: MovieFile,
     sounds: &Receiver<Sound>,
     cancel: &AtomicBool,
+    share: &AtomicU32,
 ) -> Result<Written, UiError> {
-    let part = Unfinished::beside(path);
-    let mut writer = MovieWriter::create(&part.0, format, video.size(), video.sample_rate())?;
+    let part = Unfinished(file.unfinished);
+    let mut writer = MovieWriter::create(&part.0, file.format, video.size(), video.sample_rate())?;
     // Dropped first when something fails. Closing the encoder takes longer than
     // a closing app waits, so the file has to be gone by then.
     let part = part;
@@ -211,6 +237,8 @@ fn record(
         {
             writer.picture(video.picture(frame)?)?;
             frame += 1;
+            let all = frames.unwrap_or(video.frames()).max(1);
+            share.store((frame as f32 / all as f32).to_bits(), Ordering::Relaxed);
             moved = true;
         }
         if waiting.is_none() && frames.is_none() {
@@ -263,7 +291,7 @@ fn record(
     if !writer.finish(cancel)? {
         return Err(stopped());
     }
-    std::fs::rename(&part.0, path)?;
+    std::fs::rename(&part.0, &file.path)?;
     Ok(Written { clipped, silence })
 }
 

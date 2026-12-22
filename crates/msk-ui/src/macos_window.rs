@@ -319,11 +319,23 @@ impl AppNapGuard {
     /// Begins a latency-critical macOS process activity preventing App Nap throttling.
     #[must_use]
     pub fn acquire(reason: &str) -> Self {
-        use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+        use objc2_foundation::NSActivityOptions as Options;
+        Self::begin(
+            Options::UserInitiatedAllowingIdleSystemSleep | Options::LatencyCritical,
+            reason,
+        )
+    }
+
+    /// Also keeps an unattended Mac from falling asleep. The display may.
+    #[must_use]
+    pub fn keep_awake(reason: &str) -> Self {
+        Self::begin(objc2_foundation::NSActivityOptions::UserInitiated, reason)
+    }
+
+    fn begin(options: objc2_foundation::NSActivityOptions, reason: &str) -> Self {
+        use objc2_foundation::{NSProcessInfo, NSString};
 
         let process_info = NSProcessInfo::processInfo();
-        let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
-            | NSActivityOptions::LatencyCritical;
         let ns_reason = NSString::from_str(reason);
         let token = process_info.beginActivityWithOptions_reason(options, &ns_reason);
         Self { token }
@@ -353,6 +365,12 @@ impl AppNapGuard {
     /// No-op on non-macOS platforms.
     #[must_use]
     pub const fn acquire(_reason: &str) -> Self {
+        Self
+    }
+
+    /// No-op on non-macOS platforms.
+    #[must_use]
+    pub const fn keep_awake(_reason: &str) -> Self {
         Self
     }
 }

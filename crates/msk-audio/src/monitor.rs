@@ -3,8 +3,10 @@
 //! effects and PCM producer until it returns them at a block boundary.
 //! In direct mode the callback renders them, and the player hears each one.
 mod crew;
+mod listen;
 mod parts;
 
+pub(crate) use listen::Speaker;
 pub use parts::NewPart;
 use parts::{Parts, Slice};
 
@@ -467,6 +469,7 @@ pub struct Split {
     handoff: Arc<Handoff>,
     blocks: Producer<Header>,
     events: Producer<SampleAccurateEvent>,
+    ear: listen::Ear,
 }
 
 impl Split {
@@ -484,12 +487,14 @@ impl Split {
         let (events, event_rx) = RingBuffer::new(crate::engine::BLOCK_EVENT_SCRATCH_CAPACITY * 4);
         let (commands, command_rx) = RingBuffer::new(crate::DEFAULT_COMMAND_QUEUE_CAPACITY);
         let handoff = Arc::<Handoff>::default();
+        let (speaker, ear) = listen::pair(rate);
         let worker = Worker {
             state,
             handoff: handoff.clone(),
             blocks: rx,
             events: event_rx,
             commands: command_rx,
+            speaker,
         };
         thread::Builder::new()
             .name("msk-master".into())
@@ -505,6 +510,7 @@ impl Split {
                 handoff,
                 blocks,
                 events,
+                ear,
             }),
             commands,
         ))
@@ -610,8 +616,9 @@ impl Monitor {
         t: ProcessTransportContext,
         gains: &[[f32; 2]; 16],
     ) {
-        if self.split.is_some() {
+        if let Some(split) = &mut self.split {
             arena.process_subblock(l, r, events, &t);
+            split.ear.mix(l, r);
             self.route(l.len(), events, t, gains);
             return;
         }
@@ -685,6 +692,7 @@ struct Worker {
     blocks: Consumer<Header>,
     events: Consumer<SampleAccurateEvent>,
     commands: Consumer<AudioCommand>,
+    speaker: Speaker,
 }
 
 impl Worker {
@@ -715,7 +723,9 @@ impl Worker {
     }
 
     fn export(&mut self, job: crate::export::ExportJob, rack: &mut Rack) {
-        let ending = job.run(&mut rack.arena, || !self.blocks.is_abandoned());
+        let ending = job.run(&mut rack.arena, &mut self.speaker, || {
+            !self.blocks.is_abandoned()
+        });
         // Keys may have been released meanwhile, so nothing may still be held.
         rack.parts.reset();
         while let Ok(block) = self.blocks.pop() {

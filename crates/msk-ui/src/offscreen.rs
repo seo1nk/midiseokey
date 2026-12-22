@@ -12,7 +12,7 @@ use gpui::{Bounds, BoxShadow, Corners, Edges, Hsla, Pixels, Point, point, px, si
 pub use metal::VideoRenderer;
 
 /// Size of the picture. Both show the same layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum VideoSize {
     /// 1920 × 1080.
     #[default]

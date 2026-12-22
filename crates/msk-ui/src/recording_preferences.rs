@@ -1,6 +1,6 @@
 //! What Record captures. Saved on every choice, on the control window only.
 use msk_audio::WavFormat;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -49,15 +49,15 @@ fn path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("No configuration directory"))
 }
 
-fn read(path: &Path) -> io::Result<RecordingSettings> {
+pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
-fn write(path: &Path, settings: RecordingSettings) -> io::Result<()> {
+pub(crate) fn write(path: &Path, settings: &impl Serialize) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temp, &settings)?;
+    serde_json::to_writer(&mut temp, settings)?;
     temp.persist(path)?;
     Ok(())
 }
@@ -74,7 +74,7 @@ impl RecordingSettings {
     }
 
     pub fn save(self) -> io::Result<()> {
-        write(&path()?, self)
+        write(&path()?, &self)
     }
 }
 
@@ -93,15 +93,15 @@ mod tests {
                 format: WavFormat::Float32,
                 parts: true,
             };
-            write(&path, settings)?;
-            assert_eq!(read(&path)?, settings);
+            write(&path, &settings)?;
+            assert_eq!(read::<RecordingSettings>(&path)?, settings);
             assert!(target.midi() || target.wav());
         }
         // Files from before parts could be saved separately.
         std::fs::write(&path, br#"{"target":"Both","format":"Pcm24"}"#)?;
-        assert!(!read(&path)?.parts);
+        assert!(!read::<RecordingSettings>(&path)?.parts);
         std::fs::write(&path, b"{")?;
-        assert!(read(&path).is_err());
+        assert!(read::<RecordingSettings>(&path).is_err());
         Ok(())
     }
 }

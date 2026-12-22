@@ -27,6 +27,10 @@ impl ControlWindowView {
         self.part_drag = None;
         self.part_style = None;
         self.renaming = None;
+        // Whatever stood there has been seen when it is left, too.
+        if tab == Tab::Export || self.tab == Tab::Export {
+            self.controller.update(cx, |ctrl, _| ctrl.see_export());
+        }
         self.tab = tab;
         cx.notify();
     }

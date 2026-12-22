@@ -2,6 +2,7 @@
 use super::*;
 use crate::VideoSize;
 use crate::controller::export::ExportKind;
+use crate::export_preferences::ExportSettings;
 use msk_audio::WavFormat;
 use msk_scene::BackgroundMode;
 
@@ -25,19 +26,27 @@ const KINDS: &[(&str, &str, ExportKind)] = &[
 impl ControlWindowView {
     /// Leads to the choices, and shows a running export from everywhere.
     pub(super) fn export_link(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let progress = self.controller.read(cx).export_progress();
+        let ctrl = self.controller.read(cx);
+        let progress = ctrl.export_progress();
         let active = progress.is_some() || self.tab == Tab::Export;
+        let unseen = ctrl.export_unseen() && self.tab != Tab::Export;
+        let (label, color) = match progress {
+            Some(share) => (exporting(share), ACCENT_GOLD),
+            None if unseen => ("Export failed".into(), ACCENT_AMBER),
+            None => (
+                "Export…".into(),
+                if active { ACCENT_GOLD } else { TEXT_MUTED },
+            ),
+        };
         div()
             .id("export")
             .flex_none()
             .cursor_pointer()
             .text_xs()
-            .text_color(rgb(if active { ACCENT_GOLD } else { TEXT_MUTED }))
+            .text_color(rgb(color))
             .hover(|s| s.text_color(rgb(ACCENT_GOLD)))
             .tooltip(hint("Turn this song into a sound or video file"))
-            .child(progress.map_or("Export…".into(), |share| {
-                format!("Exporting {:.0}%", share * 100.)
-            }))
+            .child(label)
             .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Export, cx)))
     }
 
@@ -64,17 +73,25 @@ impl ControlWindowView {
     pub(super) fn export_panel(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         if let Some(share) = ctrl.export_progress() {
-            return Self::export_running(share, cx);
+            return self.export_running(share, cx);
         }
-        let kind = ctrl.export_kind();
+        let settings = ctrl.export_settings();
+        let kind = settings.kind;
         let mut kinds = row().gap_1();
         for &(label, tip, choice) in KINDS {
             kinds = kinds.child(
                 pill_btn(label, label, kind == choice, ACCENT_GOLD)
                     .tooltip(hint(tip))
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.controller
-                            .update(cx, |c, cx| c.set_export_kind(choice, cx))
+                        v.controller.update(cx, |c, cx| {
+                            c.set_export_settings(
+                                ExportSettings {
+                                    kind: choice,
+                                    ..settings
+                                },
+                                cx,
+                            )
+                        })
                     })),
             );
         }
@@ -84,17 +101,19 @@ impl ControlWindowView {
             ("4K", "3840 × 2160 at 60 fps", VideoSize::UltraHd),
         ] {
             sizes = sizes.child(
-                pill_btn(
-                    label,
-                    label,
-                    ctrl.export_video_size() == choice,
-                    ACCENT_GOLD,
-                )
-                .tooltip(hint(tip))
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.controller
-                        .update(cx, |c, cx| c.set_export_video_size(choice, cx))
-                })),
+                pill_btn(label, label, settings.video_size == choice, ACCENT_GOLD)
+                    .tooltip(hint(tip))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.controller.update(cx, |c, cx| {
+                            c.set_export_settings(
+                                ExportSettings {
+                                    video_size: choice,
+                                    ..settings
+                                },
+                                cx,
+                            )
+                        })
+                    })),
             );
         }
         let format = ctrl.recording_settings().format;
@@ -134,6 +153,9 @@ impl ControlWindowView {
                         .update(cx, |c, cx| c.set_export_real_time(choice, cx))
                 })),
             );
+        }
+        if ctrl.export_in_real_time() {
+            speeds = speeds.child(self.listen_button(cx));
         }
         let instrument = match ctrl.selected_instrument() {
             InstrumentSelection::BuiltInPiano => "Grand Piano".into(),
@@ -197,6 +219,15 @@ impl ControlWindowView {
                     .min_w_0()
                     .text_color(rgb(color)),
             );
+            if ctrl.can_retry_export() {
+                line = line.child(
+                    pill_btn("retry-export", "Try again", false, ACCENT_GOLD)
+                        .flex_none()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.controller.update(cx, AppController::retry_export);
+                        })),
+                );
+            }
             if let Some(path) = outcome.path.clone() {
                 let label = if cfg!(target_os = "macos") {
                     "Show in Finder"
@@ -214,18 +245,35 @@ impl ControlWindowView {
         panel
     }
 
-    fn export_running(share: f32, cx: &Context<Self>) -> Div {
+    fn listen_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let settings = self.controller.read(cx).export_settings();
+        pill_btn("listen-export", "Listen", settings.listen, ACCENT_GOLD)
+            .tooltip(hint(
+                "Hear the export while it runs. The file stays the same, whatever you play",
+            ))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                let new = ExportSettings {
+                    listen: !settings.listen,
+                    ..settings
+                };
+                v.controller
+                    .update(cx, |c, cx| c.set_export_settings(new, cx));
+            }))
+    }
+
+    fn export_running(&self, share: f32, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let left = ctrl.export_time_left();
+        let listen = ctrl
+            .export_can_be_heard()
+            .then(|| self.listen_button(cx).flex_none());
         column()
             .w_full()
             .gap_3()
             .child(
                 row()
                     .gap_4()
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .child(format!("Exporting {:.0}%", share * 100.)),
-                    )
+                    .child(div().w(px(110.)).flex_none().child(exporting(share)))
                     .child(
                         div()
                             .flex_1()
@@ -240,6 +288,9 @@ impl ControlWindowView {
                                     .w(gpui::relative(share)),
                             ),
                     )
+                    // As wide as the longest text, so that the bar keeps its length.
+                    .child(caption(left.unwrap_or_default()).w(px(130.)).flex_none())
+                    .children(listen)
                     .child(
                         pill_btn("cancel-export", "Cancel", false, ACCENT_AMBER).on_click(
                             cx.listener(|v, _, _, cx| {
@@ -248,9 +299,24 @@ impl ControlWindowView {
                         ),
                     ),
             )
-            .child(caption(
-                "You can keep playing. You hear Grand Piano without effects, and MIDI recording \
+            .child(caption(format!(
+                "You can keep playing. You hear {}Grand Piano without effects, and MIDI recording \
                  works. The sound and its effects cannot be changed until the export is done.",
-            ))
+                if ctrl.export_can_be_heard() && ctrl.export_settings().listen {
+                    "the export and, for your keys, "
+                } else {
+                    ""
+                }
+            )))
+    }
+}
+
+/// All that is left at the end is the last sound, or completing the file.
+fn exporting(share: f32) -> String {
+    if share < 1. {
+        // Never 100% before the end.
+        format!("Exporting {:.0}%", (share * 100.).floor())
+    } else {
+        "Finishing…".into()
     }
 }

@@ -11,7 +11,7 @@ const HEADER: u64 = 116;
 /// The part of the header that never changes while a file grows.
 const FORMAT_CHUNK: std::ops::Range<usize> = 48..96;
 const FLUSH_BYTES: usize = 64 * 1024;
-const UNFINISHED: &str = ".wav.part";
+pub(crate) const UNFINISHED: &str = ".wav.part";
 
 /// Sample encoding of a recorded WAV file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,9 +107,9 @@ pub fn pcm24(sample: f32) -> [u8; 3] {
     [a, b, c]
 }
 
-/// Holds the file for as long as it is being recorded, so that another copy of
-/// the app cannot mistake it for the remains of a crash.
-fn open_locked(path: &Path, create: bool) -> io::Result<File> {
+/// Holds the file for as long as it is in use, so that another copy of the app
+/// cannot mistake it for the remains of a crash. Fails if one has it open.
+pub fn open_exclusive(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(create);
     #[cfg(windows)]
@@ -173,7 +173,7 @@ pub fn recover_wav(part: &Path) -> io::Result<Option<(PathBuf, Duration)>> {
 }
 
 fn recover(part: &Path) -> io::Result<Option<(PathBuf, Duration)>> {
-    let mut file = match open_locked(part, false) {
+    let mut file = match open_exclusive(part, false) {
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
         // ERROR_SHARING_VIOLATION
         Err(err) if cfg!(windows) && err.raw_os_error() == Some(32) => return Ok(None),
@@ -229,7 +229,7 @@ impl WavFile {
     pub fn create(dir: &Path, name: &str, format: WavFormat, rate: u32) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let part = dir.join(format!("{name}{UNFINISHED}"));
-        let mut file = open_locked(&part, true)?;
+        let mut file = open_exclusive(&part, true)?;
         file.write_all(&format.header(rate, 0))?;
         Ok(Self {
             file,

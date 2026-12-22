@@ -566,7 +566,7 @@ impl AppController {
             sounds: Default::default(),
             strain: Default::default(),
             coloring_chosen: false,
-            exports: Default::default(),
+            exports: export::Exports::load(),
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
             reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
@@ -606,6 +606,9 @@ impl AppController {
             controller
                 ._background_tasks
                 .push(recording::Recording::recover(cx));
+            controller
+                ._background_tasks
+                .push(export::Exports::clean_up(cx));
             controller
                 ._background_tasks
                 .push(spawn_maintenance_task(cx));

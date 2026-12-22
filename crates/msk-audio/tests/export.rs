@@ -2,7 +2,7 @@
 use msk_audio::{
     AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, Export, ExportOutput, ExportRequest,
     ExportResult, ExportUpdate, ExportWriter, PreparedSmfPlayback, WavFormat, Written,
-    create_audio_engine, create_default_audio_engine,
+    create_audio_engine, create_default_audio_engine, unfinished_export,
 };
 use msk_core::VelocityCurve;
 use msk_midi::{LoadedSmf, demo::generate_expressive_piano_demo, load_smf_bytes};
@@ -164,10 +164,12 @@ impl Rig {
         let (tx, rx) = mpsc::channel();
         let request = ExportRequest {
             path: path.into(),
+            unfinished: unfinished_export(path),
             output,
             song: PreparedSmfPlayback::from_smf(Arc::new(song)),
             velocity: VelocityCurve::from_preset(msk_core::VelocityCurvePreset::Linear),
             real_time,
+            listen: real_time,
         };
         let export = self.handle.export(request, move |update| {
             let _ = tx.send(update);
@@ -419,7 +421,8 @@ impl ExportWriter for Listener {
         let sound = left.iter().zip(right).map(|(&l, &r)| [l, r]).collect();
         self.0.send(Seen::Sound(sound)).map_err(io::Error::other)
     }
-    fn finish(self: Box<Self>) -> io::Result<Written> {
+    fn finish(self: Box<Self>, tell: &mut dyn FnMut(f32)) -> io::Result<Written> {
+        tell(0.75);
         let _ = self.0.send(Seen::Finished);
         Ok(Written {
             clipped: true,
@@ -483,5 +486,54 @@ fn another_kind_of_file_gets_the_same_sound() -> TestResult {
     let refused = ExportOutput::Writer(Box::new(|_, _| Err(io::Error::other("no encoder"))));
     let (_export, rx) = rig.export_to(&path, refused, song()?, false)?;
     assert!(matches!(ending(&rx)?, ExportUpdate::Failed(why) if why.contains("no encoder")));
+    Ok(())
+}
+
+#[test]
+fn the_player_can_listen_without_changing_the_file_or_master() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (silent, heard) = (dir.path().join("silent.wav"), dir.path().join("heard.wav"));
+    let mut rig = Rig::probe(0.01)?;
+    let mut master = rig.handle.take_master_output().ok_or("no Master")?;
+    rig.monitor(true)?;
+    let (_export, rx) = rig.export(&silent, song()?, false)?;
+    finished(&rx)?;
+    while master.try_read().is_some() {}
+
+    // Turned off before the second strike.
+    let (export, rx) = rig.export(&heard, song()?, true)?;
+    let start = Instant::now();
+    let mut played = Vec::new();
+    let mut ended = None;
+    while ended.is_none() || start.elapsed() < Duration::from_millis(1_800) {
+        if start.elapsed() > Duration::from_millis(900) {
+            export.listen(false);
+        }
+        while (played.len() as f64) < start.elapsed().as_secs_f64() * RATE as f64 {
+            let (mut l, mut r) = ([0.; 512], [0.; 512]);
+            rig.audio.process_stereo(&mut l, &mut r, 0);
+            played.extend(l.into_iter().zip(r).map(|(l, r)| [l, r]));
+        }
+        match rx.try_recv() {
+            Ok(ExportUpdate::Progress(_)) | Err(_) => {}
+            Ok(update) => ended = Some(update),
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(ended, Some(ExportUpdate::Finished(_))),
+        "{ended:?}"
+    );
+    // One strike of two. The tone after it keeps its level.
+    let loud: Vec<_> = (0..played.len()).filter(|&i| played[i][0] > 0.3).collect();
+    assert_eq!(loud.len(), 1, "{loud:?}");
+    assert!(played[loud[0]][0] > 0.509, "the first attack is faded");
+    assert_eq!(played[loud[0] + 1_000], [0.01, -0.01]);
+    assert_eq!(played.last(), Some(&[0.; 2]));
+
+    assert!(read(&heard)? == read(&silent)?, "the file differs");
+    while let Some(block) = master.try_read() {
+        assert!(block.left().iter().all(|s| *s == 0.), "Master heard it");
+    }
     Ok(())
 }

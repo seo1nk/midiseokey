@@ -19,6 +19,7 @@ use objc2_core_video::{
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -71,6 +72,15 @@ fn clicks(seconds: f64, rate: u32) -> Vec<[f32; 2]> {
         .collect()
 }
 
+fn file(path: &Path, format: MovieFormat) -> MovieFile {
+    MovieFile {
+        path: path.into(),
+        unfinished: msk_audio::unfinished_export(path),
+        format,
+        real_time: false,
+    }
+}
+
 fn feed(movie: &mut Movie, sound: &[[f32; 2]]) -> io::Result<()> {
     for block in sound.chunks(512) {
         let (left, right): (Vec<_>, Vec<_>) = block.iter().map(|&[l, r]| (l, r)).unzip();
@@ -88,9 +98,9 @@ fn export(
 ) -> TestResult<(PathBuf, Written)> {
     let path = dir.join(format!("movie.{}", format.extension()));
     let video = Video::open(&song(dir)?, size, rate)?;
-    let mut movie = Movie::open(video, path.clone(), format, rate, Arc::default())?;
+    let mut movie = Movie::open(video, file(&path, format), rate, Arc::default())?;
     feed(&mut movie, sound)?;
-    let written = Box::new(movie).finish()?;
+    let written = Box::new(movie).finish(&mut |_| {})?;
     // Only the song and the finished file are left.
     assert_eq!(std::fs::read_dir(dir)?.count(), 2);
     Ok((path, written))
@@ -331,8 +341,7 @@ fn a_cancelled_or_failed_video_leaves_what_was_there() -> TestResult {
         let video = Video::open(&song, VideoSize::FullHd, RATE)?;
         Ok(Movie::open(
             video,
-            path.into(),
-            MovieFormat::Mov,
+            file(path, MovieFormat::Mov),
             RATE,
             Arc::default(),
         )?)
@@ -346,9 +355,9 @@ fn a_cancelled_or_failed_video_leaves_what_was_there() -> TestResult {
     // The last pictures take a while. They can be cancelled as well.
     let video = Video::open(&song, VideoSize::FullHd, RATE)?;
     let cancel = Arc::<AtomicBool>::default();
-    let mut movie = Movie::open(video, path.clone(), MovieFormat::Mov, RATE, cancel.clone())?;
+    let mut movie = Movie::open(video, file(&path, MovieFormat::Mov), RATE, cancel.clone())?;
     feed(&mut movie, &clicks(0.5, RATE))?;
-    let finishing = std::thread::spawn(move || Box::new(movie).finish());
+    let finishing = std::thread::spawn(move || Box::new(movie).finish(&mut |_| {}));
     std::thread::sleep(Duration::from_millis(200));
     let unfinished = |dir: &Path| std::fs::read_dir(dir).map(Iterator::count);
     assert!(unfinished(dir.path())? > 2);
@@ -359,7 +368,8 @@ fn a_cancelled_or_failed_video_leaves_what_was_there() -> TestResult {
 
     // The reason reaches the one who waits for the file.
     let mut movie = open(&dir.path().join("missing/movie.mov"))?;
-    let failed = feed(&mut movie, &clicks(3., RATE)).and_then(|()| Box::new(movie).finish());
+    let failed =
+        feed(&mut movie, &clicks(3., RATE)).and_then(|()| Box::new(movie).finish(&mut |_| {}));
     let reason = failed.err().ok_or("no error")?.to_string();
     assert!(reason.starts_with("Video error: "), "{reason}");
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
@@ -369,7 +379,7 @@ fn a_cancelled_or_failed_video_leaves_what_was_there() -> TestResult {
     let mut loud = clicks(1., RATE);
     loud[100] = [1.5, 0.];
     feed(&mut movie, &loud)?;
-    assert!(Box::new(movie).finish()?.clipped);
+    assert!(Box::new(movie).finish(&mut |_| {})?.clipped);
     assert!(std::fs::metadata(&path)?.len() > 10_000);
     Ok(())
 }
@@ -387,8 +397,7 @@ fn export_from_engine(
             let video = Video::open(&song, VideoSize::FullHd, rate).map_err(io::Error::other)?;
             Ok(Box::new(Movie::open(
                 video,
-                path,
-                MovieFormat::Mov,
+                file(&path, MovieFormat::Mov),
                 rate,
                 cancel,
             )?))
@@ -398,19 +407,29 @@ fn export_from_engine(
     };
     let (tx, rx) = mpsc::channel();
     let request = ExportRequest {
+        unfinished: msk_audio::unfinished_export(&path),
         path,
         output,
         song: PreparedSmfPlayback::from_smf(Arc::new(load_smf_bytes(&std::fs::read(song)?)?)),
         velocity: VelocityCurve::from_preset(VelocityCurvePreset::Linear),
         real_time: false,
+        listen: false,
     };
     let _export = handle.export(request, move |update| {
         let _ = tx.send(update);
     })?;
+    let mut share = 0.;
     loop {
         match rx.recv_timeout(Duration::from_secs(60))? {
-            ExportUpdate::Progress(_) => {}
-            ExportUpdate::Finished(result) => return Ok(result),
+            ExportUpdate::Progress(now) => {
+                assert!((share..=1.).contains(&now), "{share} {now}");
+                share = now;
+            }
+            // The pictures are counted to the end, not only the sound.
+            ExportUpdate::Finished(result) => {
+                assert!(!movie || share > 0.8, "{share}");
+                return Ok(result);
+            }
             other => return Err(format!("{other:?}").into()),
         }
     }

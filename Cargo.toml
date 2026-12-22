@@ -10,6 +10,16 @@ members = [
     "crates/midiseokey",
     "xtask",
 ]
+# Without xtask, so that `cargo run` starts the app.
+default-members = [
+    "crates/msk-core",
+    "crates/msk-midi",
+    "crates/msk-plugin",
+    "crates/msk-audio",
+    "crates/msk-scene",
+    "crates/msk-ui",
+    "crates/midiseokey",
+]
 
 [workspace.package]
 version = "0.1.0"

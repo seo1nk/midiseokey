@@ -126,7 +126,7 @@ impl Video {
             view,
         )?;
         self.picture.clear();
-        if let Some(projection) = &self.projection {
+        if let Some(projection) = &mut self.projection {
             paint_scene(
                 self.picture.bounds(),
                 &projection.scene,
@@ -135,7 +135,7 @@ impl Video {
             );
             paint_names(
                 self.picture.bounds(),
-                &projection.scene,
+                &mut projection.scene,
                 self.names,
                 &mut self.picture,
             );

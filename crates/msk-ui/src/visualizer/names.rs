@@ -9,13 +9,15 @@ const MOST_NOTES: usize = 12;
 
 pub(crate) fn paint_names(
     bounds: Bounds<Pixels>,
-    scene: &VisualizerScene,
+    scene: &mut VisualizerScene,
     names: Names,
     canvas: &mut impl Canvas,
 ) {
     if names == Names::default() {
         return;
     }
+    let chord = scene.chord();
+    let scene = &*scene;
     let field = size(bounds.size.width, px(scene.viewport.keyboard_top_y()));
     let large = (f32::from(field.height) * 0.055).clamp(24., 48.);
     let small = (large * 0.5).max(13.);
@@ -24,7 +26,7 @@ pub(crate) fn paint_names(
     canvas.clipped(Bounds::new(bounds.origin, field), |canvas| {
         if names.chord {
             baseline += px(large);
-            if let Some(chord) = scene.chord {
+            if let Some(chord) = chord {
                 let at = point(left, baseline);
                 outlined(canvas, &chord.to_string(), at, large, true, scene);
             }
@@ -37,7 +39,7 @@ pub(crate) fn paint_names(
         let mut at = point(left, baseline);
         let mut held = scene.keys.iter().filter(|key| key.pressed);
         for key in held.by_ref().take(MOST_NOTES) {
-            let name = NoteName::new(key.geometry.pitch, scene.chord.as_ref()).to_string();
+            let name = NoteName::new(key.geometry.pitch, chord.as_ref()).to_string();
             at.x += outlined(canvas, &name, at, small, false, scene) + px(small * 0.6);
         }
         if held.next().is_some() {

@@ -67,7 +67,7 @@ midiseokey/
 - **macOS.** Open **System Settings → Privacy & Security** and click **Open Anyway**, for the installer and again for the app if asked.
 - **Windows.** Click **More info → Run anyway**. The Windows version is new and has had little testing on real computers. Video export is available on macOS only.
 
-If there is no release yet, build the app yourself, or take a [test build](#build-the-downloads) from GitHub Actions.
+For a newer state than the last release, [build the app yourself](#build-the-downloads).
 
 ### Build & Launch GUI
 
@@ -132,9 +132,11 @@ The names of the keys you hold, such as `C4`, and of the chord they form, such a
 | ViewOnly, for OBS | **Display → In ViewOnly** |
 | An exported video | **Export… → Names in the video** |
 
-- Note names appear with the key. A chord name follows once you have held the same keys for 1/20 second, so that a chord never flashes up in parts. It stays 0.4 seconds after you let go.
-- Only held keys count, not notes that ring on with the pedal. A broken chord therefore has no name. Neither have fewer than three different notes, or keys without a common chord name.
-- The lowest key is the bass. The same keys can have several names, and the app does not know the key of the music: C, E, G and A are `C6` above C and `Am7` above A.
+- Note names appear with the key. In a song, the chord name changes with the bass, because the app knows which notes will join it. When you play, it follows once the same notes have sounded for 1/20 second, so that a chord never flashes up in parts. It stays half a second after they end.
+- A chord counts the keys you hold and the notes that the sustain pedal keeps, for up to 10 seconds after you release a key. A broken chord therefore gets its name with the pedal, and can grow from `Dm` to `Dm9` as you add notes. Until there are enough, `D…` shows the new bass. Lifting the pedal starts over.
+- If a melody over the pedal does not fit into a common chord, the name counts the notes from the lowest up and leaves out those above. Fewer than three different notes have no name, and neither have keys without a common chord name that you hold without the pedal.
+- The lowest note is the bass. The same keys can have several names, and the app does not know the key of the music: C, E, G and A are `C6` above C and `Am7` above A.
+- Any MIDI file works. A broken chord needs the pedal or a held bass in the file. Drums on channel 10 are ignored.
 - Songs and live playing are named together. Hidden parts are left out. Middle C is `C4`.
 
 ### Set a part’s color and marker
@@ -266,13 +268,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 `cargo xtask dist` builds the app for the computer it runs on and puts an installer and a zip into `target/dist`. On Windows it needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
-GitHub does the same for macOS and Windows on every pull request and every push to `main`, and also installs each download and runs its self-test. Open a run of [Build](https://github.com/seo1nk/midiseokey/actions/workflows/build.yml) and look under **Artifacts**. They are kept for 14 days.
+GitHub does the same for macOS and Windows, but only when a version is released. Pull requests and pushes to `main` start nothing, so run the tests and the lint check above before you merge.
 
 To release a version:
 
 1. Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge both into `main`.
 2. Push a tag with the same number, for example `git tag v0.1.0 && git push origin v0.1.0`.
-3. The workflow creates a draft under **Releases**. Check its files, then click **Publish release**.
+3. The [Build](https://github.com/seo1nk/midiseokey/actions/workflows/build.yml) workflow runs the tests, installs each download and runs its self-test. If all of that works, it publishes the downloads under **Releases**.
+
+You can also make the release and its tag on GitHub. It then shows no downloads until the workflow has finished. A release tag cannot be moved or deleted, so fix a failed version under the next number. If only GitHub itself failed, rerun the failed jobs.
 
 ---
 

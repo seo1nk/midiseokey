@@ -867,7 +867,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn scanner_bounds_output_even_if_its_prefix_is_a_valid_descriptor() -> Result<(), PluginError> {
-        let scanner = QuarantineScanner::with_timeout(Duration::from_secs(5));
+        // A slow computer needs many seconds to write this much.
+        let scanner = QuarantineScanner::with_timeout(Duration::from_secs(60));
         let json = serde_json::to_string(&sample_descriptor())?;
         let bytes = (MAX_SCAN_OUTPUT_BYTES + 1).to_string();
         let outcome = scanner.scan_command(

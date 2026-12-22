@@ -163,7 +163,7 @@ fn seen(notes: &[(u8, u64, Option<u64>)], now: u64, live: bool) -> String {
         let off = off.filter(|off| !live || *off <= now);
         if !live || on <= now {
             let off = off.map(|t| t * MS);
-            strokes.add(pitch, on * MS, off, now * MS, 1., live);
+            strokes.add(pitch, on * MS, off.map(|t| (t, t)), now * MS, 1., live);
         }
     }
     strokes
@@ -192,16 +192,16 @@ fn a_live_name_waits_for_the_last_finger_and_never_flashes_a_part() {
             names.push((now, name));
         }
     }
-    let expected = [(0, "-"), (1_080, "Cmaj7"), (2_270, "F"), (3_401, "-")];
+    let expected = [(0, "-"), (1_080, "Cmaj7"), (2_270, "F"), (3_501, "-")];
     assert_eq!(names, expected.map(|(at, name)| (at, name.to_owned())));
 }
 
 #[test]
-fn a_song_names_a_chord_as_soon_as_it_is_complete() {
-    assert_eq!(seen(&TWO_CHORDS, 1_020, false), "-");
-    assert_eq!(seen(&TWO_CHORDS, 1_030, false), "Cmaj7");
-    assert_eq!(seen(&TWO_CHORDS, 2_219, false), "Cmaj7");
-    assert_eq!(seen(&TWO_CHORDS, 2_220, false), "F");
+fn a_song_names_a_chord_with_its_first_note() {
+    assert_eq!(seen(&TWO_CHORDS, 999, false), "-");
+    assert_eq!(seen(&TWO_CHORDS, 1_000, false), "Cmaj7");
+    assert_eq!(seen(&TWO_CHORDS, 2_199, false), "Cmaj7");
+    assert_eq!(seen(&TWO_CHORDS, 2_200, false), "F");
     // Struck exactly together, and joined to the next chord without a gap.
     let joined = [
         (48, 0, Some(500)),
@@ -220,7 +220,7 @@ fn a_song_names_a_chord_as_soon_as_it_is_complete() {
 fn playing_along_joins_the_song() {
     let mut strokes = Strokes::default();
     for pitch in [48, 52, 55] {
-        strokes.add(pitch, 0, Some(4_000_000), 2_000_000, 1., false);
+        strokes.add(pitch, 0, Some((4_000_000, 4_000_000)), 2_000_000, 1., false);
     }
     // The live clock is another one.
     strokes.add(71, 90_000_000, None, 90_060_000, 1., true);
@@ -232,11 +232,116 @@ fn times_are_heard_times_at_any_speed() {
     let at = |now, speed| {
         let mut strokes = Strokes::default();
         for pitch in [48, 52, 55] {
-            strokes.add(pitch, 0, Some(1_000_000), now, speed, false);
+            strokes.add(pitch, 0, Some((1_000_000, 1_000_000)), now, speed, false);
         }
         strokes.chord().is_some()
     };
-    assert!(at(1_390_000, 1.) && !at(1_410_000, 1.));
-    assert!(at(1_190_000, 0.5) && !at(1_210_000, 0.5));
-    assert!(at(1_790_000, 2.) && !at(1_810_000, 2.));
+    assert!(at(1_490_000, 1.) && !at(1_510_000, 1.));
+    assert!(at(1_240_000, 0.5) && !at(1_260_000, 0.5));
+    assert!(at(1_990_000, 2.) && !at(2_010_000, 2.));
+}
+
+/// Notes as `(pitch, on, up)` and the pedal as `(at, depth)`, in milliseconds,
+/// through the pedal history that the pictures use.
+fn pedalled(notes: &[(u8, u64, u64)], pedal: &[(u64, u8)], now: u64, live: bool) -> String {
+    use msk_core::TimestampedMidiEvent;
+    // Nobody knows what a player does next.
+    let known = |at: u64| !live || at <= now;
+    let mut controls = crate::StringControls::default();
+    for &(at, depth) in pedal.iter().filter(|(at, _)| known(*at)) {
+        let event = TimestampedMidiEvent::control_change(at * MS, 3, 64, depth, 0, 0);
+        controls.push(at * MS, event);
+    }
+    let mut strokes = Strokes::default();
+    for &(pitch, on, up) in notes.iter().filter(|(_, on, _)| known(*on)) {
+        let end = known(up).then(|| (up * MS, controls.rings_until(3, up * MS)));
+        strokes.add(pitch, on * MS, end, now * MS, 1., live);
+    }
+    strokes
+        .chord()
+        .map_or_else(|| "-".into(), |chord| chord.to_string())
+}
+
+/// Every name in turn and when it appears.
+fn names(notes: &[(u8, u64, u64)], pedal: &[(u64, u8)], live: bool) -> Vec<(u64, String)> {
+    let mut names: Vec<(u64, String)> = Vec::new();
+    for now in 0..5_000 {
+        let name = pedalled(notes, pedal, now, live);
+        if names.last().is_none_or(|(_, last)| *last != name) {
+            names.push((now, name));
+        }
+    }
+    names
+}
+
+fn expect(names: &[(u64, String)], expected: &[(u64, &str)]) {
+    let names: Vec<_> = names.iter().map(|(at, name)| (*at, &**name)).collect();
+    assert_eq!(names, expected);
+}
+
+/// C7 and D minor as broken chords, each under its own pedal.
+const BROKEN: [(u8, u64, u64); 8] = [
+    (48, 0, 200),
+    (55, 300, 500),
+    (64, 600, 800),
+    (70, 900, 1_100),
+    (50, 2_000, 2_200),
+    (57, 2_300, 2_500),
+    (65, 2_600, 2_800),
+    (57, 2_900, 3_100),
+];
+/// Lifted just before the second bass.
+const BETWEEN: [(u64, u8); 4] = [(100, 127), (1_960, 30), (2_100, 127), (4_000, 0)];
+/// Changed after the second bass, as pianists do to bind the chords.
+const BOUND: [(u64, u8); 4] = [(100, 127), (2_120, 0), (2_180, 127), (4_000, 0)];
+
+#[test]
+fn a_broken_chord_of_a_song_changes_with_its_bass() {
+    for pedal in [BETWEEN, BOUND] {
+        let expected = [(0, "C7"), (2_000, "Dm"), (4_501, "-")];
+        expect(&names(&BROKEN, &pedal, false), &expected);
+    }
+}
+
+#[test]
+fn a_player_sees_the_new_bass_until_the_chord_is_known() {
+    let expected = [
+        (0, "-"),
+        (350, "C…"),
+        (650, "C"),
+        (950, "C7"),
+        (2_050, "D…"),
+        (2_650, "Dm"),
+        (4_501, "-"),
+    ];
+    expect(&names(&BROKEN, &BETWEEN, true), &expected);
+}
+
+#[test]
+fn the_pedal_keeps_only_what_it_catches() {
+    // Without it there is only one key at a time.
+    assert_eq!(pedalled(&BROKEN[..4], &[], 1_000, true), "-");
+    let late = [(250, 127)];
+    assert_eq!(pedalled(&BROKEN[..4], &late, 1_000, true), "Edim/G");
+    // A note leaves once it has faded.
+    let long = [(100, 127)];
+    assert_eq!(pedalled(&BROKEN[..4], &long, 10_100, true), "C7");
+    assert_eq!(pedalled(&BROKEN[..4], &long, 12_000, true), "-");
+}
+
+#[test]
+fn a_melody_over_the_pedal_leaves_the_chord_below() {
+    let notes = [
+        (48, 0, 200),
+        (52, 0, 200),
+        (55, 0, 200),
+        (77, 500, 700),
+        (85, 800, 1_000),
+    ];
+    for live in [false, true] {
+        assert_eq!(pedalled(&notes, &[(100, 127)], 900, live), "C");
+        // Fingers that hold the same keys mean all of them.
+        let held = notes.map(|(pitch, _, _)| (pitch, 0, 4_000));
+        assert_eq!(pedalled(&held, &[], 900, live), "-");
+    }
 }

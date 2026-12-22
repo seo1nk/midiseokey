@@ -58,6 +58,17 @@ impl ControlPoint {
 pub struct StringControls {
     channels: [VecDeque<ControlPoint>; 16],
     has_expression: [bool; 16],
+    holds: [VecDeque<Hold>; 16],
+}
+
+/// CC64 from here on keeps released notes, as MIDI defines it.
+const PEDAL_DOWN: u8 = 64;
+
+/// From pressing the pedal to lifting it, `u64::MAX` while it is down.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    from: u64,
+    to: u64,
 }
 
 impl StringControls {
@@ -91,6 +102,30 @@ impl StringControls {
         if point.pedal != prev.pedal || point.expression != prev.expression {
             lane.push_back(point);
         }
+        let holds = &mut self.holds[channel as usize];
+        match (prev.pedal >= PEDAL_DOWN, point.pedal >= PEDAL_DOWN) {
+            (false, true) => holds.push_back(Hold {
+                from: point.us,
+                to: u64::MAX,
+            }),
+            (true, false) => {
+                if let Some(hold) = holds.back_mut() {
+                    hold.to = point.us;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// When the pedal lets go of a key released at `us`, `u64::MAX` while it
+    /// is still down. Pressing the pedal later no longer catches the note.
+    pub(crate) fn rings_until(&self, channel: u8, us: u64) -> u64 {
+        let holds = &self.holds[usize::from(channel & 15)];
+        let next = holds.partition_point(|hold| hold.to <= us);
+        holds
+            .get(next)
+            .filter(|hold| hold.from <= us)
+            .map_or(us, |hold| hold.to)
     }
 
     /// Retain the value and accumulated pedal time at the left edge of the live window.
@@ -98,6 +133,11 @@ impl StringControls {
         for lane in &mut self.channels {
             while lane.get(1).is_some_and(|p| p.us <= cutoff) {
                 lane.pop_front();
+            }
+        }
+        for holds in &mut self.holds {
+            while holds.front().is_some_and(|hold| hold.to < cutoff) {
+                holds.pop_front();
             }
         }
     }

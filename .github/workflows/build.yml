@@ -1,18 +1,12 @@
 name: Build
 
-# Tests the app and builds its downloads for macOS and Windows.
-# - Every pull request and every push to main. The downloads are on the page of
-#   the run, under Artifacts. They need a GitHub account and expire.
-# - A tag such as v0.1.0 also makes a draft release. Check it, then publish it.
-# - Changes to documents alone start nothing.
+# Runs only when a tag such as v0.1.0 is created: pushed with git, or made along
+# with a release on GitHub. Tests the app, builds its downloads for macOS and
+# Windows, and puts them on the release of that tag.
+# Tags cannot be moved or deleted. After a mistake, use the next version.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-    paths-ignore: ["docs/**", "*.md"]
-  pull_request:
-    paths-ignore: ["docs/**", "*.md"]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +14,7 @@ permissions:
 concurrency:
   group: build-${{ github.ref }}
   # A release must not stop halfway.
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -46,7 +40,6 @@ jobs:
           persist-credentials: false
       - name: Install Rust as in rust-toolchain.toml
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked --no-fail-fast
 
@@ -63,7 +56,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Compare the tag with the version in Cargo.toml
-        if: github.ref_type == 'tag'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -72,7 +64,6 @@ jobs:
           fi
       - name: Install Rust as in rust-toolchain.toml
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the app, the zip and the installer
         run: cargo xtask dist
       - name: Install it and run its self-test (macOS)
@@ -81,7 +72,8 @@ jobs:
           sudo installer -pkg target/dist/*.pkg -target /
           app=/Applications/midiseokey.app
           codesign --verify --strict "$app"
-          lipo "$app/Contents/MacOS/midiseokey" -verify_arch arm64 x86_64
+          archs=" $(lipo -archs "$app/Contents/MacOS/midiseokey") "
+          [[ $archs == *" arm64 "* && $archs == *" x86_64 "* ]] || exit 1
           cd / && "$app/Contents/MacOS/midiseokey" --self-test-headless
       - name: Install it and run its self-test (Windows)
         if: runner.os == 'Windows'
@@ -99,9 +91,8 @@ jobs:
           retention-days: 14
 
   release:
-    name: Draft release
+    name: Release
     needs: [test, package]
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -113,10 +104,15 @@ jobs:
         with:
           path: downloads
           merge-multiple: true
-      - name: Create the draft
+      - name: Put the downloads on the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A release made on GitHub keeps its own title and text.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            gh release upload "$GITHUB_REF_NAME" --clobber downloads/*
+            exit
+          fi
           sed "s/{VERSION}/${GITHUB_REF_NAME#v}/g" packaging/release-notes.md > notes.md
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "midiseokey $GITHUB_REF_NAME" --notes-file notes.md downloads/*

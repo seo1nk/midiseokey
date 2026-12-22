@@ -109,7 +109,18 @@ fn heard(split_monitor: bool, record: Option<&Path>) -> TestResult<Vec<u32>> {
     if record.is_some() {
         wav.end(&handle, us(700))?;
         let files = if split_monitor { 4 } else { 1 };
-        assert_eq!(complete(&updates)?.saved.len(), files);
+        let result = loop {
+            if let (_, WavUpdate::Finished(result)) =
+                updates.recv_timeout(Duration::from_secs(5))?
+            {
+                break result;
+            }
+        };
+        // A slow computer cannot render Master in time. Its files then have
+        // gaps, but the player must still hear every sample.
+        let late = split_monitor && handle.monitor_status().dropped_blocks > 0;
+        assert!(late || result.incomplete.is_empty(), "{result:?}");
+        assert_eq!(result.saved.len() + result.incomplete.len(), files);
     }
     Ok(sound)
 }

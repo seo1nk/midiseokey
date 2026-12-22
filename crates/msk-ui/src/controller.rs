@@ -74,8 +74,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 pub(crate) use timeline::DisplayTarget;
 
-/// Relative directory where explicit recordings, retrospective takes, and crash recoveries are written.
-pub const RECORDINGS_DIR: &str = "recordings";
+/// Folder for recordings, saved clips and recovered takes. An app started from
+/// Finder or the Start menu has no useful working directory.
+#[must_use]
+pub fn recordings_dir() -> PathBuf {
+    dirs::audio_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_default()
+        .join("midiseokey")
+}
 /// Number of horizontal density buckets rendered on the seek-bar minimap.
 pub const MINIMAP_BUCKET_COUNT: usize = 128;
 /// Default keyboard proportion of viewport height (`20%`).
@@ -509,7 +516,7 @@ impl AppController {
 
         // Enumerate MIDI input ports without failing startup if none exist.
         let midi_ports = list_input_ports().unwrap_or_default();
-        let (recorder, updates) = RecordingWorker::start(None, RECORDINGS_DIR.into())?;
+        let (recorder, updates) = RecordingWorker::start(None, recordings_dir())?;
         let (recording, wav_updates) = recording::Recording::new();
 
         let (capture, capture_writer) = CaptureSettings::load(cx);

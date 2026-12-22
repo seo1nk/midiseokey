@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はWAV-01のMaster録音。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はWAV-02のPart別WAV。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -21,7 +21,7 @@ Part別のMIDI保存・再読込までの確認範囲を示す。今後の変更
 
 | 利用場面 | 現在の確認範囲 | 残る確認・開発 |
 |---|---|---|
-| UC-2 単体録音 | Macの仮想CoreMIDI入力で2チャンネルの打鍵・離鍵・CC64を送り、通常録音と直近2分の両方を保存。再読込で6イベントが一致し、内蔵音源の出力を確認 | USB実機の遅延、長時間負荷、WAV |
+| UC-2 単体録音 | Macの仮想CoreMIDI入力で2チャンネルの打鍵・離鍵・CC64を送り、通常録音と直近2分の両方を保存。再読込で6イベントが一致し、内蔵音源の出力を確認 | USB実機の遅延、WAVを含む長時間負荷 |
 | UC-5 独立した複数のMIDIキーボード | [同名の仮想CoreMIDI入力2つ](../crates/msk-midi/tests/virtual_inputs.rs)で同音とペダルの入力元を識別。アプリで仮想鍵盤2台＋ペダル1台の同時接続を確認。鍵域分割とペダル指定を含む[入出力テスト](../crates/msk-audio/tests/part_routing.rs)で通常・直近保存を再読込。非表示・ミュートのPartだけを録音する[選択テスト](../crates/msk-audio/tests/part_mix.rs)と[16入力の発音中にゲインを変えるテスト](../crates/msk-audio/tests/rt_no_alloc.rs)も実施。[別トラック保存と再生](../crates/msk-audio/tests/part_file.rs)で打鍵差・CC88・別体ペダルを確認 | 独立したUSB実機での演奏・抜線・再接続 |
 | UC-3 再生 | SMF Format 0/1、速度・シーク・ループ、[再生Part一覧](../crates/msk-ui/src/control_view/song_parts.rs)、Part別の表示切替と色・記号の個別指定 | Part別の音源の選択 |
 | UC-4 作品出力 | MIDI保存と再生が可能 | WAVと動画の生成、完成ファイル検査 |
@@ -111,7 +111,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 
 設計書 [第8.2節](architecture.md#sec-8-2)。まずOUT-01のMasterを録音し、OUT-04の補正を個別WAVに適用する。
 
-- [ ] **WAV-01** MIDIのみ、WAVのみ、両方を選べるようにする。MasterのFX後を24 bit PCMまたは32 bit floatで保存し、Monitor専用音を含めない。
+- [x] **WAV-01** MIDIのみ、WAVのみ、両方を選べるようにする。MasterのFX後を24 bit PCMまたは32 bit floatで保存し、Monitor専用音を含めない。[録音テスト](../crates/msk-audio/tests/master_recording.rs)でDirectとLow latencyの両方について、FXの遅延補正、MIDIと共通の起点、停止直前の音、内蔵ピアノの除外を確認。過負荷、出力停止、保存先の異常では完成ファイルを作らない。Macの内蔵出力で10秒の無音録音と、アプリからの録音・停止・録音中の終了を確認。外部音源と長時間録音は未確認。
 - [ ] **WAV-02** Part別WAVの出力を追加する。個別FX後と全体ミックスを同じ起点・長さで保存し、遅れて入ったPartの無音と音源遅延を確認する。
 - [ ] **WAV-03** バックグラウンド書き込み、ヘッダの定期更新、4 GiBを超える録音と復旧を実装する。ディスク満杯・強制終了・書き込み遅延でも不完全な出力を明示し、復旧可否を記録する。
 

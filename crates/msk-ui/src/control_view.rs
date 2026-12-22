@@ -12,6 +12,7 @@ mod part_style;
 mod mixer;
 mod song_parts;
 mod reassign;
+mod recording;
 mod sound;
 mod transport;
 

@@ -24,12 +24,17 @@ const STARTING: u8 = 1;
 const SPLIT: u8 = 2;
 const STOPPING: u8 = 3;
 const BLOCKS: usize = 32;
+// The PCM reader writes files, so it needs seconds of slack rather than blocks.
+// 5.4 s at 48 kHz or 1.3 s at 192 kHz, whatever the device buffer size.
+const TAP_FRAMES: usize = 1 << 18;
+const TAP_BLOCKS: usize = 1 << 13;
 
 #[derive(Default)]
 struct State {
     feed: Arc<crate::broadcast::Feed>,
     mode: AtomicU8,
-    tapped: AtomicBool,
+    // Readers currently wanting PCM. Nothing is copied while it is zero.
+    taps: AtomicUsize,
     peaks: [AtomicU32; 2],
     raw_ms: AtomicU32,
     effective_ms: AtomicU32,
@@ -91,12 +96,94 @@ impl MasterBlock {
 }
 
 /// Single non-blocking PCM reader. Frame gaps identify dropped output.
-pub struct MasterOutput(Consumer<MasterBlock>);
+pub struct MasterOutput {
+    state: Arc<State>,
+    heads: Consumer<TapHead>,
+    pcm: Consumer<f32>,
+}
 
 impl MasterOutput {
     /// Returns the oldest available sub-block without waiting.
     pub fn try_read(&mut self) -> Option<MasterBlock> {
-        self.0.pop().ok()
+        let head = self.heads.pop().ok()?;
+        let mut block = MasterBlock {
+            start_frame: head.start_frame,
+            frames: head.frames,
+            left: [0.; MAX_PLUGIN_BLOCK_FRAMES],
+            right: [0.; MAX_PLUGIN_BLOCK_FRAMES],
+        };
+        for channel in [&mut block.left, &mut block.right] {
+            self.pcm
+                .pop_entire_slice(&mut channel[..head.frames])
+                .ok()?;
+        }
+        Some(block)
+    }
+
+    pub(crate) fn switch(&self) -> TapSwitch {
+        TapSwitch(self.state.clone())
+    }
+}
+
+/// Counts the takes that need PCM, so that one can start while another ends.
+#[derive(Clone)]
+pub(crate) struct TapSwitch(Arc<State>);
+
+impl TapSwitch {
+    pub fn open(&self) {
+        self.0.taps.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn close(&self) {
+        self.0.taps.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct TapHead {
+    start_frame: u64,
+    frames: usize,
+}
+
+struct Tap {
+    heads: Producer<TapHead>,
+    pcm: Producer<f32>,
+}
+
+impl Tap {
+    fn new(state: Arc<State>) -> (Self, MasterOutput) {
+        let (heads, head_rx) = RingBuffer::new(TAP_BLOCKS);
+        let (mut pcm, mut pcm_rx) = RingBuffer::new(TAP_FRAMES * 2);
+        // Touch every page now. The callback must not be the first to do so.
+        let mut page = [0f32; 4096];
+        for _ in 0..TAP_FRAMES * 2 / page.len() {
+            let _ = pcm.push_entire_slice(&page);
+            let _ = pcm_rx.pop_entire_slice(&mut page);
+        }
+        (
+            Self { heads, pcm },
+            MasterOutput {
+                state,
+                heads: head_rx,
+                pcm: pcm_rx,
+            },
+        )
+    }
+
+    fn push(&mut self, state: &State, start_frame: u64, left: &[f32], right: &[f32]) {
+        if state.taps.load(Ordering::Acquire) == 0 || self.heads.is_abandoned() {
+            return;
+        }
+        if self.heads.slots() == 0 || self.pcm.slots() < left.len() + right.len() {
+            state.drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Publish the header last so a reader never sees a partial block.
+        let _ = self.pcm.push_entire_slice(left);
+        let _ = self.pcm.push_entire_slice(right);
+        let _ = self.heads.push(TapHead {
+            start_frame,
+            frames: left.len(),
+        });
     }
 }
 
@@ -109,23 +196,23 @@ pub(crate) struct Control {
 pub(crate) struct Monitor {
     local: crate::broadcast::Stage,
     state: Arc<State>,
-    output: Option<Producer<MasterBlock>>,
+    output: Option<Tap>,
     split: Option<Box<Split>>,
 }
 
 pub(crate) fn pair() -> (Control, Monitor) {
     let state = Arc::<State>::default();
-    let (tx, rx) = RingBuffer::new(BLOCKS);
+    let (tap, output) = Tap::new(state.clone());
     (
         Control {
             state: state.clone(),
-            output: Some(MasterOutput(rx)),
+            output: Some(output),
             commands: None,
         },
         Monitor {
             local: Default::default(),
             state,
-            output: Some(tx),
+            output: Some(tap),
             split: None,
         },
     )
@@ -134,8 +221,13 @@ pub(crate) fn pair() -> (Control, Monitor) {
 impl Control {
     pub fn take_output(&mut self) -> Option<MasterOutput> {
         let output = self.output.take()?;
-        self.state.tapped.store(true, Ordering::Release);
+        output.switch().open();
         Some(output)
+    }
+
+    /// The same single reader, idle until its switch is opened.
+    pub fn take_idle_output(&mut self) -> Option<MasterOutput> {
+        self.output.take()
     }
 
     pub fn status(&self, direct: &crate::AudioTelemetrySnapshot) -> MonitorStatus {
@@ -236,7 +328,7 @@ impl Control {
 
 fn publish(
     state: &State,
-    output: &mut Option<Producer<MasterBlock>>,
+    output: &mut Option<Tap>,
     start_frame: u64,
     output_epoch: u64,
     left: &[f32],
@@ -249,32 +341,14 @@ fn publish(
     state
         .feed
         .publish_for(output_epoch, start_frame, left, right);
-    if !state.tapped.load(Ordering::Acquire) {
-        return;
+    if let Some(tap) = output {
+        tap.push(state, start_frame, left, right);
     }
-    let Some(tx) = output else { return };
-    if tx.is_abandoned() {
-        return;
-    }
-    if tx.slots() == 0 {
-        state.drops.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let frames = left.len();
-    let mut block = MasterBlock {
-        start_frame,
-        frames,
-        left: [0.; MAX_PLUGIN_BLOCK_FRAMES],
-        right: [0.; MAX_PLUGIN_BLOCK_FRAMES],
-    };
-    block.left[..frames].copy_from_slice(left);
-    block.right[..frames].copy_from_slice(right);
-    let _ = tx.push(block);
 }
 
 struct Rack {
     arena: SlotArena,
-    output: Option<Producer<MasterBlock>>,
+    output: Option<Tap>,
 }
 
 #[derive(Default)]
@@ -512,13 +586,18 @@ impl Worker {
         }
     }
 
-    fn stale(&self, block: &Header) -> bool {
+    fn stale(&self, block: &Header, output: &mut Option<Tap>) -> bool {
         if block.generation == self.handoff.generation.load(Ordering::Acquire) {
             return false;
         }
-        // All notes off cancels pending sound deliberately.
         if block.generation >= self.handoff.panic_boundary.load(Ordering::Relaxed) {
             self.state.drops.fetch_add(1, Ordering::Relaxed);
+        } else if let Some(tap) = output {
+            // All notes off cancels pending sound deliberately. A recording
+            // keeps that silence instead of reporting lost audio.
+            let silence = &[0.; MAX_PLUGIN_BLOCK_FRAMES][..block.frames];
+            let start = block.transport.continuous_time_samples as u64;
+            tap.push(&self.state, start, silence, silence);
         }
         true
     }
@@ -547,7 +626,7 @@ impl Worker {
             if self.events.pop_entire_slice(events).is_err() {
                 break;
             }
-            if self.stale(&block) {
+            if self.stale(&block, &mut rack.output) {
                 continue;
             }
             if block.generation != generation {
@@ -558,7 +637,7 @@ impl Worker {
             let l = &mut left[..block.frames];
             let r = &mut right[..block.frames];
             self.parts.render(&mut rack.arena, &block, events, l, r);
-            if self.stale(&block) {
+            if self.stale(&block, &mut rack.output) {
                 continue;
             }
             publish(

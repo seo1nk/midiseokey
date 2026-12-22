@@ -19,6 +19,7 @@ pub mod error;
 pub mod latency;
 mod monitor;
 mod output;
+mod recording;
 pub mod scheduler;
 pub mod slicer;
 pub mod telemetry;
@@ -42,6 +43,7 @@ pub use latency::{
 };
 pub use monitor::{MasterBlock, MasterOutput, MonitorStatus};
 pub use output::{AudioOutputDeviceInfo, OutputMode, OutputSettings, list_output_devices};
+pub use recording::{MasterRecorder, WavFormat, WavUpdate};
 pub use scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };

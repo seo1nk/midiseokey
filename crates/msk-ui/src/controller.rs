@@ -31,6 +31,7 @@ mod appearance;
 mod broadcast;
 mod input_session;
 mod inputs;
+mod recording;
 mod timeline;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
@@ -410,7 +411,7 @@ pub struct AppController {
     // Retrospective buffer, explicit recording, & crash-safe WAL
     recorder: RecordingWorker,
     crash_recovery: Option<CrashRecoveryInfo>,
-    is_recording: bool,
+    recording: recording::Recording,
     recording_notice: Option<(String, Task<()>)>,
 
     // SMF playback, minimap, speed & A-B loop
@@ -494,6 +495,7 @@ impl AppController {
         // Enumerate MIDI input ports without failing startup if none exist.
         let midi_ports = list_input_ports().unwrap_or_default();
         let (recorder, updates) = RecordingWorker::start(None, RECORDINGS_DIR.into())?;
+        let (recording, wav_updates) = recording::Recording::new();
 
         let (capture, capture_writer) = CaptureSettings::load(cx);
         let now_us = clock.now_us();
@@ -520,7 +522,7 @@ impl AppController {
             pc_held: HeldMidi::default(),
             recorder,
             crash_recovery: None,
-            is_recording: false,
+            recording,
             recording_notice: None,
             song: None,
             song_generation: 0,
@@ -587,6 +589,9 @@ impl AppController {
                 .push(spawn_recording_task(updates, cx));
             controller
                 ._background_tasks
+                .push(recording::Recording::listen(wav_updates, cx));
+            controller
+                ._background_tasks
                 .push(spawn_maintenance_task(cx));
             if let Some(path) = initial_midi_path {
                 controller.load_smf_from_path(path, cx);
@@ -600,11 +605,16 @@ impl AppController {
         // completion asynchronously; the main thread never joins the disk worker.
         let owner = entity.clone();
         cx.on_app_quit(move |cx| {
-            let (done, collector, settings) = owner.update(cx, |controller, cx| {
+            let (done, wav, collector, settings) = owner.update(cx, |controller, cx| {
                 controller.inputs.clear();
                 controller.release_pc_keys(cx);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 controller.clear_vst3_editor();
+                let wav = controller.recording.close().map(|writer| {
+                    cx.background_spawn(async move {
+                        let _ = writer.join();
+                    })
+                });
                 let collector = controller.audio.take().map(|(handle, stream)| {
                     drop(handle);
                     let worker = stream.stop();
@@ -616,9 +626,12 @@ impl AppController {
                     controller.status_message = err.to_string();
                 }
                 let settings = controller.input_writer.take().map(InputWriter::finish);
-                (controller.recorder.completion(), collector, settings)
+                (controller.recorder.completion(), wav, collector, settings)
             });
             async move {
+                if let Some(writer) = wav {
+                    writer.await;
+                }
                 if let Some(worker) = collector {
                     worker.await;
                 }
@@ -1175,25 +1188,6 @@ impl AppController {
     // Recording, Retrospective Capture & Crash Recovery
     // -------------------------------------------------------------------------
 
-    /// Starts or stops explicit recording. The worker exports completed takes.
-    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        let next = !self.is_recording;
-        match self.recorder.set_recording_at(next, self.clock.now_us()) {
-            Ok(()) => {
-                self.is_recording = next;
-                self.refresh_app_nap_guard();
-                self.status_message = if next {
-                    "Recording live MIDI…"
-                } else {
-                    "Saving recording..."
-                }
-                .into();
-            }
-            Err(err) => self.status_message = err.to_string(),
-        }
-        cx.notify();
-    }
-
     /// Cut by the live input clock, independent of transport and playback speed.
     pub(crate) fn save_recent(&mut self, cx: &mut Context<Self>) {
         let message = match self.recorder.save_recent(self.clock.now_us()) {
@@ -1350,6 +1344,12 @@ impl AppController {
         if status.pending || status.split == split {
             return;
         }
+        if self.is_recording_wav() {
+            // Both the latency and the source of the mix would change mid-file.
+            self.status_message = "Stop recording before switching the monitor.".into();
+            cx.notify();
+            return;
+        }
         let volume = f64::from(self.sound_level(SoundLevel::Piano)) / 100.0;
         let rate = self.sample_rate;
         let routes = piano_routes(&self.input_layout, &self.master_pianos);
@@ -1397,6 +1397,12 @@ impl AppController {
         settings: &OutputSettings,
         cx: &mut Context<Self>,
     ) -> Result<(), UiError> {
+        if self.is_recording_wav() {
+            return Err(AudioError::Stream(
+                "Stop recording before changing the audio output.".into(),
+            )
+            .into());
+        }
         let changed_rate = self.sample_rate != settings.sample_rate;
         let mut warning = None;
         if let Some((handle, stream)) = &mut self.audio {
@@ -2016,7 +2022,7 @@ impl AppController {
 
     fn refresh_app_nap_guard(&mut self) {
         let should_guard =
-            self.view_only_window.is_some() || self.playing_requested() || self.is_recording;
+            self.view_only_window.is_some() || self.playing_requested() || self.is_recording();
         if should_guard && self._app_nap_guard.is_none() {
             self._app_nap_guard = Some(AppNapGuard::acquire(
                 "midiseokey real-time audio and OBS ViewOnly rendering",
@@ -2118,12 +2124,6 @@ impl AppController {
     #[must_use]
     pub const fn obs_visual_offset_ms(&self) -> f32 {
         self.capture.offset_ms
-    }
-
-    /// Returns `true` if explicit MIDI recording is active.
-    #[must_use]
-    pub const fn is_recording(&self) -> bool {
-        self.is_recording
     }
 
     /// Returns the number of events currently held in the retrospective ring buffer.

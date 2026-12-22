@@ -349,31 +349,36 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
     let _unread = handle.take_master_output();
     let mut l = [0.; 513];
     let mut r = [0.; 513];
-    assert_no_rt_alloc("direct PCM tap and full FIFO", || {
-        for i in 0..20 {
+    // 262,144 frames fit, however long the device buffer is.
+    assert_no_rt_alloc("direct PCM tap", || {
+        for i in 0..511 {
             kernel.process_stereo(&mut l, &mut r, i * 10_688);
         }
     });
-    assert_eq!(handle.monitor_status().dropped_blocks, 8);
+    assert_eq!(handle.monitor_status().dropped_blocks, 0);
+    assert_no_rt_alloc("full PCM tap", || {
+        kernel.process_stereo(&mut l, &mut r, 511 * 10_688);
+    });
+    assert_eq!(handle.monitor_status().dropped_blocks, 1);
     let mut part = msk_audio::SlotArena::new(48_000, 10.);
     let mut piano = Box::new(msk_plugin::BuiltInPianoProcessor::new());
     piano.prepare(48_000., 512)?;
     part.insert_slot(0, Box::new(msk_audio::PluginSlot::new(piano)), None)?;
     handle.insert_processor(2, Box::new(SimulatedHighPdcFxProcessor::new(4096)), None)?;
     handle.start_split_monitor_with_parts(0.9, vec![(1, part)])?;
-    handle.push_live_midi(TimestampedMidiEvent::note_on(214_000, 0, 60, 100, 0, 0))?;
+    handle.push_live_midi(TimestampedMidiEvent::note_on(5_480_000, 0, 60, 100, 0, 0))?;
     assert_no_rt_alloc("enter split and submit variable blocks", || {
-        kernel.process_stereo(&mut l, &mut r, 214_000);
+        kernel.process_stereo(&mut l, &mut r, 5_480_000);
     });
     assert!(handle.monitor_status().split);
     handle.set_monitor_volume(0.5)?;
     handle.panic()?;
     assert_no_rt_alloc("split volume and panic", || {
-        kernel.process_stereo(&mut l, &mut r, 225_000);
+        kernel.process_stereo(&mut l, &mut r, 5_491_000);
     });
     handle.set_split_monitor(false, 0.9)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let mut now = 236_000;
+    let mut now = 5_502_000;
     while handle.monitor_status().pending {
         assert_no_rt_alloc("return to direct", || {
             kernel.process_stereo(&mut l, &mut r, now);

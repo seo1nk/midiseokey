@@ -8,15 +8,17 @@ use std::thread::{Builder, JoinHandle};
 pub(super) struct Take {
     tracks: TrackHistory,
     origin: Option<u64>,
+    stamp: Option<u64>,
     chunks: Vec<Vec<TimestampedMidiEvent>>,
     len: usize,
 }
 
 impl Take {
-    pub(super) fn new(tracks: TrackHistory, origin: Option<u64>) -> Self {
+    pub(super) fn new(tracks: TrackHistory, origin: Option<u64>, stamp: Option<u64>) -> Self {
         Self {
             tracks,
             origin,
+            stamp,
             ..Default::default()
         }
     }
@@ -66,9 +68,13 @@ enum Job {
 
 impl Job {
     fn save(self, dir: &Path) -> Result<RecordingUpdate, MidiError> {
+        let mut stamp = None;
         let (prefix, bytes, truncated) = match self {
             Self::Recovery(report, _) => ("recovered", recovered_smf(&report)?, false),
-            Self::Explicit(take, stop) => ("rec", take.write(stop)?, false),
+            Self::Explicit(take, stop) => {
+                stamp = take.stamp;
+                ("rec", take.write(stop)?, false)
+            }
             Self::Retrospective(mut snapshot, Some(now), tracks) => {
                 let tracks = tracks.compile()?;
                 tracks.prepare(&mut snapshot);
@@ -95,7 +101,7 @@ impl Job {
                 ("retro_take", bytes, false)
             }
         };
-        let path = session::save(dir, prefix, &bytes)?;
+        let path = session::save(dir, prefix, &bytes, stamp)?;
         Ok(if truncated {
             RecordingUpdate::Status(format!(
                 "Buffer full · saved partial MIDI → {}",
@@ -222,7 +228,7 @@ mod tests {
         // Deliberately withhold the acknowledgement while capturing a new take.
         recorder.resolve(&path, false)?;
         recorder.resolve(&path, true)?;
-        recorder.handle(Command::Start(Some(1)))?;
+        recorder.handle(Command::Start(Some(1), None))?;
         recorder.capture(TimestampedMidiEvent::note_on(2, 0, 72, 90, 0, 0));
         recorder.capture(TimestampedMidiEvent::note_off(3, 0, 72, 0, 0, 0));
         recorder.handle(Command::Stop(Some(4)))?;
@@ -249,7 +255,7 @@ mod tests {
         };
         let (updates, _) = async_channel::unbounded();
         let mut recorder = Recorder::new(None, updates, Arc::default(), exporter);
-        recorder.handle(Command::Start(None))?;
+        recorder.handle(Command::Start(None, None))?;
         recorder.capture(TimestampedMidiEvent::note_on(1, 0, 60, 120, 0, 0));
         recorder.handle(Command::Retrospective(Some(2)))?;
         for i in 3..10_003 {

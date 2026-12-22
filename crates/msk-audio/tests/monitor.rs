@@ -280,9 +280,14 @@ fn panic_discards_in_flight_master_audio_without_silencing_the_next_note() -> Te
     let deadline = Instant::now() + TIMEOUT;
     loop {
         if let Some(block) = output.try_read() {
-            assert_eq!(block.start_frame, 128);
             assert_eq!(handle.monitor_status().dropped_blocks, 0);
-            break;
+            if block.start_frame == 128 {
+                assert_eq!(block.left(), [0.125; 128]);
+                break;
+            }
+            // The cancelled block keeps its place on the clock, without sound.
+            assert_eq!(block.start_frame, 0);
+            assert_eq!(block.left(), [0.; 128]);
         }
         assert!(Instant::now() < deadline);
         thread::yield_now();

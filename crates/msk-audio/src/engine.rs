@@ -272,6 +272,11 @@ impl AudioEngineHandle {
         self.monitor.take_output()
     }
 
+    /// Claim that same reader for a recorder that only sometimes needs PCM.
+    pub(crate) fn take_idle_master_output(&mut self) -> Option<crate::MasterOutput> {
+        self.monitor.take_idle_output()
+    }
+
     /// Sends a raw [`AudioCommand`] over the lock-free SPSC command ring.
     pub fn send_command(&mut self, cmd: AudioCommand) -> Result<(), AudioError> {
         self.ensure_connected()?;

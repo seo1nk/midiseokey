@@ -76,7 +76,10 @@ The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume**
 - In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
 - In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response. **Song offset** shifts file playback in both windows.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
-- **Record** starts a full MIDI take. **Stop recording** saves it to `./recordings/`.
+- **Record** starts a full take. **Stop recording** saves it to `./recordings/`.
+- The label beside **Record** shows what is captured. Click it to choose **MIDI**, **WAV** or **MIDI + WAV**, and 24-bit PCM or 32-bit float. MIDI is the default and the choice is remembered.
+- WAV contains the Master mix after effects, including a playing song. Output faders, test tones and the piano heard through Low latency monitoring are left out. Files recorded together share a name and starting point.
+- If audio is lost or the disk fails, the WAV is kept as `*.incomplete.wav` with a message. MIDI recording continues. A crash leaves an unfinished `*.wav.part` that cannot be recovered yet.
 
 ### Record named MIDI tracks
 

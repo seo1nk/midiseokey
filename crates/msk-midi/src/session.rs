@@ -17,8 +17,13 @@ fn unix_ms() -> u128 {
         .as_millis()
 }
 
-pub(crate) fn save(dir: &Path, prefix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    save_at(dir, prefix, bytes, unix_ms())
+pub(crate) fn save(
+    dir: &Path,
+    prefix: &str,
+    bytes: &[u8],
+    stamp: Option<u64>,
+) -> io::Result<PathBuf> {
+    save_at(dir, prefix, bytes, stamp.map_or_else(unix_ms, u128::from))
 }
 
 fn save_at(dir: &Path, prefix: &str, bytes: &[u8], ms: u128) -> io::Result<PathBuf> {

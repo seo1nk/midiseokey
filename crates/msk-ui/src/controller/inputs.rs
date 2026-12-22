@@ -316,7 +316,7 @@ impl AppController {
         mode: Activation,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.is_recording && layout != self.input_layout {
+        if self.is_recording() && layout != self.input_layout {
             return Err("Stop recording before changing MIDI assignments.".into());
         }
         layout.validate_saved()?;

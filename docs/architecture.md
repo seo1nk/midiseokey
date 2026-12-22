@@ -10,10 +10,10 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 
 | 境界 | 現在 | 移行先 |
 |---|---|---|
-| 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧 | 個別WAV |
+| 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧、MasterのWAV録音 | 個別WAV |
 | 音声 | 通常は1つの`SlotArena`を使用。VST3選択時は内蔵ピアノのMonitorとVST3＋FXのMasterを分離可能。MasterでPart専用の内蔵ピアノと遅延をそろえ、別デバイスへ送出 | Part別の外部音源・FX、Masterの収録、機器間のクロック差補正 |
 | 表示 | 共通の演奏履歴をControlはMonitor、ViewOnlyはMasterの時刻で投影。Part別の色・記号 | 動画出力の固定時刻 |
-| ファイル | SMF読込・録音、直近2分保存、WAL復旧 | WAV同時録音、MIDIからのWAVバウンス、音声付き動画出力 |
+| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音 | MIDIからのWAVバウンス、音声付き動画出力 |
 
 ### 1.1 処理を分ける原則
 
@@ -99,7 +99,7 @@ flowchart TD
 | **AudioUnit ホスト (macOS)** | `objc2`, `objc2-audio-toolbox`, `objc2-core-audio-kit`, `objc2-app-kit` | Apple Silicon Mac 上で Ivory II / Ivory 3 双方をネイティブ動作させる AUv2 ホスト、3系統の純正 GUI ローダ、`NSWindow` 透過影制御および App Nap 抑止に使用。 |
 | **オフスクリーン GPU & 動画出力 (Phase 2)** | macOS: `objc2-metal`, `objc2-core-video`, `objc2-av-foundation` / Win: `windows` (`Direct3D11`, `DirectWrite`, `MediaFoundation`) + Pure Rust `.mov` Muxer | `wgpu` を追加せず `gpui` と同じ OS ネイティブ GPU & フォント基盤で描画し、`CVMetalTextureCache` / `MFCreateDXGISurfaceBuffer` でハードウェア H.264 エンコーダへ **GPU ゼロコピー供給**する。 |
 | **ロックフリー同期** | `rtrb`, `triple_buffer` | オーディオスレッド・MIDIスレッド・`gpui` 描画スレッド間の Wait-Free SPSC リングバッファおよび最新パラメータスナップショット共有。 |
-| **WAV 読み書き / 設定 / エラー** | `hound` 等を検討、`serde` + `serde_json`, `thiserror` / `anyhow` | クラッシュ耐性付き WAV 出力、設定の永続化、ライブラリ層（`thiserror`）とバイナリ層（`anyhow`）のエラー型分離。 |
+| **WAV 読み書き / 設定 / エラー** | WAVは自前の書き込み処理、`serde` + `serde_json`, `thiserror` / `anyhow` | クラッシュ耐性付き WAV 出力、設定の永続化、ライブラリ層（`thiserror`）とバイナリ層（`anyhow`）のエラー型分離。 |
 
 ---
 
@@ -443,6 +443,17 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 - **取り出し位置**。個別WAVは各Partの音源・FX後、Master WAVはミックスと全体FX後のPCMから作る。分離したMonitorの音、試聴用音量、OBSの映像補正は含めない。全体FXの有無により個別ファイルの単純和とMasterは異なり得る。
 - **共通の開始・停止**。録音操作に共通時刻を付け、MIDIと各PCMのサンプル位置に変換する。各ファイルで経路ごとの遅延を補正し、停止後に残る遅延分を読み出す。同じ起点・長さで保存し、未発音部分は無音を保持する。
 - **書き込み**。ブロック番号付きの事前確保済みPCMを有界キューへ渡し、ワーカーで24 bit PCMまたは32 bit floatを保存する。容量不足、書き込み失敗、キューあふれでは欠落位置と対象を報告する。失敗したファイルを完成扱いにせず、MonitorとMIDI録音を待たせない。
+
+#### Masterの録音（実装済み）
+
+[書き込みスレッド](../crates/msk-audio/src/recording.rs)がMasterのFX後・出力フェーダー前のPCMを読む。録音していない間、音声スレッドはこのPCMをコピーしない。
+
+- **位置合わせ**。録音操作の時刻をテレメトリのアンカーでサンプル位置に変換し、Masterの遅延を足す。停止時も同様に変換し、音源とFXの中に残る音が届くまで待つ。打鍵音はMIDIの時刻より最大1バッファ後ろに入る。
+- **キュー**。262,144フレーム（48 kHzで約5.4秒、192 kHzで約1.3秒）。書き込みがこれ以上遅れると、欠けた区間を無音で埋めて以降の位置を保つ。
+- **ファイル**。録音中は`rec_<開始時刻>.wav.part`、完了後は`rec_<開始時刻>_0.wav`。同時に録ったMIDIも同じ名前になる。欠落、2秒以上の出力停止、書き込み失敗、4 GB到達があれば`.incomplete.wav`として残し、理由を表示する。
+- **All notes off**。取り消した区間は無音として書き、欠落に数えない。
+- **録音中の制限**。WAVの録音中は出力機器とMonitor方式を変更できない。プラグインの遅延が開始時と停止時で異なる場合は、MIDIとずれる可能性を保存時に表示する。
+- **残る制約**。WAVは出力機器のクロック、MIDIはOSのクロックで進む。長い録音では両者の差だけ終端がずれる。録音開始時に鳴っていた音は、最初の1バッファが無音になることがある。強制終了後の復旧と4 GBを超える録音はWAV-03で扱う。
 
 ---
 

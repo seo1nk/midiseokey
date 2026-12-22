@@ -56,10 +56,28 @@ impl ControlWindowView {
             let settings = RecordingSettings { format, ..now };
             formats = formats.child(self.recording_choice(label, settings, cx));
         }
+        let mut files = row().gap_1();
+        for (label, parts) in [("Master", false), ("Master + parts", true)] {
+            let settings = RecordingSettings { parts, ..now };
+            files = files.child(self.recording_choice(label, settings, cx));
+        }
+        let separate = ctrl.separate_part_count();
         let note = if let Some(issue) = ctrl.wav_issue() {
             caption(issue.to_owned()).text_color(rgb(ACCENT_AMBER))
         } else if ctrl.is_recording() {
             caption("Stop recording to change these choices.")
+        } else if now.target.wav() && now.parts && separate > 0 {
+            caption(format!(
+                "Saves Master, {separate} part{} with their own Grand Piano, and one file for \
+                 everything on the shared VST3. All start and end together.",
+                if separate == 1 { "" } else { "s" }
+            ))
+        } else if now.target.wav() && now.parts {
+            caption(
+                "Only Master can be saved now. To separate parts, load a VST3 instrument, choose \
+                 Grand Piano for a part in Parts, then Low latency in Sound.",
+            )
+            .text_color(rgb(ACCENT_AMBER))
         } else {
             caption(
                 "WAV holds the Master mix after effects, including a playing song. \
@@ -79,7 +97,10 @@ impl ControlWindowView {
                             .gap_3()
                             .when(!now.target.wav(), |d| d.opacity(0.5))
                             .child(caption("WAV quality"))
-                            .child(formats),
+                            .child(formats)
+                            .child(divider())
+                            .child(caption("Files"))
+                            .child(files),
                     ),
             )
             .child(note)

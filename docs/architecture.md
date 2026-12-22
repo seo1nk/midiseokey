@@ -10,7 +10,7 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 
 | 境界 | 現在 | 移行先 |
 |---|---|---|
-| 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧、MasterのWAV録音 | 個別WAV |
+| 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧、MasterのWAV録音 | 音源を共有するPartの個別WAV |
 | 音声 | 通常は1つの`SlotArena`を使用。VST3選択時は内蔵ピアノのMonitorとVST3＋FXのMasterを分離可能。MasterでPart専用の内蔵ピアノと遅延をそろえ、別デバイスへ送出 | Part別の外部音源・FX、Masterの収録、機器間のクロック差補正 |
 | 表示 | 共通の演奏履歴をControlはMonitor、ViewOnlyはMasterの時刻で投影。Part別の色・記号 | 動画出力の固定時刻 |
 | ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音 | MIDIからのWAVバウンス、音声付き動画出力 |
@@ -233,7 +233,7 @@ pub struct SmfNoteSpan {
 
 #### Partと入力元の識別
 
-[Partのデータモデル](../crates/msk-core/src/part.rs)と、接続成功時に機器ごとの既定Partを作る処理を実装済み。接続時は一覧の表示位置が変わっても、選択したOSのエンドポイントIDを照合する。[起動時の復元](../crates/msk-ui/src/controller/input_session.rs)では、設定ファイルがないときだけ識別可能な先頭の機器を選ぶ。全機器をOffで保存した場合は入力を開かない。保存済みの機器が不在でもPartを残し、他の機器を元の出力チャンネルで開く。Part別の音源とWAV録音は今後実装する。
+[Partのデータモデル](../crates/msk-core/src/part.rs)と、接続成功時に機器ごとの既定Partを作る処理を実装済み。接続時は一覧の表示位置が変わっても、選択したOSのエンドポイントIDを照合する。[起動時の復元](../crates/msk-ui/src/controller/input_session.rs)では、設定ファイルがないときだけ識別可能な先頭の機器を選ぶ。全機器をOffで保存した場合は入力を開かない。保存済みの機器が不在でもPartを残し、他の機器を元の出力チャンネルで開く。Part別の外部音源は今後実装する。
 
 設定済みのPartがある間は、機器がすべて外れていてもバックグラウンドで約1秒ごとに一覧を取得する。macOSでは列挙用のCoreMIDIクライアントを再利用する。IDが再び一意に見つかると自動接続する。`Offline devices` で別機器へ移す場合は、未割り当ての入力を指定し、[対象機器の参照だけを更新](../crates/msk-ui/src/control_view/reassign.rs)する。Part ID、名前、分割、レイヤー、ペダルの送信先を保持する。
 
@@ -454,6 +454,13 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 - **All notes off**。取り消した区間は無音として書き、欠落に数えない。
 - **録音中の制限**。WAVの録音中は出力機器とMonitor方式を変更できない。プラグインの遅延が開始時と停止時で異なる場合は、MIDIとずれる可能性を保存時に表示する。
 - **残る制約**。WAVは出力機器のクロック、MIDIはOSのクロックで進む。長い録音では両者の差だけ終端がずれる。録音開始時に鳴っていた音は、最初の1バッファが無音になることがある。強制終了後の復旧と4 GBを超える録音はWAV-03で扱う。
+
+#### Part別の録音（実装済み）
+
+- **取り出し**。[Masterワーカー](../crates/msk-audio/src/monitor/parts.rs)が、経路間の遅延補正後・加算前のPCMを経路ごとのキューへ渡す。全ファイルは同じフレームで始まり、同じフレームで終わる。32 bit floatでは各ファイルの和がMasterと一致する。キューは専用音源のPartがあるときだけ、経路ごとに約2 MiBを確保する。
+- **対象**。Low latencyで専用の内蔵ピアノを持つPartと、共有音源の経路。共有音源のPart、PC鍵盤、再生曲は音源の中で混ざるため分離できない。Directは経路が1つなのでMasterだけを保存する。
+- **ファイル**。Masterは`rec_<開始時刻>_0.wav`、共有音源は`rec_<開始時刻>_shared_0.wav`、Partは`rec_<開始時刻>_part<番号>_<名前>_0.wav`。番号はParts画面の並び順。ファイル名に使えない文字は置き換える。
+- **失敗**。欠落と書き込み失敗はファイルごとに判定する。1つが失敗しても残りの録音を続ける。
 
 ---
 

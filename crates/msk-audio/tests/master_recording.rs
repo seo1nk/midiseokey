@@ -1,7 +1,7 @@
 //! WAV-01 offline Master takes against the MIDI clock, the dry monitor and faults.
 use msk_audio::{
-    AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, AudioError, MasterRecorder, WavFormat,
-    WavUpdate, create_audio_engine,
+    AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, AudioError, MasterRecorder,
+    PluginSlot, SlotArena, WavFormat, WavRequest, WavResult, WavUpdate, create_audio_engine,
 };
 use msk_midi::{load_smf_file, recording::RecordingWorker, stamp_raw_midi_message};
 use msk_plugin::{
@@ -10,7 +10,11 @@ use msk_plugin::{
 };
 use std::{
     path::Path,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -20,7 +24,13 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const BLOCK: u64 = 256;
 
 /// One full-scale sample per key, so any other sound in the file is a leak.
-struct Impulse(Option<Receiver<()>>);
+#[derive(Default)]
+struct Impulse {
+    gate: Option<Receiver<()>>,
+    /// Frame up to which the chain has rendered.
+    done: Arc<AtomicI64>,
+}
+
 impl RealtimeAudioProcessor for Impulse {
     fn name(&self) -> &str {
         "Impulse"
@@ -37,9 +47,9 @@ impl RealtimeAudioProcessor for Impulse {
         l: &mut [f32],
         r: &mut [f32],
         events: &[SampleAccurateEvent],
-        _: &ProcessTransportContext,
+        ctx: &ProcessTransportContext,
     ) {
-        if let Some(gate) = self.0.take() {
+        if let Some(gate) = self.gate.take() {
             let _ = gate.recv_timeout(TIMEOUT);
         }
         l.fill(0.);
@@ -50,6 +60,8 @@ impl RealtimeAudioProcessor for Impulse {
                 r[event.sample_offset as usize] = -0.25;
             }
         }
+        let end = ctx.continuous_time_samples + l.len() as i64;
+        self.done.store(end, Ordering::Release);
     }
 }
 
@@ -59,6 +71,8 @@ struct Rig {
     wav: MasterRecorder,
     updates: Receiver<(u64, WavUpdate)>,
     frame: u64,
+    /// None if the test wants the Master chain to fall behind.
+    done: Option<Arc<AtomicI64>>,
 }
 
 fn us(frame: u64) -> u64 {
@@ -68,7 +82,9 @@ fn us(frame: u64) -> u64 {
 impl Rig {
     fn new(gate: Option<Receiver<()>>) -> Result<Self, AudioError> {
         let (mut handle, audio) = create_audio_engine(AudioEngineConfig::default())?;
-        handle.insert_processor(0, Box::new(Impulse(gate)), None)?;
+        let done = Arc::<AtomicI64>::default();
+        let paced = gate.is_none().then(|| done.clone());
+        handle.insert_processor(0, Box::new(Impulse { gate, done }), None)?;
         let (tx, updates) = mpsc::channel();
         let wav = MasterRecorder::start(&mut handle, move |id, update| {
             let _ = tx.send((id, update));
@@ -79,6 +95,7 @@ impl Rig {
             wav,
             updates,
             frame: 0,
+            done: paced,
         })
     }
 
@@ -91,8 +108,26 @@ impl Rig {
             self.audio.process_stereo(&mut l, &mut r, us(self.frame));
             peak = l.iter().fold(peak, |p, s| p.max(s.abs()));
             self.frame += BLOCK;
+            self.pace();
         }
         peak
+    }
+
+    /// Tests render faster than real time. Do not overload the Master worker.
+    fn pace(&self) {
+        let status = self.handle.monitor_status();
+        let Some(done) = self
+            .done
+            .as_ref()
+            .filter(|_| status.split && !status.pending)
+        else {
+            return;
+        };
+        let target = self.frame.saturating_sub(8 * BLOCK) as i64;
+        let deadline = Instant::now() + TIMEOUT;
+        while done.load(Ordering::Acquire) < target && Instant::now() < deadline {
+            thread::sleep(Duration::from_micros(100));
+        }
     }
 
     fn note(&mut self, frame: u64) -> TestResult {
@@ -104,12 +139,37 @@ impl Rig {
 
     fn begin(&mut self, id: u64, dir: &Path, format: WavFormat, frame: u64) -> TestResult {
         self.wav
-            .begin(&self.handle, id, dir.into(), format, us(frame))?;
+            .begin(&mut self.handle, request(id, dir, format), us(frame))?;
         Ok(())
+    }
+
+    fn finished(&self) -> Result<(u64, WavResult), Box<dyn std::error::Error>> {
+        loop {
+            if let (id, WavUpdate::Finished(result)) = self.updates.recv_timeout(TIMEOUT)? {
+                return Ok((id, result));
+            }
+        }
+    }
+
+    fn saved(&self, id: u64) -> Result<WavResult, Box<dyn std::error::Error>> {
+        let (got, update) = self.updates.recv_timeout(TIMEOUT)?;
+        match update {
+            WavUpdate::Finished(result) if got == id && result.incomplete.is_empty() => Ok(result),
+            other => Err(format!("{got} {other:?}").into()),
+        }
     }
 
     fn end(&self, frame: u64) -> TestResult {
         Ok(self.wav.end(&self.handle, us(frame))?)
+    }
+}
+
+fn request(id: u64, dir: &Path, format: WavFormat) -> WavRequest {
+    WavRequest {
+        id,
+        dir: dir.into(),
+        format,
+        parts: None,
     }
 }
 
@@ -171,17 +231,10 @@ fn midi_and_master_share_one_origin_and_length_in_both_monitor_modes() -> TestRe
         midi.set_recording_at(false, us(48_300))?;
         assert!(rig.updates.recv_timeout(Duration::from_millis(50)).is_err());
         rig.render(50_000);
-        let (id, update) = rig.updates.recv_timeout(TIMEOUT)?;
-        let WavUpdate::Saved {
-            path,
-            clipped,
-            latency_changed,
-        } = update
-        else {
-            return Err(format!("{update:?}").into());
-        };
-        assert_eq!((id, clipped, latency_changed), (9, false, false));
-        assert_eq!(path, dir.path().join("rec_9_0.wav"));
+        let result = rig.saved(9)?;
+        assert!(!result.clipped && !result.latency_changed);
+        let path = dir.path().join("rec_9_0.wav");
+        assert_eq!(result.saved, std::slice::from_ref(&path));
         let audio = read(&path)?;
         assert_eq!(audio.len(), 48_300 - 1_100);
         assert_eq!(
@@ -227,11 +280,9 @@ fn takes_can_overlap_and_nothing_is_copied_between_them() -> TestResult {
     rig.end(start + 4_000)?;
     let mut lengths = Vec::new();
     for _ in 0..2 {
-        let (id, update) = rig.updates.recv_timeout(TIMEOUT)?;
-        let WavUpdate::Saved { path, .. } = update else {
-            return Err(format!("{id} {update:?} {start}").into());
-        };
-        let audio = read(&path)?;
+        let (id, result) = rig.finished()?;
+        assert!(result.incomplete.is_empty(), "{result:?}");
+        let audio = read(result.saved.first().ok_or("missing file")?)?;
         lengths.push((id, audio.len(), impulses(&audio).len()));
     }
     lengths.sort_unstable();
@@ -269,40 +320,28 @@ fn a_panic_is_silence_but_an_overload_marks_the_file_incomplete() -> TestResult 
             thread::sleep(Duration::from_millis(1));
         }
         rig.end(end)?;
-        let mut updates = Vec::new();
-        loop {
-            let (_, update) = rig.updates.recv_timeout(TIMEOUT)?;
-            let last = !matches!(update, WavUpdate::Interrupted(_));
-            updates.push(update);
-            if last {
-                break;
+        let mut troubles = 0;
+        let result = loop {
+            match rig.updates.recv_timeout(TIMEOUT)?.1 {
+                WavUpdate::Trouble(_) => troubles += 1,
+                WavUpdate::Finished(result) => break result,
             }
-        }
-        let path = match updates.as_slice() {
-            [WavUpdate::Saved { path, .. }] if !overload => path,
-            [
-                WavUpdate::Interrupted(_),
-                WavUpdate::Incomplete {
-                    path: Some(path),
-                    reason,
-                },
-            ] if overload => {
-                assert!(reason.contains("audio missing"), "{reason}");
-                path
-            }
-            other => return Err(format!("overload {overload}: {other:?}").into()),
         };
-        let name = path.file_name().and_then(|n| n.to_str());
-        assert_eq!(
-            name,
-            Some(if overload {
-                "rec_5_0.incomplete.wav"
-            } else {
-                "rec_5_0.wav"
-            })
-        );
+        let path = if overload {
+            assert_eq!((troubles, result.saved.len()), (1, 0));
+            let [(Some(path), reason)] = result.incomplete.as_slice() else {
+                return Err(format!("{result:?}").into());
+            };
+            assert!(reason.starts_with("Master: ") && reason.contains("audio missing"));
+            assert_eq!(path, &dir.path().join("rec_5_0.incomplete.wav"));
+            path.clone()
+        } else {
+            assert_eq!((troubles, result.incomplete.len()), (0, 0));
+            assert_eq!(result.saved, [dir.path().join("rec_5_0.wav")]);
+            dir.path().join("rec_5_0.wav")
+        };
         // Silence keeps everything after the gap in its place.
-        assert_eq!(read(path)?.len() as u64, end - 256);
+        assert_eq!(read(&path)?.len() as u64, end - 256);
     }
     Ok(())
 }
@@ -315,30 +354,149 @@ fn file_errors_and_a_dead_output_are_reported_without_a_finished_file() -> TestR
     let mut rig = Rig::new(None)?;
     rig.render(256);
     rig.begin(6, &blocked, WavFormat::Pcm24, 256)?;
-    let failed = rig.updates.recv_timeout(TIMEOUT)?;
-    assert!(
-        matches!(failed, (6, WavUpdate::Incomplete { path: None, .. })),
-        "{failed:?}"
-    );
+    let (id, failed) = rig.finished()?;
+    assert_eq!((id, failed.saved.len()), (6, 0));
+    assert!(matches!(failed.incomplete.as_slice(), [(None, _)]));
     rig.begin(7, dir.path(), WavFormat::Pcm24, 256)?;
     rig.render(4_352);
     // No callback runs from here on.
     let (_, stopped) = rig.updates.recv_timeout(TIMEOUT)?;
-    assert!(matches!(stopped, WavUpdate::Interrupted(_)), "{stopped:?}");
+    assert!(matches!(stopped, WavUpdate::Trouble(_)), "{stopped:?}");
     rig.end(48_000)?;
-    let (_, update) = rig.updates.recv_timeout(TIMEOUT)?;
-    let WavUpdate::Incomplete {
-        path: Some(path), ..
-    } = update
-    else {
-        return Err(format!("{update:?}").into());
+    let (_, result) = rig.finished()?;
+    let [(Some(path), _)] = result.incomplete.as_slice() else {
+        return Err(format!("{result:?}").into());
     };
-    assert_eq!(read(&path)?.len(), 4_096);
+    assert_eq!(read(path)?.len(), 4_096);
     // The MIDI clock moved on. A new take needs a running output.
     assert!(
         rig.begin(8, dir.path(), WavFormat::Pcm24, 48_000 * 10)
             .is_err()
     );
+    Ok(())
+}
+
+fn chain(rate: u32, latency: u32) -> Result<SlotArena, Box<dyn std::error::Error>> {
+    let mut arena = SlotArena::new(rate, 10.);
+    arena.insert_slot(
+        0,
+        Box::new(PluginSlot::new(Box::new(Impulse::default()))),
+        None,
+    )?;
+    let mut delay = Delay::new(latency);
+    delay.prepare(f64::from(rate), 512)?;
+    arena.insert_slot(1, Box::new(PluginSlot::new(Box::new(delay))), None)?;
+    Ok(arena)
+}
+
+/// Zero-based frames of the notes in a part's file. Each must be one impulse.
+fn onsets(path: &Path, length: usize) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let audio = read(path)?;
+    assert_eq!(audio.len(), length, "{path:?}");
+    let notes = impulses(&audio);
+    assert!(notes.iter().all(|(_, s)| *s == [0.5, -0.25]), "{notes:?}");
+    Ok(notes.into_iter().map(|(at, _)| at).collect())
+}
+
+#[test]
+fn parts_and_master_share_frames_whatever_their_latency_and_entrance() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut rig = Rig::new(None)?;
+    // The shared chain is the slowest, part 2 has a shorter delay, part 3 none.
+    rig.handle
+        .insert_processor(1, Box::new(Delay::new(703)), None)?;
+    let mut keyboards = Vec::new();
+    for slot in 0..3 {
+        keyboards.push(rig.handle.connect_hardware_midi_at(slot)?);
+    }
+    let request = |id| WavRequest {
+        parts: Some(vec![
+            (0, "Unused".into()),
+            (1, "Left/hand".into()),
+            (2, String::new()),
+        ]),
+        ..request(id, dir.path(), WavFormat::Float32)
+    };
+    // Keys arriving between two callbacks sound together at the next one.
+    let mut strike = |rig: &mut Rig, slots: &[usize]| -> TestResult {
+        for &slot in slots {
+            let message = [0x90 | slot as u8, 60, 100];
+            let event = stamp_raw_midi_message(&message, us(rig.frame), slot as u16 + 1);
+            keyboards[slot](event.ok_or("invalid note")?);
+        }
+        let next = rig.frame + 1;
+        rig.render(next);
+        Ok(())
+    };
+
+    // Direct monitoring has one chain, so there is nothing to separate.
+    rig.render(1_024);
+    rig.wav.begin(&mut rig.handle, request(1), us(1_024))?;
+    rig.render(2_048);
+    rig.end(2_048)?;
+    rig.render(3_072);
+    assert_eq!(rig.saved(1)?.saved, [dir.path().join("rec_1_0.wav")]);
+
+    // Every switch builds new chains. The recorder must follow them.
+    for id in [2, 3] {
+        rig.handle.start_split_monitor_with_parts(
+            1.,
+            vec![(1, chain(48_000, 61)?), (2, chain(48_000, 0)?)],
+        )?;
+        let next = rig.frame + 1;
+        rig.render(next);
+        let start = rig.frame + 100;
+        rig.wav.begin(&mut rig.handle, request(id), us(start))?;
+        let mut wanted = [vec![], vec![], vec![], vec![]];
+        // Part 3 enters late. Parts 1 and 2 also strike together at the end,
+        // where only the wait for the slowest chain still catches them.
+        for (gap, slots) in [(10, &[0usize][..]), (20, &[1]), (60, &[1, 2]), (5, &[0, 1])] {
+            let next = rig.frame + gap * BLOCK;
+            rig.render(next);
+            let at = (rig.frame - start) as usize;
+            for &slot in slots {
+                wanted[slot + 1].push(at);
+            }
+            strike(&mut rig, slots)?;
+        }
+        let end = rig.frame - 50;
+        rig.end(end)?;
+        let next = rig.frame + 2_048;
+        rig.render(next);
+        let result = rig.saved(id)?;
+        let file = |suffix: &str| dir.path().join(format!("rec_{id}{suffix}_0.wav"));
+        let files = [
+            file(""),
+            file("_shared"),
+            file("_part2_Left-hand"),
+            file("_part3"),
+        ];
+        assert_eq!(result.saved, files);
+        let length = (end - start) as usize;
+        for (path, wanted) in files.iter().zip(&wanted).skip(1) {
+            assert_eq!(&onsets(path, length)?, wanted, "{path:?}");
+        }
+        // The files add up to the mix, sample for sample.
+        let stems = files[1..]
+            .iter()
+            .map(|path| read(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, mix) in read(&files[0])?.into_iter().enumerate() {
+            let sum = stems
+                .iter()
+                .fold([0.; 2], |s, f| [s[0] + f[i][0], s[1] + f[i][1]]);
+            assert_eq!(sum, mix, "frame {i}");
+        }
+        rig.handle.set_split_monitor(false, 1.)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while rig.handle.monitor_status().pending {
+            assert!(Instant::now() < deadline);
+            let next = rig.frame + 1;
+            rig.render(next);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(rig.handle.monitor_status().dropped_blocks, 0);
     Ok(())
 }
 
@@ -358,15 +516,15 @@ fn silent_device_take_is_complete_and_as_long_as_the_midi_clock_says() -> TestRe
     thread::sleep(Duration::from_millis(500));
     let rate = handle.telemetry_snapshot().sample_rate;
     let start = clock.now_us();
-    wav.begin(&handle, 1, dir.path().into(), WavFormat::Pcm24, start)?;
+    wav.begin(&mut handle, request(1, dir.path(), WavFormat::Pcm24), start)?;
     thread::sleep(Duration::from_secs(SECONDS));
     let end = clock.now_us();
     wav.end(&handle, end)?;
     let (_, update) = updates.recv_timeout(TIMEOUT)?;
-    let WavUpdate::Saved { path, .. } = update else {
+    let WavUpdate::Finished(result) = update else {
         return Err(format!("{update:?}").into());
     };
-    let frames = read(&path)?.len() as f64;
+    let frames = read(result.saved.first().ok_or("missing file")?)?.len() as f64;
     let error_ms = (frames / f64::from(rate) - (end - start) as f64 / 1e6) * 1e3;
     println!("{rate} Hz, {frames} frames, {error_ms:+.3} ms against the MIDI clock");
     assert!(error_ms.abs() < 5., "{error_ms}");

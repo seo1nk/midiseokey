@@ -39,6 +39,8 @@ impl RecordTarget {
 pub(crate) struct RecordingSettings {
     pub target: RecordTarget,
     pub format: WavFormat,
+    /// Also save each separate Master sound to its own file.
+    pub parts: bool,
 }
 
 fn path() -> io::Result<PathBuf> {
@@ -89,11 +91,15 @@ mod tests {
             let settings = RecordingSettings {
                 target,
                 format: WavFormat::Float32,
+                parts: true,
             };
             write(&path, settings)?;
             assert_eq!(read(&path)?, settings);
             assert!(target.midi() || target.wav());
         }
+        // Files from before parts could be saved separately.
+        std::fs::write(&path, br#"{"target":"Both","format":"Pcm24"}"#)?;
+        assert!(!read(&path)?.parts);
         std::fs::write(&path, b"{")?;
         assert!(read(&path).is_err());
         Ok(())

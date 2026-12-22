@@ -1,10 +1,10 @@
-//! Master takes, written by a thread that neither the callback nor the MIDI
-//! recorder ever waits for (`docs/architecture.md` §8.2).
+//! Master takes and their separate parts, written by a thread that neither the
+//! callback nor the MIDI recorder ever waits for (`docs/architecture.md` §8.2).
 mod wav;
 
 use crate::{
     AudioEngineHandle, AudioError, AudioTelemetrySnapshot, MasterBlock, MasterOutput,
-    monitor::TapSwitch,
+    monitor::{Stem, TapGuard, TapSwitch},
 };
 use std::{
     io,
@@ -21,44 +21,57 @@ const POLL: Duration = Duration::from_millis(4);
 const SETTLE: Duration = Duration::from_millis(200);
 const STALL: Duration = Duration::from_secs(2);
 
-/// Progress of one take. Messages for a take end with `Saved` or `Incomplete`.
+/// What to write for one take.
+#[derive(Debug, Clone)]
+pub struct WavRequest {
+    /// Identifies the take in updates and names its files.
+    pub id: u64,
+    /// Destination folder.
+    pub dir: PathBuf,
+    /// Encoding of every file.
+    pub format: WavFormat,
+    /// Also write each Master chain to its own file. Chains are separate only
+    /// where low latency monitoring gives a part its own instrument. The names
+    /// belong to zero-based routed channels.
+    pub parts: Option<Vec<(u8, String)>>,
+}
+
+/// Progress of one take. `Finished` is always the last message about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WavUpdate {
-    /// Audio is missing or stopped arriving at this position. Sent once, while
-    /// the take goes on. The finished file will be marked incomplete.
-    Interrupted(Duration),
-    /// The whole take is on disk.
-    Saved {
-        /// Finished file.
-        path: PathBuf,
-        /// 24-bit samples had to be limited to 0 dBFS.
-        clipped: bool,
-        /// Plug-in latency differed between the start and the end, so part of
-        /// the take is shifted against MIDI recorded with it.
-        latency_changed: bool,
-    },
-    /// Audio is missing, or the file could not be written to the end.
-    Incomplete {
-        /// What could be kept, if anything.
-        path: Option<PathBuf>,
-        /// Reason and position for the player.
-        reason: String,
-    },
+    /// The first problem, while the take goes on. The affected file will be
+    /// marked incomplete.
+    Trouble(String),
+    /// Every file has been closed.
+    Finished(WavResult),
+}
+
+/// Files of a finished take. All of them share one start and length.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WavResult {
+    /// Complete files. The Master mix comes first.
+    pub saved: Vec<PathBuf>,
+    /// What could be kept of the others, if anything, and why.
+    pub incomplete: Vec<(Option<PathBuf>, String)>,
+    /// 24-bit samples had to be limited to 0 dBFS.
+    pub clipped: bool,
+    /// Plug-in latency differed between the start and the end, so part of the
+    /// take is shifted against MIDI recorded with it.
+    pub latency_changed: bool,
+}
+
+struct Begin {
+    request: WavRequest,
+    rate: u32,
+    start: u64,
+    expected: u64,
+    stems: Vec<Stem>,
+    taps: Vec<TapGuard>,
 }
 
 enum Command {
-    Begin {
-        id: u64,
-        dir: PathBuf,
-        format: WavFormat,
-        rate: u32,
-        start: u64,
-        expected: u64,
-    },
-    End {
-        frame: u64,
-        latency_changed: bool,
-    },
+    Begin(Box<Begin>),
+    End { frame: u64, latency_changed: bool },
     Close,
 }
 
@@ -66,7 +79,9 @@ enum Command {
 /// levels and test tones are not part of it.
 pub struct MasterRecorder {
     commands: Sender<Command>,
-    switch: TapSwitch,
+    master: TapSwitch,
+    /// Shared by the chains of the current split Master.
+    chains: Option<TapSwitch>,
     thread: JoinHandle<()>,
     pdc: u64,
 }
@@ -81,16 +96,14 @@ impl MasterRecorder {
         let output = handle
             .take_idle_master_output()
             .ok_or_else(|| AudioError::Stream("the Master mix is already being read".into()))?;
-        let switch = output.switch();
+        let master = output.switch();
         let (commands, rx) = mpsc::channel();
         let worker = Worker {
-            switch: switch.clone(),
-            output,
+            sources: vec![Source::new(0, Chain::Master, output)],
+            next_source: 1,
             commands: rx,
             report,
             takes: Vec::new(),
-            position: 0,
-            heard: Instant::now(),
             closing: false,
         };
         let thread = thread::Builder::new()
@@ -99,44 +112,48 @@ impl MasterRecorder {
             .map_err(|err| AudioError::Stream(err.to_string()))?;
         Ok(Self {
             commands,
-            switch,
+            master,
+            chains: None,
             thread,
             pdc: 0,
         })
     }
 
-    /// Starts a take at `at_us` on the MIDI clock. `id` names the file too.
-    /// File errors arrive as an update. Only a missing output fails here.
+    /// Starts a take at `at_us` on the MIDI clock. File errors arrive as an
+    /// update. Only a missing output fails here.
     pub fn begin(
         &mut self,
-        handle: &AudioEngineHandle,
-        id: u64,
-        dir: PathBuf,
-        format: WavFormat,
+        handle: &mut AudioEngineHandle,
+        request: WavRequest,
         at_us: u64,
     ) -> Result<(), AudioError> {
-        self.switch.open();
+        let stems = handle.take_stems();
+        if let Some(stem) = stems.first() {
+            self.chains = Some(stem.output.switch());
+        }
+        let mut taps = vec![self.master.open()];
+        if request.parts.is_some() {
+            taps.extend(self.chains.as_ref().map(TapSwitch::open));
+        }
         // Read after opening. Everything later than this block is captured.
         let now = handle.telemetry_snapshot();
-        let sent = if now.has_measured_buffer
-            && at_us.saturating_sub(now.callback_anchor_us) < STALL.as_micros() as u64
-        {
-            self.pdc = master_pdc(handle, &now);
-            self.send(Command::Begin {
-                id,
-                dir,
-                format,
-                rate: now.sample_rate,
-                start: frame_at(&now, at_us) + self.pdc,
-                expected: now.total_frames_processed + 2 * u64::from(now.buffer_frames),
-            })
+        let ready = now.has_measured_buffer
+            && at_us.saturating_sub(now.callback_anchor_us) < STALL.as_micros() as u64;
+        self.pdc = master_pdc(handle, &now);
+        // Even a refused take must hand over the chains. They are given once.
+        self.send(Command::Begin(Box::new(Begin {
+            request,
+            rate: if ready { now.sample_rate } else { 0 },
+            start: frame_at(&now, at_us) + self.pdc,
+            expected: now.total_frames_processed + 2 * u64::from(now.buffer_frames),
+            stems,
+            taps,
+        })))?;
+        if ready {
+            Ok(())
         } else {
             Err(AudioError::Offline)
-        };
-        if sent.is_err() {
-            self.switch.close();
         }
-        sent
     }
 
     /// Ends the take at `at_us`. The writer still collects the sound that is
@@ -174,95 +191,147 @@ fn master_pdc(handle: &AudioEngineHandle, now: &AudioTelemetrySnapshot) -> u64 {
     (ms * f64::from(now.sample_rate) / 1e3).round() as u64
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chain {
+    Master,
+    /// Every part without its own instrument, the computer keys and the song.
+    Shared,
+    Part(u8),
+}
+
+impl Chain {
+    /// Name in messages, and the ending that sets its files apart.
+    fn names(self, parts: &[(u8, String)]) -> (String, String) {
+        match self {
+            Self::Master => ("Master".into(), String::new()),
+            Self::Shared => ("Shared sound".into(), "_shared".into()),
+            Self::Part(channel) => {
+                let number = channel + 1;
+                let name = parts
+                    .iter()
+                    .find(|(ch, _)| *ch == channel)
+                    .map_or("", |(_, name)| name.trim());
+                let file = file_name(name);
+                if name.is_empty() {
+                    (format!("Part {number}"), format!("_part{number}"))
+                } else if file.is_empty() {
+                    (name.into(), format!("_part{number}"))
+                } else {
+                    (name.into(), format!("_part{number}_{file}"))
+                }
+            }
+        }
+    }
+}
+
+/// Part names are free text. Keep what every file system accepts.
+fn file_name(name: &str) -> String {
+    let safe = |c: char| !c.is_control() && !r#"/\:*?"<>|"#.contains(c);
+    let kept: String = name
+        .chars()
+        .map(|c| if safe(c) { c } else { '-' })
+        .take(40)
+        .collect();
+    kept.trim_matches([' ', '.', '-']).into()
+}
+
+/// One file of a take.
+struct Track {
+    source: u32,
+    label: String,
+    file: WavFile,
+    next: u64,
+    lost: u64,
+    interrupted: Option<Duration>,
+}
+
+/// All files of a take. They are cut at the same frames.
 struct Take {
     id: u64,
-    file: WavFile,
     rate: u32,
     start: u64,
     /// The recording was not open for frames before this one.
     expected: u64,
     end: Option<u64>,
-    next: u64,
-    lost: u64,
-    interrupted: Option<Duration>,
-    latency_changed: bool,
+    tracks: Vec<Track>,
+    troubled: bool,
+    /// With their sources. Files of one take can finish in any order.
+    saved: Vec<(u32, PathBuf)>,
+    result: WavResult,
+    _taps: Vec<TapGuard>,
 }
 
 impl Take {
-    fn done(&self) -> bool {
-        self.end.is_some_and(|end| self.next >= end)
+    fn at(&self, frame: u64) -> Duration {
+        Duration::from_secs_f64((frame - self.start) as f64 / f64::from(self.rate))
     }
 
-    fn position(&self) -> Duration {
-        Duration::from_secs_f64((self.next - self.start) as f64 / f64::from(self.rate))
-    }
-
-    fn write(&mut self, block: &MasterBlock) -> io::Result<()> {
+    fn write(&self, track: &mut Track, block: &MasterBlock) -> io::Result<()> {
         let end = self.end.unwrap_or(u64::MAX);
         let from = block.start_frame.min(end);
-        if from > self.next {
-            let lost = from.saturating_sub(self.next.max(self.expected));
+        if from > track.next {
+            let lost = from.saturating_sub(track.next.max(self.expected));
             if lost > 0 {
-                self.lost += lost;
-                self.interrupted.get_or_insert(self.position());
+                track.lost += lost;
+                track.interrupted.get_or_insert(self.at(track.next));
             }
-            self.file.silence(from - self.next)?;
-            self.next = from;
+            track.file.silence(from - track.next)?;
+            track.next = from;
         }
-        let frames = block.left().len() as u64;
-        let to = (block.start_frame + frames).min(end);
-        if to > self.next {
-            let range = (self.next - block.start_frame) as usize..(to - block.start_frame) as usize;
-            self.file
+        let to = (block.start_frame + block.left().len() as u64).min(end);
+        if to > track.next {
+            let range =
+                (track.next - block.start_frame) as usize..(to - block.start_frame) as usize;
+            track
+                .file
                 .write(&block.left()[range.clone()], &block.right()[range])?;
-            self.next = to;
+            track.next = to;
         }
         Ok(())
     }
 
     /// `closing` accepts the last received audio as the end of the take.
-    fn finish(mut self, closing: bool) -> (u64, WavUpdate) {
-        let reached = self.next.min(self.end.unwrap_or(self.next));
+    fn finish(&mut self, mut track: Track, closing: bool) {
+        let done = self.end.is_some_and(|end| track.next >= end);
+        let reached = track.next.min(self.end.unwrap_or(track.next));
         let frames = reached.saturating_sub(self.start);
-        let reason = if let Some(at) = self.interrupted {
+        let reason = if let Some(at) = track.interrupted {
             let at = clock(at);
-            if self.lost > 0 {
-                let ms = self.lost * 1000 / u64::from(self.rate);
+            if track.lost > 0 {
+                let ms = track.lost * 1000 / u64::from(self.rate);
                 Some(format!("{} ms of audio missing, first at {at}", ms.max(1)))
             } else {
                 Some(format!("audio stopped at {at}"))
             }
-        } else if !closing && !self.done() {
-            Some(format!("audio stopped at {}", clock(self.position())))
+        } else if !closing && !done {
+            Some(format!("audio stopped at {}", clock(self.at(track.next))))
         } else {
             None
         };
-        let update = if let Some(reason) = reason {
-            WavUpdate::Incomplete {
-                path: self.file.abandon(frames),
-                reason,
-            }
+        if let Some(reason) = reason {
+            let path = track.file.abandon(frames);
+            self.incomplete(path, &track.label, &reason);
         } else if frames == 0 {
-            self.file.discard();
-            WavUpdate::Incomplete {
-                path: None,
-                reason: "the take was too short".into(),
-            }
+            track.file.discard();
+            self.incomplete(None, &track.label, "the take was too short");
         } else {
-            let clipped = self.file.clipped();
-            match self.file.finish(frames, !closing) {
-                Ok(path) => WavUpdate::Saved {
-                    path,
-                    clipped,
-                    latency_changed: self.latency_changed,
-                },
-                Err(err) => WavUpdate::Incomplete {
-                    path: self.file.abandon(frames),
-                    reason: err.to_string(),
-                },
+            match track.file.finish(frames, !closing) {
+                Ok(path) => {
+                    self.result.clipped |= track.file.clipped();
+                    self.saved.push((track.source, path));
+                }
+                Err(err) => {
+                    let path = track.file.abandon(frames);
+                    self.incomplete(path, &track.label, &err.to_string());
+                }
             }
-        };
-        (self.id, update)
+        }
+    }
+
+    fn incomplete(&mut self, path: Option<PathBuf>, label: &str, reason: &str) {
+        self.result
+            .incomplete
+            .push((path, format!("{label}: {reason}")));
     }
 }
 
@@ -271,15 +340,33 @@ fn clock(at: Duration) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
-struct Worker<F> {
+struct Source {
+    id: u32,
+    chain: Chain,
     output: MasterOutput,
-    commands: Receiver<Command>,
-    switch: TapSwitch,
-    report: F,
-    takes: Vec<Take>,
     /// End of the latest block, to notice a restarted frame count.
     position: u64,
     heard: Instant,
+}
+
+impl Source {
+    fn new(id: u32, chain: Chain, output: MasterOutput) -> Self {
+        Self {
+            id,
+            chain,
+            output,
+            position: 0,
+            heard: Instant::now(),
+        }
+    }
+}
+
+struct Worker<F> {
+    sources: Vec<Source>,
+    next_source: u32,
+    commands: Receiver<Command>,
+    report: F,
+    takes: Vec<Take>,
     closing: bool,
 }
 
@@ -306,133 +393,232 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
             self.drain();
             self.settle_takes();
         }
-        for take in std::mem::take(&mut self.takes) {
-            self.finish(take, true);
+        for mut take in std::mem::take(&mut self.takes) {
+            for track in std::mem::take(&mut take.tracks) {
+                take.finish(track, true);
+            }
+            self.keep_or_report(take);
         }
     }
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Begin { .. } => self.begin(command),
+            Command::Begin(begin) => self.begin(*begin),
             Command::End {
                 frame,
                 latency_changed,
             } => {
                 for take in self.takes.iter_mut().filter(|t| t.end.is_none()) {
                     take.end = Some(frame.max(take.start));
-                    take.latency_changed = latency_changed;
+                    take.result.latency_changed = latency_changed;
                 }
             }
             Command::Close => self.closing = true,
         }
     }
 
-    fn begin(&mut self, command: Command) {
-        let Command::Begin {
+    fn begin(&mut self, begin: Begin) {
+        // Chains of an earlier split Master end with it.
+        let takes = &self.takes;
+        self.sources.retain(|source| {
+            source.chain == Chain::Master
+                || !source.output.is_abandoned()
+                || takes
+                    .iter()
+                    .any(|take| take.tracks.iter().any(|t| t.source == source.id))
+        });
+        for stem in begin.stems {
+            let chain = stem.channel.map_or(Chain::Shared, Chain::Part);
+            self.sources
+                .push(Source::new(self.next_source, chain, stem.output));
+            self.next_source += 1;
+        }
+        if begin.rate == 0 {
+            return;
+        }
+        let WavRequest {
             id,
             dir,
             format,
-            rate,
-            start,
-            expected,
-        } = command
-        else {
-            return;
+            parts,
+        } = begin.request;
+        let mut take = Take {
+            id,
+            rate: begin.rate,
+            start: begin.start,
+            expected: begin.expected,
+            end: None,
+            tracks: Vec::new(),
+            troubled: false,
+            saved: Vec::new(),
+            result: WavResult::default(),
+            _taps: begin.taps,
         };
-        if self.takes.is_empty() {
-            self.position = 0;
+        for source in &mut self.sources {
+            if self.takes.is_empty() {
+                source.position = 0;
+            }
+            source.heard = Instant::now();
+            let unavailable = parts.is_none() || source.output.is_abandoned();
+            if source.chain != Chain::Master && unavailable {
+                continue;
+            }
+            let (label, suffix) = source.chain.names(parts.as_deref().unwrap_or_default());
+            let name = format!("rec_{id}{suffix}");
+            match WavFile::create(&dir, &name, format, begin.rate) {
+                Ok(file) => take.tracks.push(Track {
+                    source: source.id,
+                    label,
+                    file,
+                    next: begin.start,
+                    lost: 0,
+                    interrupted: None,
+                }),
+                Err(err) => take.incomplete(None, &label, &err.to_string()),
+            }
         }
-        self.heard = Instant::now();
-        match WavFile::create(&dir, id, format, rate) {
-            Ok(file) => self.takes.push(Take {
-                id,
-                file,
-                rate,
-                start,
-                expected,
-                end: None,
-                next: start,
-                lost: 0,
-                interrupted: None,
-                latency_changed: false,
-            }),
-            Err(err) => self.fail(id, None, &err),
+        if let Some((_, reason)) = take.result.incomplete.first()
+            && !take.tracks.is_empty()
+        {
+            take.troubled = true;
+            (self.report)(id, WavUpdate::Trouble(reason.clone()));
         }
+        self.keep_or_report(take);
     }
 
     fn drain(&mut self) {
-        while let Some(block) = self.output.try_read() {
-            self.heard = Instant::now();
-            // After a slow disk write the queue can reach into a take whose
-            // start is still waiting. That command was sent before its audio.
-            while let Ok(command) = self.commands.try_recv() {
-                self.command(command);
-            }
-            // A new sample rate restarts the frame count. No take can span it.
-            if block.start_frame < self.position {
-                for take in std::mem::take(&mut self.takes) {
-                    self.finish(take, false);
+        // One block per chain and round, so that none of them falls behind.
+        loop {
+            let mut idle = true;
+            for index in 0..self.sources.len() {
+                // A command below may retire sources, so look it up again.
+                let Some(source) = self.sources.get_mut(index) else {
+                    break;
+                };
+                let Some(block) = source.output.try_read() else {
+                    continue;
+                };
+                idle = false;
+                source.heard = Instant::now();
+                // A new sample rate restarts the frame count. No take spans it.
+                let restarted = block.start_frame < source.position;
+                source.position = block.start_frame + block.left().len() as u64;
+                let id = source.id;
+                // After a slow disk write the queue can reach into a take whose
+                // start is still waiting. That command was sent before its audio.
+                while let Ok(command) = self.commands.try_recv() {
+                    self.command(command);
                 }
+                self.write(id, &block, restarted);
             }
-            self.position = block.start_frame + block.left().len() as u64;
-            for mut take in std::mem::take(&mut self.takes) {
-                let intact = take.interrupted.is_none();
-                match take.write(&block) {
-                    Err(err) => {
-                        let id = take.id;
-                        let path = take.file.abandon(u64::MAX);
-                        self.fail(id, path, &err);
-                        continue;
+            if idle {
+                return;
+            }
+        }
+    }
+
+    fn write(&mut self, source: u32, block: &MasterBlock, restarted: bool) {
+        for mut take in std::mem::take(&mut self.takes) {
+            let Some(index) = take.tracks.iter().position(|t| t.source == source) else {
+                self.takes.push(take);
+                continue;
+            };
+            let mut track = take.tracks.remove(index);
+            if restarted {
+                take.finish(track, false);
+                self.keep_or_report(take);
+                continue;
+            }
+            let trouble = match take.write(&mut track, block) {
+                Err(err) => {
+                    let reason = err.to_string();
+                    let path = track.file.abandon(u64::MAX);
+                    take.incomplete(path, &track.label, &reason);
+                    Some(format!("{}: {reason}", track.label))
+                }
+                Ok(()) => {
+                    let trouble = track
+                        .interrupted
+                        .map(|at| format!("{}: audio interrupted at {}", track.label, clock(at)));
+                    if take.end.is_some_and(|end| track.next >= end) {
+                        take.finish(track, false);
+                    } else {
+                        take.tracks.insert(index, track);
                     }
-                    Ok(()) if intact => {
-                        if let Some(at) = take.interrupted {
-                            (self.report)(take.id, WavUpdate::Interrupted(at));
-                        }
-                    }
-                    Ok(()) => {}
+                    trouble
                 }
-                if take.done() {
-                    self.finish(take, false);
-                } else {
-                    self.takes.push(take);
-                }
-            }
+            };
+            self.warn(&mut take, trouble);
+            self.keep_or_report(take);
         }
     }
 
     /// Ends that need no further block, and outputs that stopped delivering.
     fn settle_takes(&mut self) {
-        let stalled = self.heard.elapsed() >= STALL;
         for mut take in std::mem::take(&mut self.takes) {
-            if take.done() || (stalled && take.end.is_some()) {
-                self.finish(take, false);
-                continue;
+            let mut trouble = None;
+            for mut track in std::mem::take(&mut take.tracks) {
+                let stalled = self
+                    .sources
+                    .iter()
+                    .find(|s| s.id == track.source)
+                    .is_none_or(|s| s.heard.elapsed() >= STALL);
+                if take.end.is_some_and(|end| stalled || track.next >= end) {
+                    take.finish(track, false);
+                    continue;
+                }
+                if stalled && track.interrupted.is_none() {
+                    let at = take.at(track.next);
+                    track.interrupted = Some(at);
+                    let text = format!("{}: audio stopped at {}", track.label, clock(at));
+                    trouble.get_or_insert(text);
+                }
+                take.tracks.push(track);
             }
-            if stalled && take.interrupted.is_none() {
-                let at = take.position();
-                take.interrupted = Some(at);
-                (self.report)(take.id, WavUpdate::Interrupted(at));
-            }
-            self.takes.push(take);
+            self.warn(&mut take, trouble);
+            self.keep_or_report(take);
         }
     }
 
-    fn finish(&mut self, take: Take, closing: bool) {
-        self.switch.close();
-        let (id, update) = take.finish(closing);
-        (self.report)(id, update);
+    /// The first problem is enough. Details follow when the files are closed.
+    fn warn(&mut self, take: &mut Take, trouble: Option<String>) {
+        if let Some(text) = trouble
+            && !take.tracks.is_empty()
+            && !std::mem::replace(&mut take.troubled, true)
+        {
+            (self.report)(take.id, WavUpdate::Trouble(text));
+        }
     }
 
-    fn fail(&mut self, id: u64, path: Option<PathBuf>, err: &io::Error) {
-        self.switch.close();
-        let reason = err.to_string();
-        (self.report)(id, WavUpdate::Incomplete { path, reason });
+    fn keep_or_report(&mut self, mut take: Take) {
+        if take.tracks.is_empty() {
+            take.saved.sort_unstable();
+            take.result.saved = take.saved.into_iter().map(|(_, path)| path).collect();
+            (self.report)(take.id, WavUpdate::Finished(take.result));
+        } else {
+            self.takes.push(take);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_names_make_safe_and_distinct_file_names() {
+        let parts = [
+            (0, "Left / <hand>".into()),
+            (1, " ../".into()),
+            (2, "右手".into()),
+        ];
+        let name = |channel| Chain::Part(channel).names(&parts);
+        assert_eq!(name(0).1, "_part1_Left - -hand");
+        assert_eq!(name(1), ("../".into(), "_part2".into()));
+        assert_eq!(name(2), ("右手".into(), "_part3_右手".into()));
+        assert_eq!(name(3), ("Part 4".into(), "_part4".into()));
+        assert_eq!(file_name(&"長".repeat(300)).chars().count(), 40);
+    }
 
     #[test]
     fn times_on_the_midi_clock_become_frames_around_the_anchor() {

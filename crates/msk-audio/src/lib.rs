@@ -43,7 +43,7 @@ pub use latency::{
 };
 pub use monitor::{MasterBlock, MasterOutput, MonitorStatus};
 pub use output::{AudioOutputDeviceInfo, OutputMode, OutputSettings, list_output_devices};
-pub use recording::{MasterRecorder, WavFormat, WavUpdate};
+pub use recording::{MasterRecorder, WavFormat, WavRequest, WavResult, WavUpdate};
 pub use scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };

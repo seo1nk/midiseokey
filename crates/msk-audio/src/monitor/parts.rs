@@ -1,6 +1,6 @@
 //! Independent post-FX branches of the split Master. All storage is prepared
 //! before the handoff. Nothing here runs on the device callback.
-use super::{Header, State};
+use super::{Header, State, Stem, Tap, TapSwitch};
 use crate::{AudioCommand, AudioError, SlotArena, slicer::hardware_channel};
 use msk_plugin::{MAX_PLUGIN_BLOCK_FRAMES, SampleAccurateEvent};
 
@@ -56,10 +56,44 @@ impl Delay {
     }
 }
 
+/// The aligned sound of one chain, kept until its block is known to be current.
+struct ChainSend {
+    pcm: [[f32; MAX_PLUGIN_BLOCK_FRAMES]; 2],
+    tap: Tap,
+}
+
+impl ChainSend {
+    fn new(channel: Option<u8>, switch: &TapSwitch) -> (Self, Stem) {
+        let (tap, output) = Tap::new(switch.clone());
+        (
+            Self {
+                pcm: [[0.; MAX_PLUGIN_BLOCK_FRAMES]; 2],
+                tap,
+            },
+            Stem { channel, output },
+        )
+    }
+
+    fn keep(&mut self, left: &[f32], right: &[f32]) {
+        // Always. A recording may open the tap before this block is published.
+        self.pcm[0][..left.len()].copy_from_slice(left);
+        self.pcm[1][..right.len()].copy_from_slice(right);
+    }
+
+    fn publish(&mut self, state: &State, start: u64, sound: Result<usize, &[f32]>) {
+        let (left, right) = match sound {
+            Ok(frames) => (&self.pcm[0][..frames], &self.pcm[1][..frames]),
+            Err(silence) => (silence, silence),
+        };
+        self.tap.push(state, start, left, right);
+    }
+}
+
 struct Branch {
     channel: u8,
     arena: SlotArena,
     delay: Delay,
+    send: ChainSend,
 }
 
 #[derive(Default)]
@@ -67,14 +101,16 @@ pub(super) struct Parts {
     branches: Vec<Branch>,
     claimed: u16,
     shared: Delay,
+    /// Only with other chains. Alone it would repeat the Master mix.
+    shared_send: Option<Box<ChainSend>>,
     filtered: Vec<SampleAccurateEvent>,
     limited: bool,
 }
 
 impl Parts {
-    pub fn new(rate: u32, parts: Vec<(u8, SlotArena)>) -> Result<Self, AudioError> {
+    pub fn new(rate: u32, parts: Vec<(u8, SlotArena)>) -> Result<(Self, Vec<Stem>), AudioError> {
         if parts.is_empty() {
-            return Ok(Self::default());
+            return Ok(Default::default());
         }
         let mut claimed = 0u16;
         for (channel, arena) in &parts {
@@ -90,20 +126,29 @@ impl Parts {
             }
             claimed |= 1 << channel;
         }
-        Ok(Self {
-            branches: parts
-                .into_iter()
-                .map(|(channel, arena)| Branch {
-                    channel,
-                    arena,
-                    delay: Delay::new(),
-                })
-                .collect(),
+        let switch = TapSwitch::default();
+        let (shared_send, stem) = ChainSend::new(None, &switch);
+        let mut stems = vec![stem];
+        let mut branches = Vec::with_capacity(parts.len());
+        for (channel, arena) in parts {
+            let (send, stem) = ChainSend::new(Some(channel), &switch);
+            stems.push(stem);
+            branches.push(Branch {
+                channel,
+                arena,
+                delay: Delay::new(),
+                send,
+            });
+        }
+        let parts = Self {
+            branches,
             claimed,
             shared: Delay::new(),
+            shared_send: Some(Box::new(shared_send)),
             filtered: Vec::with_capacity(crate::engine::BLOCK_EVENT_SCRATCH_CAPACITY),
             limited: false,
-        })
+        };
+        Ok((parts, stems))
     }
 
     pub fn begin(&mut self, shared: &mut SlotArena, state: &State) {
@@ -182,6 +227,21 @@ impl Parts {
         );
     }
 
+    fn sends(&mut self) -> impl Iterator<Item = &mut ChainSend> {
+        self.shared_send
+            .as_deref_mut()
+            .into_iter()
+            .chain(self.branches.iter_mut().map(|b| &mut b.send))
+    }
+
+    /// Hand the rendered chains of a current block, or silence in the place of
+    /// a cancelled one, to their recorders.
+    pub fn publish(&mut self, state: &State, start: u64, sound: Result<usize, &[f32]>) {
+        for send in self.sends() {
+            send.publish(state, start, sound);
+        }
+    }
+
     pub fn render(
         &mut self,
         shared: &mut SlotArena,
@@ -193,6 +253,9 @@ impl Parts {
         if self.limited {
             left.fill(0.);
             right.fill(0.);
+            for send in self.sends() {
+                send.keep(left, right);
+            }
             return;
         }
         if self.branches.is_empty() {
@@ -209,6 +272,9 @@ impl Parts {
         );
         shared.process_subblock(left, right, &self.filtered, &block.transport);
         self.shared.process(left, right);
+        if let Some(send) = &mut self.shared_send {
+            send.keep(left, right);
+        }
 
         let mut l = [0.; MAX_PLUGIN_BLOCK_FRAMES];
         let mut r = [0.; MAX_PLUGIN_BLOCK_FRAMES];
@@ -227,6 +293,7 @@ impl Parts {
                 .arena
                 .process_subblock(l, r, &self.filtered, &block.transport);
             branch.delay.process(l, r);
+            branch.send.keep(l, r);
             for i in 0..block.frames {
                 left[i] += l[i];
                 right[i] += r[i];

@@ -277,6 +277,10 @@ impl AudioEngineHandle {
         self.monitor.take_idle_output()
     }
 
+    pub(crate) fn take_stems(&mut self) -> Vec<crate::monitor::Stem> {
+        self.monitor.take_stems()
+    }
+
     /// Sends a raw [`AudioCommand`] over the lock-free SPSC command ring.
     pub fn send_command(&mut self, cmd: AudioCommand) -> Result<(), AudioError> {
         self.ensure_connected()?;

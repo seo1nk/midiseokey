@@ -3,7 +3,7 @@
 use super::*;
 use crate::recording_preferences::{RecordTarget, RecordingSettings};
 use async_channel::Sender;
-use msk_audio::{MasterRecorder, WavUpdate};
+use msk_audio::{MasterRecorder, WavRequest, WavResult, WavUpdate};
 use std::time::SystemTime;
 
 struct Take {
@@ -31,53 +31,56 @@ impl Session {
         } else {
             ""
         };
-        match update {
-            WavUpdate::Interrupted(at) => {
-                let secs = at.as_secs();
-                let at = format!("{}:{:02}", secs / 60, secs % 60);
-                let message = format!("WAV audio was interrupted at {at}.{go_on}");
+        let WavResult {
+            saved,
+            incomplete,
+            clipped,
+            latency_changed,
+        } = match update {
+            WavUpdate::Trouble(text) => {
+                let message = format!("WAV problem · {text}.{go_on}");
                 self.issue = Some(message.clone());
-                message
+                return message;
             }
-            WavUpdate::Saved {
-                path,
-                clipped,
-                latency_changed,
-            } => {
-                let mut notes = Vec::new();
-                if clipped {
-                    notes.push("WAV clipped at 0 dBFS. Lower the level or use 32-bit float.");
-                }
-                if latency_changed {
-                    notes.push(
-                        "Plug-in latency changed during the take. WAV may shift against MIDI.",
-                    );
-                }
-                let saved = format!("Saved WAV → {}", path.display());
-                self.saved = Some(saved.clone());
-                if notes.is_empty() {
-                    return saved;
-                }
-                let notes = notes.join(" ");
-                self.issue = Some(notes.clone());
-                format!("{saved} · {notes}")
+            WavUpdate::Finished(result) => result,
+        };
+        if let Some(take) = current {
+            // The writer gave up before Stop was pressed.
+            take.wav = false;
+            if !take.midi {
+                self.take = None;
             }
-            WavUpdate::Incomplete { path, reason } => {
-                if let Some(take) = current {
-                    // The writer gave up before Stop was pressed.
-                    take.wav = false;
-                    if !take.midi {
-                        self.take = None;
-                    }
-                }
-                let kept = path.map_or_else(
-                    || "nothing was saved".into(),
-                    |path| format!("partial file → {}", path.display()),
-                );
-                let message = format!("WAV incomplete ({reason}) · {kept}.{go_on}");
-                self.issue = Some(message.clone());
-                message
-            }
+        }
+        let mut notes = Vec::new();
+        if let Some((path, reason)) = incomplete.first() {
+            let kept = match (path, incomplete.len()) {
+                (_, count @ 2..) => format!("{count} files affected"),
+                (Some(path), _) => format!("partial file → {}", path.display()),
+                (None, _) => "nothing was saved".into(),
+            };
+            notes.push(format!("WAV incomplete ({reason}) · {kept}.{go_on}"));
+        }
+        if clipped {
+            notes.push("WAV clipped at 0 dBFS. Lower the level or use 32-bit float.".into());
+        }
+        if latency_changed {
+            notes.push(
+                "Plug-in latency changed during the take. WAV may shift against MIDI.".into(),
+            );
+        }
+        let notes = notes.join(" ");
+        if !notes.is_empty() {
+            self.issue = Some(notes.clone());
+        }
+        // Master comes first and names the take.
+        self.saved = saved.first().map(|path| match saved.len() {
+            1 => format!("Saved WAV → {}", path.display()),
+            count => format!("Saved {count} WAV files → {}", path.display()),
+        });
+        match &self.saved {
+            Some(saved) if notes.is_empty() => saved.clone(),
+            Some(saved) => format!("{saved} · {notes}"),
+            None => notes,
         }
     }
 }
@@ -228,8 +231,28 @@ impl AppController {
                 })?)
             }
         };
-        let format = self.recording.settings.format;
-        writer.begin(handle, id, RECORDINGS_DIR.into(), format, now)
+        let RecordingSettings { format, parts, .. } = self.recording.settings;
+        let names = || {
+            // A part's place in the layout is its routed channel.
+            let parts = self.input_layout.parts.iter().map(|p| p.name.clone());
+            (0..).zip(parts).collect()
+        };
+        let request = WavRequest {
+            id,
+            dir: RECORDINGS_DIR.into(),
+            format,
+            parts: parts.then(names),
+        };
+        writer.begin(handle, request, now)
+    }
+
+    /// Parts whose Master sound is separate now, so that a file can hold it.
+    pub(crate) fn separate_part_count(&self) -> usize {
+        if self.monitor_status().is_some_and(|s| s.split) {
+            self.master_piano_count()
+        } else {
+            0
+        }
     }
 
     fn stop_take(&mut self, take: &Take, now: u64) -> Result<String, String> {
@@ -265,10 +288,10 @@ mod tests {
     }
 
     fn incomplete() -> WavUpdate {
-        WavUpdate::Incomplete {
-            path: None,
-            reason: "disk full".into(),
-        }
+        WavUpdate::Finished(WavResult {
+            incomplete: vec![(None, "Master: disk full".into())],
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -290,26 +313,31 @@ mod tests {
         s.update(1, incomplete());
         assert!(s.take.as_ref().is_some_and(|t| t.wav));
         let mut s = session(true);
-        s.update(2, WavUpdate::Interrupted(Duration::from_secs(72)));
+        s.update(2, WavUpdate::Trouble("Left: disk full".into()));
         assert!(s.take.as_ref().is_some_and(|t| t.wav));
-        assert!(s.issue.as_ref().is_some_and(|m| m.contains("1:12")));
+        assert!(s.issue.as_ref().is_some_and(|m| m.contains("Left")));
     }
 
     #[test]
-    fn a_clean_save_raises_no_issue_and_a_clipped_one_does() {
-        for clipped in [false, true] {
-            let mut s = Session::default();
-            let message = s.update(
-                1,
-                WavUpdate::Saved {
-                    path: "a.wav".into(),
-                    clipped,
-                    latency_changed: false,
-                },
-            );
-            assert!(message.starts_with("Saved WAV → a.wav"));
-            assert_eq!(s.issue.is_some(), clipped);
-            assert_eq!(s.saved.as_deref(), Some("Saved WAV → a.wav"));
-        }
+    fn a_clean_save_raises_no_issue_and_a_damaged_part_does() {
+        let mut result = WavResult {
+            saved: vec!["a.wav".into()],
+            ..Default::default()
+        };
+        let mut s = Session::default();
+        let message = s.update(1, WavUpdate::Finished(result.clone()));
+        assert_eq!(message, "Saved WAV → a.wav");
+        assert_eq!((s.issue.take(), s.saved), (None, Some(message)));
+
+        result.saved.push("b.wav".into());
+        result
+            .incomplete
+            .push((Some("c.incomplete.wav".into()), "Left: disk full".into()));
+        result.clipped = true;
+        let mut s = Session::default();
+        let message = s.update(1, WavUpdate::Finished(result));
+        assert!(message.starts_with("Saved 2 WAV files → a.wav · WAV incomplete (Left"));
+        assert!(message.contains("c.incomplete.wav") && message.contains("clipped"));
+        assert!(s.issue.is_some_and(|m| m.contains("disk full")));
     }
 }

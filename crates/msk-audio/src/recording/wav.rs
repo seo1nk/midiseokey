@@ -69,7 +69,7 @@ impl WavFormat {
 pub(super) struct WavFile {
     file: File,
     dir: PathBuf,
-    stamp: u64,
+    name: String,
     part: PathBuf,
     format: WavFormat,
     rate: u32,
@@ -79,10 +79,10 @@ pub(super) struct WavFile {
 }
 
 impl WavFile {
-    /// `stamp` names the take, matching the MIDI file recorded with it.
-    pub fn create(dir: &Path, stamp: u64, format: WavFormat, rate: u32) -> io::Result<Self> {
+    /// Unfinished as `name.wav.part`, then published as `name_0.wav`.
+    pub fn create(dir: &Path, name: &str, format: WavFormat, rate: u32) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let part = dir.join(format!("rec_{stamp}.wav.part"));
+        let part = dir.join(format!("{name}.wav.part"));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -91,7 +91,7 @@ impl WavFile {
         Ok(Self {
             file,
             dir: dir.into(),
-            stamp,
+            name: name.into(),
             part,
             format,
             rate,
@@ -189,7 +189,7 @@ impl WavFile {
         }
         let mut id = 0;
         loop {
-            let path = self.dir.join(format!("rec_{}_{id}{suffix}", self.stamp));
+            let path = self.dir.join(format!("{}_{id}{suffix}", self.name));
             if !path.try_exists()? {
                 fs::rename(&self.part, &path)?;
                 return Ok(path);
@@ -210,7 +210,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let left = [0., 0.5, -1., 1.];
         let right = [f32::NAN, -0.5, 1.5, -1.5];
-        let mut pcm = WavFile::create(dir.path(), 7, WavFormat::Pcm24, 48_000)?;
+        let mut pcm = WavFile::create(dir.path(), "rec_7", WavFormat::Pcm24, 48_000)?;
         pcm.write(&left[..2], &right[..2])?;
         assert!(!pcm.clipped());
         pcm.write(&left[2..], &right[2..])?;
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(b[98..], [0xff, 0xff, 0x7f, 0, 0, 0x80]);
 
         // The same stamp never overwrites, and float keeps levels over 0 dBFS.
-        let mut float = WavFile::create(dir.path(), 7, WavFormat::Float32, 44_100)?;
+        let mut float = WavFile::create(dir.path(), "rec_7", WavFormat::Float32, 44_100)?;
         float.write(&[2.], &[-3.])?;
         float.silence(20_000)?;
         let path = float.finish(2, false)?;
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn a_failed_write_is_never_published_as_a_finished_file() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut wav = WavFile::create(dir.path(), 1, WavFormat::Pcm24, 48_000)?;
+        let mut wav = WavFile::create(dir.path(), "rec_1", WavFormat::Pcm24, 48_000)?;
         wav.silence(48_000)?;
         // A handle that rejects writes stands in for a full disk.
         wav.file = File::open(&wav.part)?;
@@ -257,14 +257,14 @@ mod tests {
         let part = wav.part.clone();
         assert_eq!(wav.abandon(u64::MAX), Some(part));
 
-        let mut wav = WavFile::create(dir.path(), 2, WavFormat::Pcm24, 48_000)?;
+        let mut wav = WavFile::create(dir.path(), "rec_2", WavFormat::Pcm24, 48_000)?;
         wav.silence(100)?;
         wav.frames += 5; // Accepted but never stored.
         let path = wav.abandon(u64::MAX).ok_or("missing remainder")?;
         assert_eq!(path, dir.path().join("rec_2_0.incomplete.wav"));
         assert_eq!(fs::metadata(path)?.len(), 80 + 600);
 
-        let empty = WavFile::create(dir.path(), 3, WavFormat::Pcm24, 48_000)?;
+        let empty = WavFile::create(dir.path(), "rec_3", WavFormat::Pcm24, 48_000)?;
         assert_eq!(empty.abandon(u64::MAX), None);
         assert!(!dir.path().join("rec_3.wav.part").exists());
         Ok(())
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn stop_before_the_sizes_overflow() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let mut wav = WavFile::create(dir.path(), 1, WavFormat::Pcm24, 48_000)?;
+        let mut wav = WavFile::create(dir.path(), "rec_1", WavFormat::Pcm24, 48_000)?;
         wav.frames = MAX_DATA / 6 - 1;
         wav.silence(1)?;
         assert!(wav.silence(1).is_err());

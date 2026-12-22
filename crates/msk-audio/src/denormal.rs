@@ -61,16 +61,11 @@ impl ScopedDenormalGuard {
         {
             // Bit 15: FTZ (Flush-To-Zero), Bit 6: DAZ (Denormals-Are-Zero)
             const MXCSR_FTZ_DAZ: u32 = (1 << 15) | (1 << 6);
-            // SAFETY: `_mm_getcsr` / `_mm_setcsr` are standard SSE2 instructions always available
-            // on x86_64 and operate only on the calling thread's MXCSR register.
-            let prev_mxcsr = unsafe {
-                let prev = core::arch::x86_64::_mm_getcsr();
-                let next = prev | MXCSR_FTZ_DAZ;
-                if next != prev {
-                    core::arch::x86_64::_mm_setcsr(next);
-                }
-                prev
-            };
+            let prev_mxcsr = mxcsr();
+            let next = prev_mxcsr | MXCSR_FTZ_DAZ;
+            if next != prev_mxcsr {
+                set_mxcsr(next);
+            }
             Self { prev_mxcsr }
         }
 
@@ -102,15 +97,43 @@ impl ScopedDenormalGuard {
         #[cfg(target_arch = "x86_64")]
         {
             const MXCSR_FTZ_DAZ: u32 = (1 << 15) | (1 << 6);
-            // SAFETY: Reading thread-local `MXCSR` has no side effects on x86_64.
-            let mxcsr = unsafe { core::arch::x86_64::_mm_getcsr() };
-            (mxcsr & MXCSR_FTZ_DAZ) == MXCSR_FTZ_DAZ
+            (mxcsr() & MXCSR_FTZ_DAZ) == MXCSR_FTZ_DAZ
         }
 
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             false
         }
+    }
+}
+
+/// The calling thread's floating-point settings.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn mxcsr() -> u32 {
+    let mut value = 0_u32;
+    // SAFETY: SSE is always available on x86_64. This only writes to `value`.
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{at}]",
+            at = in(reg) &raw mut value,
+            options(nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn set_mxcsr(value: u32) {
+    // SAFETY: Affects the calling thread only. Callers pass a value read from
+    // the register, with nothing but the two flush bits added.
+    unsafe {
+        core::arch::asm!(
+            "ldmxcsr [{at}]",
+            at = in(reg) &raw const value,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -131,10 +154,7 @@ impl Drop for ScopedDenormalGuard {
 
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: Restores the exact `MXCSR` value saved when this guard was created.
-            unsafe {
-                core::arch::x86_64::_mm_setcsr(self.prev_mxcsr);
-            }
+            set_mxcsr(self.prev_mxcsr);
         }
     }
 }

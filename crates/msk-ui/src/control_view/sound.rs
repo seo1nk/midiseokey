@@ -41,13 +41,12 @@ impl ControlWindowView {
         let mut header = row().gap_2().h(px(26.)).child(name);
         if level == SoundLevel::Reverb {
             header = header.child(
-                action("reverb-toggle")
-                    .h(px(22.))
-                    .px_2()
-                    .text_xs()
-                    .bg(rgb(BG_BTN))
-                    .text_color(rgb(if enabled { ACCENT_GREEN } else { TEXT_MUTED }))
-                    .child(if enabled { "On" } else { "Off" })
+                switch("reverb-toggle", enabled)
+                    .tooltip(hint(if enabled {
+                        "Reverb is on. Click to switch it off"
+                    } else {
+                        "Reverb is off. Click to switch it on"
+                    }))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.controller.update(cx, AppController::toggle_reverb)
                     })),

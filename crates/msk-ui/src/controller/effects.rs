@@ -357,38 +357,41 @@ impl AppController {
         Ok(format!("Added {name}"))
     }
 
-    /// Moves an effect one place towards the end, or towards the instrument.
+    /// Moves an effect to a place in the order. Zero follows the instrument.
     pub(crate) fn move_effect(
         &mut self,
         part: Option<&PartId>,
         slot: u8,
-        later: bool,
+        to: usize,
         cx: &mut Context<Self>,
-    ) {
-        let result = self.reorder_effect(part, slot, later);
+    ) -> bool {
+        let result = self.reorder_effect(part, slot, to);
+        let moved = result.is_ok();
         self.report(result, cx);
+        moved
     }
 
     fn reorder_effect(
         &mut self,
         part: Option<&PartId>,
         slot: u8,
-        later: bool,
+        to: usize,
     ) -> Result<String, String> {
         self.effects_locked()?;
         let mut slots = self.chain(part).map(Chain::slots).unwrap_or_default();
         let from = slots.iter().position(|s| *s == slot);
-        let to = from.and_then(|at| at.checked_add_signed(if later { 1 } else { -1 }));
-        let (Some(from), Some(to)) = (from, to.filter(|to| *to < slots.len())) else {
-            return Err("The effect cannot move further.".into());
+        let Some(from) = from.filter(|_| to < slots.len()) else {
+            return Err("The effects have changed. Try again.".into());
         };
-        slots.swap(from, to);
+        slots.remove(from);
+        slots.insert(to, slot);
         let plan = Chain::plan(slots.into_iter())?;
         self.edit_rack(part, RackEdit::Reorder(plan))?;
         let chain = self
             .chain_mut(part)
             .ok_or("This part is no longer assigned.")?;
-        chain.0.swap(from, to);
+        let effect = chain.0.remove(from);
+        chain.0.insert(to, effect);
         let names: Vec<_> = chain.0.iter().map(Effect::name).collect();
         Ok(names.join(" → "))
     }

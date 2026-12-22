@@ -1,6 +1,45 @@
 //! The effects behind the shared instrument or behind a part's own one.
 use super::*;
 use crate::controller::{EffectChoice, EffectInfo};
+use msk_core::part::PartId;
+
+/// How long a moved effect stays marked. Two of the same name look alike.
+const MARK: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// An effect on its way to another place in the same chain.
+#[derive(Clone)]
+struct EffectDrag {
+    part: Option<PartId>,
+    slot: u8,
+    index: usize,
+    name: String,
+}
+
+/// What follows the pointer.
+struct DragLabel {
+    name: String,
+    grabbed_at: gpui::Pixels,
+}
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // GPUI puts the origin where the card was, however far right it was grabbed.
+        div().pl(self.grabbed_at).child(
+            row()
+                .gap_1()
+                .h(px(32.))
+                .px_2()
+                .rounded_md()
+                .bg(rgb(BG_BTN_HOVER))
+                .border_1()
+                .border_color(rgb(ACCENT_GOLD))
+                .text_xs()
+                .text_color(rgb(TEXT_PRIMARY))
+                .child(icons::icon(icons::GRIP, 12.))
+                .child(self.name.clone()),
+        )
+    }
+}
 
 impl ControlWindowView {
     pub(super) fn effects_panel(&self, cx: &Context<Self>) -> Div {
@@ -76,16 +115,33 @@ impl ControlWindowView {
                 None => problems.push((problem.clone(), vec![effect.slot])),
             }
         }
+        let mut before: Option<(u8, String)> = None;
         for (index, effect) in effects.into_iter().enumerate() {
-            chain = chain
-                .child(caption("→"))
-                .child(self.effect_card(effect, index, count, cx));
+            let this = (effect.slot, effect.name.clone());
+            // The link belongs to the card after it, so both wrap together.
+            let link = match before.replace(this) {
+                Some((slot, name)) => self
+                    .swap_button(slot, index, &name, &effect.name, cx)
+                    .into_any_element(),
+                None => caption("→").into_any_element(),
+            };
+            chain = chain.child(
+                row()
+                    .flex_none()
+                    .gap_2()
+                    .child(link)
+                    .child(self.effect_card(effect, index, count, cx)),
+            );
         }
+        let order = (count > 1).then(|| {
+            caption("The sound passes through in this order. Drag a card to move it, or swap two neighbors with the button between them.")
+        });
         column()
             .w_full()
             .gap_2()
             .child(header)
             .child(chain)
+            .children(order)
             .children(
                 problems
                     .into_iter()
@@ -94,13 +150,57 @@ impl ControlWindowView {
             .child(self.effect_picker(!reverb, cx))
     }
 
+    fn move_effect(&mut self, slot: u8, to: usize, cx: &mut Context<Self>) {
+        let part = self.instrument_part.clone();
+        let moved = self
+            .controller
+            .update(cx, |c, cx| c.move_effect(part.as_ref(), slot, to, cx));
+        if !moved {
+            return;
+        }
+        let unmark = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MARK).await;
+            let _ = this.update(cx, |view, cx| {
+                view.moved_effect = None;
+                cx.notify();
+            });
+        });
+        self.moved_effect = Some((slot, unmark));
+        cx.notify();
+    }
+
+    /// Between two effects. The one before moves to the place after.
+    fn swap_button(
+        &self,
+        slot: u8,
+        to: usize,
+        before: &str,
+        after: &str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        row()
+            .id(format!("swap-{slot}"))
+            .flex_none()
+            .justify_center()
+            .size(px(26.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(BG_BTN))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(BG_BTN_HOVER)).border_color(rgb(ACCENT_GOLD)))
+            .tooltip(hint(format!("Swap {to} {before} and {} {after}", to + 1)))
+            .child(icons::icon(icons::SWAP, 14.).text_color(rgb(TEXT_PRIMARY)))
+            .on_click(cx.listener(move |v, _, _, cx| v.move_effect(slot, to, cx)))
+    }
+
     fn effect_card(
         &self,
         effect: EffectInfo,
         index: usize,
         count: usize,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let slot = effect.slot;
         let shared_reverb = self.instrument_part.is_none() && effect.mix.is_some();
         let small = |what: &'static str, label: &'static str, tip: &'static str| {
@@ -117,13 +217,13 @@ impl ControlWindowView {
                 .child(label)
         };
         let part = self.instrument_part.clone();
-        let moved = |later: bool| {
-            let part = part.clone();
-            cx.listener(move |v: &mut Self, _: &gpui::ClickEvent, _, cx| {
-                v.controller
-                    .update(cx, |c, cx| c.move_effect(part.as_ref(), slot, later, cx))
-            })
+        let drag = EffectDrag {
+            part: part.clone(),
+            slot,
+            index,
+            name: effect.name.clone(),
         };
+        let marked = self.moved_effect.as_ref().is_some_and(|m| m.0 == slot);
         let renaming = self.renaming.as_ref().filter(|r| r.slot == slot);
         let name = if let Some(renaming) = renaming {
             div().id("name").w(px(150.)).child(renaming.field.clone())
@@ -148,6 +248,7 @@ impl ControlWindowView {
                 }))
         };
         let mut card = row()
+            .id(format!("effect-{slot}"))
             .flex_none()
             .gap_1()
             .h(px(32.))
@@ -156,8 +257,53 @@ impl ControlWindowView {
             .rounded_md()
             .bg(rgb(BG_BAR))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(if marked { ACCENT_GOLD } else { BORDER_SUBTLE }));
+        // A click into the name being edited must not pick up the card.
+        if count > 1 && renaming.is_none() {
+            let here = part.clone();
+            card = card
+                .cursor_grab()
+                .on_drag(drag, |drag, grabbed, _, cx| {
+                    let name = drag.name.clone();
+                    let grabbed_at = grabbed.x;
+                    cx.new(|_| DragLabel { name, grabbed_at })
+                })
+                // The bar shows on which side of this card the other one lands.
+                .drag_over::<EffectDrag>(move |style, drag, _, _| {
+                    let style = style.border_color(rgb(ACCENT_GOLD));
+                    match drag.index.cmp(&index) {
+                        std::cmp::Ordering::Less => style.border_r_4(),
+                        std::cmp::Ordering::Equal => style,
+                        std::cmp::Ordering::Greater => style.border_l_4(),
+                    }
+                })
+                .on_drop(cx.listener(move |v, drag: &EffectDrag, _, cx| {
+                    if drag.part == here && drag.slot != slot {
+                        v.move_effect(drag.slot, index, cx);
+                    }
+                }))
+                .child(icons::icon(icons::GRIP, 12.))
+                .child(caption((index + 1).to_string()));
+        }
+        let toggle_part = part.clone();
+        card = card
+            .child(
+                switch(format!("on-{slot}"), effect.on)
+                    .mx_1()
+                    .tooltip(hint(if effect.on {
+                        "On. Click to hear the sound without this effect"
+                    } else {
+                        "Off. The sound passes through unchanged. Click to switch it on"
+                    }))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.controller
+                            .update(cx, |c, cx| c.toggle_effect(toggle_part.as_ref(), slot, cx))
+                    })),
+            )
             .child(name);
+        if !effect.on {
+            card = card.bg(rgb(BG_APP)).border_dashed().child(caption("Off"));
+        }
         if effect.latency_ms > 0. {
             let warn = effect.on && (effect.skipped || effect.latency_ms > 10.);
             let delay = if effect.skipped {
@@ -181,19 +327,6 @@ impl ControlWindowView {
                 .child(caption(format!("{mix}%")).text_color(rgb(ACCENT_GOLD)))
                 .child(small("more", "+", "More reverb").on_click(set((mix + 5).min(100))));
         }
-        let toggle_part = part.clone();
-        card = card.child(
-            pill_btn(
-                format!("on-{slot}"),
-                if effect.on { "On" } else { "Off" },
-                effect.on,
-                ACCENT_GREEN,
-            )
-            .on_click(cx.listener(move |v, _, _, cx| {
-                v.controller
-                    .update(cx, |c, cx| c.toggle_effect(toggle_part.as_ref(), slot, cx))
-            })),
-        );
         if let Some(open) = effect.editor {
             let part = part.clone();
             card = card.child(
@@ -208,12 +341,6 @@ impl ControlWindowView {
                         .update(cx, |c, cx| c.toggle_editor(part.clone(), slot, cx))
                 })),
             );
-        }
-        if index > 0 {
-            card = card.child(small("earlier", "‹", "Move earlier").on_click(moved(false)));
-        }
-        if index + 1 < count {
-            card = card.child(small("later", "›", "Move later").on_click(moved(true)));
         }
         if !shared_reverb {
             card = card.child(small("remove", "×", "Remove").on_click(cx.listener(

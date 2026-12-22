@@ -128,6 +128,8 @@ pub struct ControlWindowView {
     vst3_page: usize,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     effect_page: usize,
+    /// Marked for a moment, until the task ends.
+    moved_effect: Option<(u8, gpui::Task<()>)>,
     capture_edit: Option<(CaptureField, String)>,
     picking_file: bool,
     renaming: Option<sound_files::Renaming>,
@@ -186,6 +188,7 @@ impl ControlWindowView {
             vst3_page: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             effect_page: 0,
+            moved_effect: None,
             capture_edit: None,
             picking_file: false,
             renaming: None,
@@ -756,6 +759,27 @@ fn caption(text: impl Into<SharedString>) -> Div {
         .text_xs()
         .text_color(rgb(TEXT_MUTED))
         .child(text.into())
+}
+/// The knob is on the right and the track is lit while on.
+fn switch(id: impl Into<gpui::ElementId>, on: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .flex_none()
+        .w(px(30.))
+        .h(px(18.))
+        .px(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(if on { ACCENT_GREEN } else { TEXT_MUTED }))
+        .when(on, |d| d.justify_end().bg(rgb(ACCENT_GREEN)))
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(TEXT_PRIMARY)))
+        .child(
+            div()
+                .size(px(12.))
+                .rounded_full()
+                .bg(rgb(if on { TEXT_PRIMARY } else { TEXT_MUTED })),
+        )
 }
 fn action(id: &'static str) -> Stateful<Div> {
     row()

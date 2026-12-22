@@ -174,7 +174,7 @@ The current song keeps playing while the new file loads. Once ready, the new son
 
 Open **Parts → MIDI file** to see each part's name, track and channels. Format 0 files have one part per channel that plays notes. Format 1 files have one part per track that plays notes. Tempo and controller tracks still affect playback.
 
-- Choose **Color by part** for automatic colors and markers, or **Style** for individual choices. **Display → Color by** also offers velocity, track and channel modes.
+- Choose **Color by part** for automatic colors and markers, or **Style** for individual choices. **Display → Color by** also offers velocity, track and channel modes. The demo song shows its right and left hand in two colors until you choose a mode. Other songs start with velocity.
 - Click **Shown** or **Hidden** to change what appears in Control and ViewOnly. The music and live recording continue unchanged. **Show all** restores the full display. Opening a file resets its visibility choices.
 - **Shared channel** means that parts have at least one MIDI channel in common. Pedals and other channel controls still reach every part on that channel.
 
@@ -280,8 +280,9 @@ Put an equalizer or another effect between an instrument and its reverb.
 
 1. For the shared instrument, open **Sound → Effects**. For a part with its own instrument, open **Parts**, click the button under **Instrument** and choose **Effects**.
 2. Choose **Scan VST3** if the list is empty, then click an effect under **Add**. It goes before a closing reverb. A part can also add the built-in **Reverb**.
-3. Choose **Edit** to open the effect’s own window. **On** and **Off** compare the sound with and without it. **‹** and **›** change the order, and **×** removes it.
-4. Click an effect’s name to rename it, for example to tell two equalizers apart. Press **Enter** to keep the name or **Esc** to cancel. An empty name restores the original.
+3. Choose **Edit** to open the effect’s own window. Use the switch to compare the sound with and without it. An effect that is off is darker and marked **Off**. **×** removes it.
+4. The sound passes through the numbered cards from left to right. Drag a card to another place, or click **⇄** between two cards to swap them.
+5. Click an effect’s name to rename it, for example to tell two equalizers apart. Press **Enter** to keep the name or **Esc** to cancel. An empty name restores the original.
 
 The instrument and the other effects stay loaded through all of these changes. Each instrument can have up to 13 plug-in effects. They need a stereo input and output.
 

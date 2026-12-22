@@ -456,6 +456,8 @@ pub struct AppController {
     shared: instruments::Rack,
     sounds: sounds::Sounds,
     strain: instruments::Strain,
+    /// Until then each song starts with the coloring that suits it.
+    coloring_chosen: bool,
     exports: export::Exports,
     piano_volume: u8,
     monitor_volume: Option<u8>,
@@ -560,6 +562,7 @@ impl AppController {
             shared: instruments::Rack::shared(),
             sounds: Default::default(),
             strain: Default::default(),
+            coloring_chosen: false,
             exports: Default::default(),
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
@@ -990,6 +993,14 @@ impl AppController {
         if let Some((handle, _)) = &mut self.audio {
             handle.load_prepared_smf(song.playback.clone())?;
             self.requested_playing = Some(false);
+        }
+        if !self.coloring_chosen {
+            // The demo shows its two hands apart.
+            self.visualizer_config.coloring_mode = if name == DEMO_NAME {
+                ColoringMode::Part
+            } else {
+                ColoringMode::default()
+            };
         }
         self.song = Some(song);
         self.song_generation = self.song_generation.wrapping_add(1);
@@ -1609,6 +1620,7 @@ impl AppController {
     /// Switches note coloring mode by velocity, track, or MIDI channel.
     pub fn set_coloring_mode(&mut self, mode: ColoringMode, cx: &mut Context<Self>) {
         self.visualizer_config.coloring_mode = mode;
+        self.coloring_chosen = true;
         self.status_message = format!("Coloring: {mode:?}");
         cx.notify();
     }

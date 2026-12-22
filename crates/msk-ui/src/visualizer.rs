@@ -8,22 +8,24 @@
 //! - Accurate 88-key (`A0`..=`C8`) white & black piano keyboard with active hit highlights
 //! - Window-local projection buffers fed by the shared controller timeline.
 
+pub(crate) mod canvas;
 mod strings;
 
 use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO, DisplayTarget, VisualFrame};
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, ColorSpace, Corners, Edges, Entity, Hsla, IntoElement,
-    Pixels, Rgba as GpuiRgba, Styled, Window, canvas, fill, linear_color_stop, linear_gradient,
+    Pixels, Point, Rgba as GpuiRgba, Styled, Window, canvas, linear_color_stop, linear_gradient,
     point, px, quad, size, transparent_black,
 };
+use self::canvas::{Canvas, Fill};
 use msk_core::{ColorTheme, Rgba};
 use msk_scene::{
     BackgroundVisual, ProjectableNote, SceneError, Viewport, VisualizerProjector, VisualizerScene,
 };
 
-struct WindowProjection {
+pub(crate) struct WindowProjection {
     projector: VisualizerProjector,
-    scene: VisualizerScene,
+    pub scene: VisualizerScene,
 }
 
 pub(crate) fn part_swatch(
@@ -44,7 +46,7 @@ pub(crate) fn part_swatch(
 }
 
 impl WindowProjection {
-    fn update(
+    pub fn update(
         slot: &mut Option<Self>,
         viewport: Viewport,
         frame: VisualFrame<'_>,
@@ -189,6 +191,15 @@ pub fn paint_visualizer_scene(
     key_border: Rgba,
     window: &mut Window,
 ) {
+    paint_scene(bounds, scene, key_border, window);
+}
+
+pub(crate) fn paint_scene(
+    bounds: Bounds<Pixels>,
+    scene: &VisualizerScene,
+    key_border: Rgba,
+    canvas: &mut impl Canvas,
+) {
     let origin_x = f32::from(bounds.origin.x);
     let origin_y = f32::from(bounds.origin.y);
     let spill_suppressed = scene.spill_suppressed;
@@ -200,13 +211,8 @@ pub fn paint_visualizer_scene(
             top_rgba,
             bottom_rgba,
         } => {
-            let bg = linear_gradient(
-                180.0,
-                linear_color_stop(rgba_to_hsla(top_rgba), 0.0),
-                linear_color_stop(rgba_to_hsla(bottom_rgba), 1.0),
-            )
-            .color_space(ColorSpace::Oklab);
-            window.paint_quad(fill(bounds, bg));
+            let bg = Fill::oklab(rgba_to_hsla(top_rgba), rgba_to_hsla(bottom_rgba), 1.0);
+            canvas.quad(bounds, Corners::default(), bg);
         }
         BackgroundVisual::Transparent { horizon_glow, .. } => {
             // Upper playfield stays 100% untouched (alpha = 0.0 for OBS overlay).
@@ -215,17 +221,12 @@ pub fn paint_visualizer_scene(
                 let glow_bounds = local_rect_to_bounds(origin_x, origin_y, horizon_glow.rect);
                 let bottom_straight = premul_to_straight_hsla(horizon_glow.bottom_rgba_premul);
                 let top_clear = bottom_straight.opacity(0.0);
-                let grad = linear_gradient(
-                    180.0,
-                    linear_color_stop(top_clear, 0.0),
-                    linear_color_stop(bottom_straight, 1.0),
-                )
-                .color_space(ColorSpace::Oklab);
-                window.paint_quad(fill(glow_bounds, grad));
+                let grad = Fill::oklab(top_clear, bottom_straight, 1.0);
+                canvas.quad(glow_bounds, Corners::default(), grad);
             }
         }
         BackgroundVisual::ChromaKeySolid { key_rgba, .. } => {
-            window.paint_quad(fill(bounds, rgba_to_hsla(key_rgba)));
+            canvas.quad(bounds, Corners::default(), rgba_to_hsla(key_rgba).into());
         }
     }
 
@@ -251,11 +252,7 @@ pub fn paint_visualizer_scene(
                 spread_radius: px(1.0),
                 inset: false,
             };
-            window.paint_drop_shadows(
-                bar_bounds,
-                Corners::all(px(bar.corner_radius_px)),
-                &[shadow],
-            );
+            canvas.shadow(bar_bounds, Corners::all(px(bar.corner_radius_px)), shadow);
         }
     }
 
@@ -264,16 +261,14 @@ pub fn paint_visualizer_scene(
         .first()
         .is_some_and(|bar| bar.trace.is_some())
     {
-        let mask = gpui::ContentMask {
-            bounds: Bounds::new(
-                bounds.origin,
-                size(bounds.size.width, px(scene.viewport.keyboard_top_y())),
-            ),
-        };
-        window.with_content_mask(Some(mask), |window| {
+        let playfield = Bounds::new(
+            bounds.origin,
+            size(bounds.size.width, px(scene.viewport.keyboard_top_y())),
+        );
+        canvas.clipped(playfield, |canvas| {
             for bar in &scene.note_bars {
                 if let Some(trace) = &bar.trace {
-                    strings::paint_string(window, origin_x, origin_y, bar, trace, spill_suppressed);
+                    strings::paint_string(canvas, origin_x, origin_y, bar, trace, spill_suppressed);
                 }
             }
         });
@@ -285,21 +280,7 @@ pub fn paint_visualizer_scene(
             let fill_hsla = rgba_to_hsla(bar.fill_rgba);
             let highlight_hsla = rgba_to_hsla(bar.inner_highlight_rgba);
 
-            let bar_bg = linear_gradient(
-                180.0,
-                linear_color_stop(highlight_hsla, 0.0),
-                linear_color_stop(fill_hsla, 0.35),
-            )
-            .color_space(ColorSpace::Oklab);
-
-            window.paint_quad(quad(
-                bar_bounds,
-                radii,
-                bar_bg,
-                Edges::all(px(0.0)),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
+            canvas.quad(bar_bounds, radii, Fill::oklab(highlight_hsla, fill_hsla, 0.35));
 
             // In ChromaKey spill-suppression mode (or active hit), add crisp inner luminance
             // without translucent outer halo bleeding into the green/blue key background.
@@ -311,7 +292,7 @@ pub fn paint_visualizer_scene(
                     spread_radius: px(0.5),
                     inset: true,
                 };
-                window.paint_inset_shadows(bar_bounds, radii, &[inset_shadow]);
+                canvas.shadow(bar_bounds, radii, inset_shadow);
             }
         }
     }
@@ -337,7 +318,7 @@ pub fn paint_visualizer_scene(
             a: 0.65,
         })
     };
-    window.paint_quad(fill(seam_bounds, seam_color));
+    canvas.quad(seam_bounds, Corners::default(), seam_color.into());
 
     // 5. Piano Keyboard — 52 White Keys Pass
     let border_hsla = rgba_to_hsla(key_border);
@@ -365,15 +346,11 @@ pub fn paint_visualizer_scene(
                 spread_radius: px(1.0),
                 inset: false,
             };
-            window.paint_drop_shadows(key_bounds, white_radii, &[shadow]);
+            canvas.shadow(key_bounds, white_radii, shadow);
         }
 
         let key_bg = if key.pressed {
-            linear_gradient(
-                180.0,
-                linear_color_stop(fill_hsla, 0.0),
-                linear_color_stop(pressed_white_bottom(fill_hsla, spill_suppressed), 1.0),
-            )
+            Fill::srgb(fill_hsla, pressed_white_bottom(fill_hsla, spill_suppressed), 1.0)
         } else {
             let bottom_tint = Hsla::from(GpuiRgba {
                 r: (key.fill_rgba.r * 0.90).clamp(0.0, 1.0),
@@ -381,14 +358,10 @@ pub fn paint_visualizer_scene(
                 b: (key.fill_rgba.b * 0.92).clamp(0.0, 1.0),
                 a: 1.0,
             });
-            linear_gradient(
-                180.0,
-                linear_color_stop(fill_hsla, 0.0),
-                linear_color_stop(bottom_tint, 1.0),
-            )
+            Fill::srgb(fill_hsla, bottom_tint, 1.0)
         };
 
-        window.paint_quad(quad(
+        canvas.bordered(
             key_bounds,
             white_radii,
             key_bg,
@@ -399,8 +372,7 @@ pub fn paint_visualizer_scene(
                 left: px(0.0),
             },
             border_hsla,
-            BorderStyle::Solid,
-        ));
+        );
     }
 
     // 6. Piano Keyboard — 36 Black Keys Pass (painted cleanly above white keys)
@@ -434,7 +406,7 @@ pub fn paint_visualizer_scene(
                 spread_radius: px(1.0),
                 inset: false,
             };
-            window.paint_drop_shadows(key_bounds, black_radii, &[shadow]);
+            canvas.shadow(key_bounds, black_radii, shadow);
         }
 
         let key_bg = if key.pressed {
@@ -446,23 +418,18 @@ pub fn paint_visualizer_scene(
                 b: (key.fill_rgba.b + 0.09).clamp(0.0, 1.0),
                 a: 1.0,
             });
-            linear_gradient(
-                180.0,
-                linear_color_stop(fill_hsla, 0.0),
-                linear_color_stop(sheen, 0.85),
-            )
+            Fill::srgb(fill_hsla, sheen, 0.85)
         };
 
-        window.paint_quad(quad(
+        canvas.bordered(
             key_bounds,
             black_radii,
             key_bg,
             Edges::all(px(0.75)),
             black_border,
-            BorderStyle::Solid,
-        ));
+        );
     }
-    strings::paint_contacts(window, origin_x, origin_y, scene);
+    strings::paint_contacts(canvas, origin_x, origin_y, scene);
 }
 
 #[inline]

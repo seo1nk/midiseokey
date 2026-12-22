@@ -27,9 +27,12 @@ thiserror.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-foundation = { workspace = true, features = ["NSObject", "NSProcessInfo", "NSString"] }
+# The same version and features as gpui already builds.
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLTexture", "MTLTypes"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMetalLayer"] }
 
 [dev-dependencies]
+png = "0.18"
 rtrb.workspace = true
 
 [lints]

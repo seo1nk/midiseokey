@@ -253,14 +253,7 @@ impl Display {
                 .and_then(|time| segment.song_at(time))
                 .filter(|&position| position < song.playback.smf.duration_us);
             if let Some(time) = self.song_time {
-                let span = span_us(tick.config);
-                let (lo, hi) = match tick.config.flow_mode {
-                    FlowMode::Rising => (time.saturating_sub(span), time),
-                    FlowMode::Falling => (time, time.saturating_add(span)),
-                };
-                let release_lo =
-                    time.saturating_sub((tail_us(tick.config) as f64 * segment.speed) as u64);
-                song.project_notes(lo.min(release_lo), hi, &mut self.notes);
+                notes_around(song, tick.config, time, segment.speed, &mut self.notes);
                 cc64 = cc64.max(
                     song.playback
                         .chase_index
@@ -285,11 +278,28 @@ impl Display {
     }
 }
 
-fn span_us(config: &VisualizerConfig) -> u64 {
+/// Notes in view at `time`, and those whose light is still fading.
+pub(super) fn notes_around(
+    song: &IndexedSong,
+    config: &VisualizerConfig,
+    time: u64,
+    speed: f64,
+    out: &mut Vec<ProjectableNote>,
+) {
+    let span = span_us(config);
+    let (lo, hi) = match config.flow_mode {
+        FlowMode::Rising => (time.saturating_sub(span), time),
+        FlowMode::Falling => (time, time.saturating_add(span)),
+    };
+    let release_lo = time.saturating_sub((tail_us(config) as f64 * speed) as u64);
+    song.project_notes(lo.min(release_lo), hi, out);
+}
+
+pub(super) fn span_us(config: &VisualizerConfig) -> u64 {
     (f64::from(config.time_span_sec) * 1_000_000.) as u64
 }
 
-fn tail_us(config: &VisualizerConfig) -> u64 {
+pub(super) fn tail_us(config: &VisualizerConfig) -> u64 {
     if config.note_style == msk_scene::NoteStyle::LightStrings {
         msk_scene::TAIL_US
     } else {

@@ -31,4 +31,7 @@ pub enum UiError {
     /// Window creation or UI state error.
     #[error("UI error: {0}")]
     Window(String),
+    /// Drawing a video failed.
+    #[error("Video error: {0}")]
+    Video(String),
 }

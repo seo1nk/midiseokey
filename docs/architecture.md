@@ -37,7 +37,7 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 
 ## 2. システム全体構成と Cargo Workspace 設計
 
-現行の依存は[Cargo.toml](../Cargo.toml)とCargo.lockを参照。`msk-export`はPhase 2の追加候補。
+現行の依存は[Cargo.toml](../Cargo.toml)とCargo.lockを参照。`msk-export`はPhase 2の追加候補。動画の[フレーム描画](#sec-9)は画面と描画コードを共有するため、`msk-ui`に置く。
 
 ```text
 midiseokey/
@@ -558,6 +558,19 @@ sequenceDiagram
    - 曲末の終了条件（① 最後のノーツバーが画面上端を通過 かつ ペダル平滑化値 $s_k < 0.005$、および ② 直近 `250ms` ピークが `-70 dBFS` 未満に減衰、または `max_post_roll_sec` 到達）が成立した瞬間、FIFO 内に残っている未送出の末尾 `0.5秒` 分の PCM にインプレースでコサインフェードアウトを適用してから Muxer へフラッシュする。
 
 ### 9.3 GPU ゼロコピーオフスクリーン描画・HUDテキスト合成・2プリセット出力
+
+#### 固定時刻の映像描画（EXP-02、macOS）
+
+- **絵の決まり方**。[フレーム番号](../crates/msk-ui/src/controller/video.rs)と、開始時に写し取った曲・Part設定・表示設定だけで決まる。時刻は$S_k$から求める。ペダルの光は曲頭から1/60秒刻みで先に計算するため、描く順序や回数で変わらない。
+- **長さ**。最後のノーツと余光が消え、ペダル平滑値が0.005未満になるまで。その後も音が続く場合は、鍵盤だけの絵を返す。
+- **画面との共通化**。ノーツの選択、座標の計算、図形の描画は画面と同じコードを通る。違いは[描き先](../crates/msk-ui/src/visualizer/canvas.rs)だけで、画面はgpui、動画は[図形の一覧](../crates/msk-ui/src/offscreen.rs)になる。
+- **描画**。図形の一覧を[専用のMetalキュー](../crates/msk-ui/src/offscreen/metal.rs)で描く。gpui 0.3の画面外描画は検査用の機能でしか使えないため、角丸、グロウ、グラデーションの[シェーダ](../crates/msk-ui/src/offscreen/shapes.metal)を同じ計算式で持つ。gpuiの更新時は見た目を比べ直す。
+- **大きさ**。1080pと4Kは同じ1920×1080の配置を使い、4Kは2倍の密度で描く。ウィンドウは使わない。
+- **背景**。Transparentを選んでいる場合はDarkで描く。ChromaKeyはそのまま使う。
+- **残り**。CVPixelBufferへの直接描画とBT.709の指定はEXP-03、HUDはEXP-05。Windowsの描画は未実装。
+
+#### 出力まで含めた設計
+
 - **単一ビジュアル品質 & Zero-Copy GPU エンコード**:
   - **macOS**: `IOSurface` バックドの `CVPixelBufferPool` から `CVMetalTextureCache` で直接 Metal レンダーターゲットを生成。`gpui` と共通の SDF 角丸矩形＆解析的グロウシェーダ、および `CoreText` による**音名・コード名 HUD（エクスポートオプションで ON/OFF 選択可）**を描画し、CPU Readback ゼロで `AVAssetWriter` (`VideoToolbox` H.264) へ投入する（`isReadyForMoreMediaData` でバックプレッシャー制御）。
   - **Windows**: `ID3D11Texture2D` レンダーターゲット上に D3D11 シェーダ＋`DirectWrite`（HUD ON 時）で描画し、`MFCreateDXGISurfaceBuffer` で GPU メモリのまま Media Foundation ハードウェア H.264 MFT（NVENC / QSV / AMF）へゼロコピー投入する。

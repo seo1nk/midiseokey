@@ -37,6 +37,7 @@ mod inputs;
 mod instruments;
 mod recording;
 mod timeline;
+mod video;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
@@ -44,6 +45,7 @@ pub(crate) use effects::{EffectChoice, EffectInfo};
 pub(crate) use instruments::InstrumentChoice;
 pub(crate) use sounds::SaveTarget;
 use inputs::LiveInput;
+pub use video::{VIDEO_FPS, Video};
 use msk_core::part::PartId;
 use msk_core::routing::InputLayout;
 use msk_core::{
@@ -300,6 +302,7 @@ fn submit_pc_event(
     Ok(())
 }
 
+#[derive(Clone)]
 struct IndexedSong {
     playback: PreparedSmfPlayback,
     notes: SmfNoteIndex,

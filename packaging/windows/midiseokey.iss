@@ -22,6 +22,7 @@ OutputBaseFilename=midiseokey-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\icon\midiseokey.ico
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\midiseokey.exe

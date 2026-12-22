@@ -44,7 +44,7 @@ midiseokey/
 │   ├── prd.md                  # Product requirements and use cases
 │   ├── architecture.md         # Architecture and detailed design
 │   └── implementation.md       # Remaining features and acceptance checks
-├── packaging/                  # Info.plist, Windows installer script, texts inside the downloads
+├── packaging/                  # Icon, Info.plist, Windows installer script, texts inside the downloads
 ├── xtask/                      # `cargo xtask dist` builds the downloads
 └── crates/
     ├── msk-core/               # Pure domain models (MIDI, CA-031 CC88, TempoMap, VelocityCurve, Oklch, PedalSmoother)

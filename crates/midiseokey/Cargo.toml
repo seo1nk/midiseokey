@@ -20,5 +20,8 @@ msk-scene.workspace = true
 msk-ui.workspace = true
 serde_json.workspace = true
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [lints]
 workspace = true

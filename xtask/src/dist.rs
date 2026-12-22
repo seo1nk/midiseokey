@@ -86,6 +86,10 @@ fn macos(dist: &Path) -> Result<Vec<PathBuf>> {
     let text = text.replace("{VERSION}", VERSION).replace("{MACOS}", MACOS);
     let plist = app.join("Contents/Info.plist");
     fs::write(&plist, text).map_err(at(&plist))?;
+    let resources = app.join("Contents/Resources");
+    fs::create_dir_all(&resources).map_err(at(&resources))?;
+    let icon = root().join("packaging/icon/midiseokey.icns");
+    fs::copy(&icon, resources.join("midiseokey.icns")).map_err(at(&icon))?;
     // Apple silicon only starts signed programs. This signature names nobody.
     run(Command::new("codesign")
         .args(["--force", "--sign", "-"])

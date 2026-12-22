@@ -3,9 +3,11 @@
 //! ```sh
 //! cargo xtask dist        # the app, a zip and an installer, in target/dist
 //! cargo xtask licenses    # only THIRD_PARTY_LICENSES.txt
+//! cargo xtask icons       # the icon files, after a change to the drawing
 //! ```
 
 mod dist;
+mod icons;
 mod licenses;
 
 use std::path::{Path, PathBuf};
@@ -18,7 +20,12 @@ fn main() -> ExitCode {
     let result = match task.as_deref() {
         Some("dist") => dist::make(),
         Some("licenses") => licenses::write().map(|path| println!("{}", path.display())),
-        _ => Err("Use `cargo xtask dist` or `cargo xtask licenses`.".into()),
+        Some("icons") => icons::write().map(|paths| {
+            for path in paths {
+                println!("{}", path.display());
+            }
+        }),
+        _ => Err("Use `cargo xtask dist`, `licenses` or `icons`.".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

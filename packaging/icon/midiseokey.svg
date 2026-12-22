@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- The three black keys side by side in an octave form an m. The colours are
+       those of the left and the right hand in the demo song. After a change, run
+       `cargo xtask icons`. -->
+  <defs>
+    <clipPath id="tile"><path d="M305 100H719C844 100 924 180 924 305V719C924 844 844 924 719 924H305C180 924 100 844 100 719V305C100 180 180 100 305 100Z"/></clipPath>
+    <linearGradient id="night" x2="0" y2="1"><stop stop-color="#232B3D"/><stop offset="1" stop-color="#0B0D12"/></linearGradient>
+    <linearGradient id="edge" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".32"/><stop offset=".4" stop-color="#fff" stop-opacity=".05"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>
+    <linearGradient id="ivory" x2="0" y2="1"><stop stop-color="#F6F3EC"/><stop offset="1" stop-color="#D2CEC4"/></linearGradient>
+    <linearGradient id="left" x2="0" y2="1"><stop stop-color="#45B0E8"/><stop offset="1" stop-color="#7DD6FA"/></linearGradient>
+    <linearGradient id="right" x2="0" y2="1"><stop stop-color="#F2B950"/><stop offset="1" stop-color="#F9CF7B"/></linearGradient>
+    <radialGradient id="leftGlow"><stop stop-color="#4CC4FF" stop-opacity=".7"/><stop offset=".45" stop-color="#4CC4FF" stop-opacity=".21"/><stop offset="1" stop-color="#4CC4FF" stop-opacity="0"/></radialGradient>
+    <radialGradient id="rightGlow"><stop stop-color="#FFC65C" stop-opacity=".8"/><stop offset=".45" stop-color="#FFC65C" stop-opacity=".24"/><stop offset="1" stop-color="#FFC65C" stop-opacity="0"/></radialGradient>
+  </defs>
+  <g clip-path="url(#tile)">
+    <path d="M0 0h1024v1024H0z" fill="url(#night)"/>
+    <ellipse cx="272" cy="620" rx="250" ry="320" fill="url(#leftGlow)"/>
+    <ellipse cx="752" cy="620" rx="250" ry="320" fill="url(#rightGlow)"/>
+    <path d="M268 730h8v300h-8zM508 730h8v300h-8zM748 730h8v300h-8z" fill="#8A94A8" fill-opacity=".45"/>
+    <path d="M198 292a30 30 0 0 1 30-30H706a120 120 0 0 1 120 120V736a34 34 0 0 1-34 34h-80a34 34 0 0 1-34-34V426a46 46 0 0 0-92 0V736a34 34 0 0 1-34 34h-80a34 34 0 0 1-34-34V426a46 46 0 0 0-92 0V736a34 34 0 0 1-34 34h-80a34 34 0 0 1-34-34Z" fill="url(#ivory)"/>
+    <path d="M198 426h148v310a34 34 0 0 1-34 34h-80a34 34 0 0 1-34-34z" fill="url(#left)"/>
+    <path d="M678 426h148v310a34 34 0 0 1-34 34h-80a34 34 0 0 1-34-34z" fill="url(#right)"/>
+  </g>
+  <path d="M305 102H719C843 102 922 181 922 305V719C922 843 843 922 719 922H305C181 922 102 843 102 719V305C102 181 181 102 305 102Z" fill="none" stroke="url(#edge)" stroke-width="4"/>
+</svg>

@@ -5,6 +5,7 @@
   <key>CFBundleIdentifier</key><string>io.github.seo1nk.midiseokey</string>
   <key>CFBundleName</key><string>midiseokey</string>
   <key>CFBundleExecutable</key><string>midiseokey</string>
+  <key>CFBundleIconFile</key><string>midiseokey</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{VERSION}</string>
   <key>CFBundleVersion</key><string>{VERSION}</string>

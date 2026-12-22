@@ -105,9 +105,13 @@ impl ControlWindowView {
             )
             .child(note)
             .child(caption(
-                ctrl.last_saved_wav()
-                    .unwrap_or("Files are saved to ./recordings/")
-                    .to_owned(),
+                ctrl.last_saved_wav().map_or_else(
+                    || {
+                        let folder = crate::controller::recordings_dir();
+                        format!("Files are saved to {}", folder.display())
+                    },
+                    str::to_owned,
+                ),
             ))
     }
 }

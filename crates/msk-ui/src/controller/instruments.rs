@@ -12,6 +12,7 @@ pub(crate) enum InstrumentChoice {
     /// The instrument chosen in Sound. Only a part can go back to it.
     Shared,
     BuiltInPiano,
+    #[cfg(target_os = "macos")]
     AudioUnit(PluginDescriptor),
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     Vst3(PluginDescriptor),
@@ -22,6 +23,7 @@ impl InstrumentChoice {
         match (self, current) {
             (Self::Shared, None) => true,
             (Self::BuiltInPiano, Some(InstrumentSelection::BuiltInPiano)) => true,
+            #[cfg(target_os = "macos")]
             (Self::AudioUnit(desc), Some(InstrumentSelection::AudioUnit { uid, .. })) => {
                 desc.uid == *uid
             }
@@ -428,6 +430,7 @@ impl AppController {
         let desc = match choice {
             InstrumentChoice::Shared => return Err("Choose an instrument.".into()),
             InstrumentChoice::BuiltInPiano => return Ok((self.open_piano()?, None)),
+            #[cfg(target_os = "macos")]
             InstrumentChoice::AudioUnit(desc) => desc,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             InstrumentChoice::Vst3(desc) => desc,

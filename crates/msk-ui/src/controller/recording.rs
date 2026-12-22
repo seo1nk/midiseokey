@@ -4,7 +4,7 @@ use super::*;
 use crate::recording_preferences::{RecordTarget, RecordingSettings};
 use async_channel::Sender;
 use msk_audio::{MasterRecorder, WavRequest, WavResult, WavUpdate, recover_wav, unfinished_wavs};
-use std::{io, path::Path, time::SystemTime};
+use std::{io, time::SystemTime};
 
 struct Take {
     id: u64,
@@ -161,7 +161,7 @@ impl Recording {
 
     /// Completes WAV files of a crashed session. A take can start meanwhile.
     pub fn recover(cx: &mut Context<AppController>) -> Task<()> {
-        let parts = unfinished_wavs(Path::new(RECORDINGS_DIR));
+        let parts = unfinished_wavs(&recordings_dir());
         cx.spawn(async move |this, cx| {
             if parts.is_empty() {
                 return;
@@ -302,7 +302,7 @@ impl AppController {
         };
         let request = WavRequest {
             id,
-            dir: RECORDINGS_DIR.into(),
+            dir: recordings_dir(),
             format,
             parts: parts.then(names),
         };

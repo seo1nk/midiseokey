@@ -381,8 +381,7 @@ mod tests {
 
     #[test]
     fn app_nap_guard_acquires_and_releases_cleanly() {
-        let guard = AppNapGuard::acquire("midiseokey unit test");
-        drop(guard);
+        let _guard = AppNapGuard::acquire("midiseokey unit test");
     }
 
     #[cfg(target_os = "macos")]

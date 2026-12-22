@@ -21,9 +21,9 @@ Connect independent keyboards and a separate USB pedal in **MIDI input → Set u
 - **Asymmetric A/V Sync & Precision MIDI (`msk-core`, `msk-midi`, `msk-scene`)**
   - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while each window reads one shared performance history at its own presentation time. Control follows the Monitor delay. ViewOnly follows the Master delay plus the OBS offset.
   - **SMF playback**: sample-accurate Format 0 / Format 1 playback with variable tempo maps, CA-031 14-bit `CC88` velocity support, `0.25x–2.00x` speed, click-free Seek & A-B Loop via O(log N) **MIDI State Chase**, and a 128-bucket **Note Density Minimap**.
-  - **Always-on retrospective MIDI capture with a two-minute save shortcut** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `./recordings/`.
+  - **Always-on retrospective MIDI capture with a two-minute save shortcut** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `midiseokey` in your Music folder.
   - Hardware MIDI feeds audio, recording and drawing through independent SPSC rings. Audio and recording continue while the UI is busy.
-  - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `./recordings/` or **Discard WAL** to delete that session. Recovery keeps the complete frames up to the first damaged or incomplete frame. Events since the last checkpoint may be missing. Unresolved sessions survive subsequent launches.
+  - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `midiseokey` in your Music folder or **Discard WAL** to delete that session. Recovery keeps the complete frames up to the first damaged or incomplete frame. Events since the last checkpoint may be missing. Unresolved sessions survive subsequent launches.
 - **Piano controls and separate OBS ViewOnly window in `gpui` 0.3 (`msk-ui`)**
   - **Falling & Rising modes** for SMF playback. Live keys always produce rising bars, including when playing over a falling SMF. Pause and Stop hide the SMF layer. Both windows share the performance history and keep independent timing, pedal state and projection buffers.
   - **Anti-flicker Sustain Pedal Ambient** (`PedalSmoother`: `180 ms` attack / `520 ms` release):
@@ -44,6 +44,8 @@ midiseokey/
 │   ├── prd.md                  # Product requirements and use cases
 │   ├── architecture.md         # Architecture and detailed design
 │   └── implementation.md       # Remaining features and acceptance checks
+├── packaging/                  # Info.plist, Windows installer script, texts inside the downloads
+├── xtask/                      # `cargo xtask dist` builds the downloads
 └── crates/
     ├── msk-core/               # Pure domain models (MIDI, CA-031 CC88, TempoMap, VelocityCurve, Oklch, PedalSmoother)
     ├── msk-midi/               # SMF 960 PPQN I/O, MIDI State Chase, Minimap, Demo SMF, Retrospective Buffer, WAL, midir
@@ -57,6 +59,15 @@ midiseokey/
 ---
 
 ## Quick Start
+
+### Download
+
+[Releases](https://github.com/seo1nk/midiseokey/releases) hold an installer and a zip for macOS 13 or later (Apple silicon and Intel) and for 64-bit Windows 10 and 11. The app is not signed by a registered developer, so the first start is blocked:
+
+- **macOS.** Open **System Settings → Privacy & Security** and click **Open Anyway**, for the installer and again for the app if asked.
+- **Windows.** Click **More info → Run anyway**. The Windows version is new and has had little testing on real computers. Video export is available on macOS only.
+
+If there is no release yet, build the app yourself, or take a [test build](#build-the-downloads) from GitHub Actions.
 
 ### Build & Launch GUI
 
@@ -77,7 +88,7 @@ The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume**
 - In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
 - In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response. **Song offset** shifts file playback in both windows.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
-- **Record** starts a full take. **Stop recording** saves it to `./recordings/`.
+- **Record** starts a full take. **Stop recording** saves it to `midiseokey` in your Music folder.
 - The label beside **Record** shows what is captured. Click it to choose **MIDI**, **WAV** or **MIDI + WAV**, and 24-bit PCM or 32-bit float. MIDI is the default and the choice is remembered.
 - WAV contains the Master mix after effects, including a playing song. Output faders, test tones and the piano heard through Low latency monitoring are left out. Files recorded together share a name and starting point.
 - **Files → Master + parts** also writes each separate Master sound to its own file: every part with [its own instrument](#give-each-part-its-own-instrument), and one `_shared` file for everything on the instrument in **Sound**. All files start and end on the same sample and add up to the Master mix. If no part has its own instrument, only Master is saved.
@@ -98,7 +109,7 @@ Live MIDI saves use 960 PPQN. One part with events produces a named Format 0 tra
 Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctrl+S** on Windows. The shortcut also works when ViewOnly has keyboard focus. Confirmation stays in Control or Focus so it does not appear in OBS.
 
 - The file contains live MIDI and computer keyboard input from the 120 seconds before the request. Pauses between phrases are preserved. The clip starts at the first event, with any notes held across the cut restored at its start. Held keys and pedals are released at the end of the clip.
-- Each save creates a new `./recordings/last_2min_*.mid`. Saving a clip leaves a running **Record** session untouched. Playback of a loaded song and audio output are excluded. No file is created if the window contains no live notes.
+- Each save creates a new `last_2min_*.mid` in `midiseokey` in your Music folder. Saving a clip leaves a running **Record** session untouched. Playback of a loaded song and audio output are excluded. No file is created if the window contains no live notes.
 - **MIDI input → Save last take** still selects the most recent take using a five-second silence gap.
 - The live history holds 262,144 events (4 MiB). If an unusually dense stream fills it in under two minutes, the app warns that only part of the window was saved. The full recording uses separate storage.
 
@@ -182,7 +193,7 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 
 ### Open a MIDI file while the app is running
 
-Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `./recordings/`. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
+Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `midiseokey` in your Music folder. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
 
 The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Load demo song** returns to the built-in demo.
 
@@ -250,6 +261,18 @@ cargo test --locked -p msk-midi --test virtual_inputs -- --ignored
 # Strict Clippy lint check (no unwrap/expect/panic/unsafe outside FFI boundaries)
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+### Build the downloads
+
+`cargo xtask dist` builds the app for the computer it runs on and puts an installer and a zip into `target/dist`. On Windows it needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+
+GitHub does the same for macOS and Windows on every pull request and every push to `main`, and also installs each download and runs its self-test. Open a run of [Build](https://github.com/seo1nk/midiseokey/actions/workflows/build.yml) and look under **Artifacts**. They are kept for 14 days.
+
+To release a version:
+
+1. Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge both into `main`.
+2. Push a tag with the same number, for example `git tag v0.1.0 && git push origin v0.1.0`.
+3. The workflow creates a draft under **Releases**. Check its files, then click **Publish release**.
 
 ---
 

@@ -13,7 +13,7 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 | 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧、MasterのWAV録音 | 音源を共有するPartの個別WAV |
 | 音声 | 共通の`SlotArena`とPart別の内蔵・VST3・AU音源を併用し、それぞれにVST3エフェクトを直列に追加可能。Monitorでは実際の音源か内蔵ピアノを選択可能。Masterで各経路の遅延をそろえ、別デバイスへ送出 | Master全体のFX |
 | 表示 | 共通の演奏履歴をControlはMonitor、ViewOnlyはMasterの時刻で投影。Part別の色・記号 | 動画出力の固定時刻 |
-| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音、曲ごとの音源・エフェクト設定の保存 | MIDIからのWAVバウンス、音声付き動画出力 |
+| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音、曲ごとの音源・エフェクト設定の保存、MIDIからのWAV書き出し | 音声付き動画出力 |
 
 ### 1.1 処理を分ける原則
 
@@ -512,6 +512,17 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 2. **実行**。WAVは高速処理または1x、動画は1xで処理する。試聴を有効にした場合だけPCMのコピーを出力し、ライブ入力や試聴音量はファイルに混ぜない。
 3. **終了**。成功、キャンセル、エラーの各経路でグラフを元の所有者へ返し、次の演奏ができることを確認する。完成前のファイルは一時名で管理する。
 
+#### WAV書き出しの実装（EXP-01）
+
+- **音源**。複製を開かず、[Low latencyのMasterワーカー](../crates/msk-audio/src/monitor.rs)が持つ共通の音源とエフェクトで[曲を処理](../crates/msk-audio/src/export.rs)する。Directの場合は先に切り替え、終了後に戻す。奏者には内蔵ピアノが鳴り続け、音声コールバックに処理は増えない。
+- **競合**。WAV録音中とMasterの送出中は開始できない。書き出し中は、Monitorの切り替え、音源・エフェクト・音声設定の変更を断る。MIDI録音は続けられる。
+- **先頭**。直前の演奏の余韻が消えるまで空回しし、申告遅延と同じサンプル数を捨ててから書く。
+- **末尾**。曲の終わりから0.5秒以上が過ぎ、直近0.25秒が−70 dBFS未満になったら終える。上限は15秒。最後の0.5秒だけにコサインフェードをかけ、曲の本体には及ばない。
+- **ファイル**。同じフォルダの`.wav.part`に書き、完成後に指定名へ置き換える。取り消し、失敗、アプリの終了では一時ファイルを消し、元のファイルを残す。
+- **対象外**。Part専用の音源、試聴、曲頭の余白、VST3のオフライン処理モード。
+
+VST3には、処理を止めても押鍵を忘れない製品がある。[リセット](../crates/msk-plugin/src/vst3_events/held.rs)後の最初のブロックで、残った押鍵とペダルを必ず解放する。All notes offとMonitorの切り替えにも効く。
+
 ### 9.2 PDC プリロール破棄・0.5秒ルックアヘッドフェードアウト・1x ロックステップ制御
 
 ```mermaid
@@ -714,5 +725,5 @@ monitor_audio_during_export = true
 | P1 | [SYNC](implementation.md#sync) | 出力別の表示時刻、OBS同期、クロック差の補正 | msk-audio、msk-scene、msk-ui |
 | P1 | [WAV](implementation.md#wav) | 個別・全体WAV、MIDI同時録音、長時間録音の保護 | msk-audio、msk-midi、msk-ui |
 | P1 | [FX](implementation.md#fx) | Part別音源、VST3エフェクト、編集と復元 | msk-plugin、msk-audio、msk-ui |
-| P2 | [EXP](implementation.md#exp) | WAVバウンス、動画書き出し、試聴とキャンセル | msk-export（計画）、msk-scene |
+| P2 | [EXP](implementation.md#exp) | WAV書き出し、動画書き出し、試聴とキャンセル | msk-audio、msk-export（動画、計画）、msk-scene |
 | 拡張 | [EXT](implementation.md#ext) | 外部MIDI出力、カスタム音源、表示・配信環境の追加 | msk-midi、msk-plugin、msk-ui |

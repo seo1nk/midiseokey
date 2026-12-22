@@ -1,6 +1,7 @@
 //! Scan an installed instrument in a child process, then render to memory
 //! on a dedicated audio thread. No hardware MIDI or audio device required.
 //! Append --split after the bundle path to check the piano monitor and VST3 master.
+//! Also checks that a reset stops keys that were never released.
 //! --parts also routes a second keyboard to a dry piano and delays VST3 by 4096 frames.
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -50,10 +51,45 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         silent |= peak < 1e-6 || peak <= baseline;
     }
+    let mut instrument = Vst3Plugin::open(&desc, None, 48_000, 512)?;
+    let result = std::thread::spawn(move || after_reset(&mut instrument)).join();
+    service_vst3_instances();
+    let (held, left) = result.map_err(|_| "render thread failed")?;
+    println!("Reset · held {held:.6} · five seconds later {left:.6}");
+    if left > 1e-3 && left > held / 100. {
+        return Err("keys go on sounding after a reset".into());
+    }
     if silent {
         return Err("no measurable response from the default preset on one or both passes".into());
     }
     Ok(())
+}
+
+/// Peak while keys and pedal are down, and long after a reset without releases.
+#[cfg(any(target_os = "macos", windows))]
+fn after_reset(instrument: &mut msk_plugin::Vst3Plugin) -> (f32, f32) {
+    use msk_plugin::{ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent};
+    let transport = ProcessTransportContext::new(48_000.);
+    let second = |instrument: &mut msk_plugin::Vst3Plugin, events: &[SampleAccurateEvent]| {
+        (0..188).fold(0f32, |peak, block| {
+            let (mut left, mut right) = ([0.; 256], [0.; 256]);
+            let events = if block == 0 { events } else { &[] };
+            instrument.process(&mut left, &mut right, events, &transport);
+            left.iter().chain(&right).fold(peak, |p, s| p.max(s.abs()))
+        })
+    };
+    second(instrument, &[]);
+    let held = second(
+        instrument,
+        &[
+            SampleAccurateEvent::control_change(0, 0, 64, 127),
+            SampleAccurateEvent::note_on(0, 0, 40, 0.8),
+            SampleAccurateEvent::note_on(0, 0, 60, 0.8),
+        ],
+    );
+    instrument.reset();
+    let left = (0..6).fold(0., |_, _| second(instrument, &[]));
+    (held, left)
 }
 
 #[cfg(any(target_os = "macos", windows))]

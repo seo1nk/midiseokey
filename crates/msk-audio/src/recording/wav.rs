@@ -203,7 +203,7 @@ fn recover(part: &Path) -> io::Result<Option<(PathBuf, Duration)>> {
     Ok(Some((wav.seal(".recovered.wav", true)?, length)))
 }
 
-pub(super) struct WavFile {
+pub(crate) struct WavFile {
     file: File,
     dir: PathBuf,
     name: String,
@@ -315,6 +315,21 @@ impl WavFile {
             return fs::remove_file(&self.part).err().map(|_| self.part);
         }
         Some(self.seal(".incomplete.wav", true).unwrap_or(self.part))
+    }
+
+    /// Publish everything under exactly this name, replacing an older file.
+    pub fn publish(mut self, path: &Path) -> io::Result<()> {
+        let written = self.flush(1).and_then(|()| self.close());
+        if let Err(err) = written.and_then(|()| fs::rename(&self.part, path)) {
+            self.discard();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.write_header()?;
+        settle(self.file.sync_all())
     }
 
     pub fn discard(self) {

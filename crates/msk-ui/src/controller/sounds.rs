@@ -60,6 +60,10 @@ fn places(saved: &[SavedPart], parts: &[Part]) -> Vec<Option<usize>> {
 }
 
 impl AppController {
+    pub(super) fn song_file(&self) -> Option<&std::path::Path> {
+        self.sounds.song.as_deref()
+    }
+
     /// Name of the file that holds the current sound.
     pub(crate) fn sound_name(&self) -> Option<String> {
         let name = self.sounds.path.as_ref()?.file_stem()?;
@@ -326,6 +330,7 @@ impl AppController {
         if self.is_recording_wav() {
             return Err("Stop recording before loading a sound.".into());
         }
+        self.export_locked()?;
         if monitor.pending {
             return Err("Wait for the monitor switch before loading a sound.".into());
         }

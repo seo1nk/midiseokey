@@ -323,6 +323,9 @@ impl AppController {
         if self.engine_monitor().is_some_and(|s| s.pending) && layout != self.input_layout {
             return Err("Wait for the monitor switch before changing MIDI assignments.".into());
         }
+        if layout != self.input_layout {
+            self.export_locked()?;
+        }
         let wanted = devices(&layout);
         let device_count = wanted.len();
         let mut open_warning = None;

@@ -84,6 +84,9 @@ impl AppController {
         action: OutputAction,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if matches!(action, OutputAction::Route(Some(_))) {
+            self.export_locked()?;
+        }
         let (_, stream) = self
             .audio
             .as_mut()

@@ -30,6 +30,7 @@ use msk_audio::{
 mod appearance;
 mod broadcast;
 mod effects;
+mod export;
 mod sounds;
 mod input_session;
 mod inputs;
@@ -455,6 +456,7 @@ pub struct AppController {
     shared: instruments::Rack,
     sounds: sounds::Sounds,
     strain: instruments::Strain,
+    exports: export::Exports,
     piano_volume: u8,
     monitor_volume: Option<u8>,
     reverb_mix: u8,
@@ -558,6 +560,7 @@ impl AppController {
             shared: instruments::Rack::shared(),
             sounds: Default::default(),
             strain: Default::default(),
+            exports: Default::default(),
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
             reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
@@ -1321,6 +1324,9 @@ impl AppController {
             }
             return;
         }
+        if self.export_refuses(cx) {
+            return;
+        }
         let Some(command) = level.command(&self.shared.selection, percent) else {
             return;
         };
@@ -1354,6 +1360,7 @@ impl AppController {
             )
             .into());
         }
+        self.export_locked().map_err(AudioError::Stream)?;
         let changed_rate = self.sample_rate != settings.sample_rate;
         // Plug-ins are opened again at the new rate, with their current settings.
         let sound = changed_rate.then(|| self.capture_sound());
@@ -1462,6 +1469,9 @@ impl AppController {
     /// Toggles the Built-in Reverb FX (Slot 1) ON/OFF without disturbing Slot 0.
     pub fn toggle_reverb(&mut self, cx: &mut Context<Self>) {
         let bypass = self.reverb_enabled;
+        if self.export_refuses(cx) {
+            return;
+        }
         if !self.send_audio(cx, |handle| handle.set_slot_bypass(1, bypass)) {
             return;
         }
@@ -1478,6 +1488,9 @@ impl AppController {
     /// non-destructively (without touching Slot 0 or Slot 1) to demonstrate high-PDC warnings
     /// and Live Low-Latency FX Bypass.
     pub fn toggle_simulated_high_pdc_fx(&mut self, cx: &mut Context<Self>) {
+        if self.export_refuses(cx) {
+            return;
+        }
         let Some((handle, _)) = &mut self.audio else {
             self.status_message = AudioError::Offline.to_string();
             cx.notify();
@@ -1512,6 +1525,9 @@ impl AppController {
 
     /// 1-click Live Low-Latency Bypass: bypasses latency-inducing FX while retaining instrument PDC.
     pub fn toggle_live_bypass_high_pdc(&mut self, cx: &mut Context<Self>) {
+        if self.export_refuses(cx) {
+            return;
+        }
         let enabled = !self.live_bypass_high_pdc;
         if !self.send_audio(cx, |handle| handle.set_live_bypass_high_pdc(enabled)) {
             return;
@@ -1802,7 +1818,8 @@ impl AppController {
 
     fn refresh_app_nap_guard(&mut self) {
         let should_guard =
-            self.view_only_window.is_some() || self.playing_requested() || self.is_recording();
+            self.view_only_window.is_some() || self.playing_requested() || self.is_recording()
+                || self.export_progress().is_some();
         if should_guard && self._app_nap_guard.is_none() {
             self._app_nap_guard = Some(AppNapGuard::acquire(
                 "midiseokey real-time audio and OBS ViewOnly rendering",

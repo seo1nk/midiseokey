@@ -12,6 +12,7 @@ pub(super) enum Tab {
     Display,
     Broadcast,
     Recording,
+    Export,
 }
 
 impl ControlWindowView {
@@ -125,6 +126,7 @@ impl ControlWindowView {
             Tab::Instruments => self.instruments_panel(cx),
             Tab::Effects => self.effects_panel(cx),
             Tab::Recording => self.recording_panel(cx),
+            Tab::Export => self.export_panel(cx),
         };
         let mut dock = column()
             .flex_none()

@@ -180,6 +180,24 @@ Open **Parts → MIDI file** to see each part's name, track and channels. Format
 
 New recordings include a stable reference derived from each live part ID in MIDI sequencer metadata. It can link the same part across recordings. The reference omits the raw device ID. Track names remain readable. Files without this metadata use their track and channel numbers.
 
+### Export a song to WAV
+
+Turn the open MIDI file into an audio file without playing it through your speakers.
+
+1. Choose the instrument and effects in **Sound**.
+2. Click **Export WAV…** below the song title.
+3. Choose 24-bit PCM or 32-bit float, and a speed. **Fast** finishes sooner. **Real time** takes as long as the song and is safer for instruments that stream large sample libraries. It is preselected when the shared sound uses plug-ins.
+4. Click **Export WAV…** and choose where to save.
+
+The file holds the whole song at 1×, with your touch response. Practice speed, the A–B loop, hidden parts and volume faders for live parts do not change it. Plug-in delay is removed from the start. The file continues until the last sound dies away, for at most 15 seconds after the song, and ends with a half-second fade.
+
+- **While it runs.** You can keep playing and recording MIDI. You hear Grand Piano without effects, and the sound cannot be changed. **Cancel** stops the export and removes the unfinished file. An existing file is replaced only when the new one is complete.
+- **Before it starts.** Stop WAV recording and disable Master in **Broadcast**. Both need the same instruments. A playing song is paused.
+- **Parts with their own instrument.** Those instruments are for live playing. The song uses the instrument and effects in **Sound**, as it does in playback.
+- **Warnings.** The app tells you if the file clips at 0 dBFS or a plug-in changed its delay during the export. If notes are missing with **Fast**, try **Real time**.
+
+If the app crashes during an export, an unfinished `*.wav.part` file may stay in the chosen folder. You can delete it.
+
 ### CLI Modes & Verification
 
 ```bash
@@ -300,7 +318,7 @@ cargo run --release -p msk-ui --example plugin_state -- "/path/to/Plugin.vst3"
 
 #### Check an instrument without speakers
 
-To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano. The `--parts` option adds a second keyboard playing the built-in piano and a 4,096-sample delay on the VST3 path.
+To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano. It also checks that a reset stops keys that were never released. The `--parts` option adds a second keyboard playing the built-in piano and a 4,096-sample delay on the VST3 path.
 
 ```bash
 cargo run --release -p msk-ui --example vst3_render -- "/path/to/Instrument.vst3"

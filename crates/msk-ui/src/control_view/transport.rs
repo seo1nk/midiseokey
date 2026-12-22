@@ -41,10 +41,10 @@ impl ControlWindowView {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(demo.unwrap_or(name).to_owned()),
         );
-        if demo.is_some() {
-            title = title.child(caption("Demo song"));
-        } else {
-            title = title.child(
+        let source =
+            if demo.is_some() {
+                caption("Demo song").into_any_element()
+            } else {
                 div()
                     .id("demo")
                     .cursor_pointer()
@@ -54,8 +54,13 @@ impl ControlWindowView {
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.controller.update(cx, AppController::load_demo_song)
                     }))
-                    .child("Load demo song"),
-            );
+                    .child("Load demo song")
+                    .into_any_element()
+            };
+        if ctrl.song_duration_us() > 0 {
+            title = title.child(row().gap_3().child(source).child(self.export_link(cx)));
+        } else {
+            title = title.child(source);
         }
         let song = row()
             .flex_1()

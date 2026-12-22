@@ -28,6 +28,8 @@ const DIRECT: u8 = 0;
 const STARTING: u8 = 1;
 const SPLIT: u8 = 2;
 const STOPPING: u8 = 3;
+/// Split, with the worker busy rendering a file.
+const EXPORTING: u8 = 4;
 const BLOCKS: usize = 32;
 // The PCM reader writes files, so it needs seconds of slack rather than blocks.
 // 5.4 s at 48 kHz or 1.3 s at 192 kHz, whatever the device buffer size.
@@ -287,7 +289,7 @@ impl Control {
 
     pub fn status(&self, direct: &crate::AudioTelemetrySnapshot) -> MonitorStatus {
         let mode = self.state.mode.load(Ordering::Acquire);
-        let split = matches!(mode, SPLIT | STOPPING);
+        let split = matches!(mode, SPLIT | STOPPING | EXPORTING);
         // With several chains only their owner knows the slowest.
         let chains = split || self.state.parts.load(Ordering::Acquire);
         MonitorStatus {
@@ -339,6 +341,18 @@ impl Control {
             }
             _ => Err(AudioError::Stream("Monitor switch in progress".into())),
         }
+    }
+
+    /// The callback stops feeding the worker at once, so nothing overflows.
+    pub fn export(&mut self, job: Box<crate::export::ExportJob>) -> Result<(), AudioError> {
+        if self.state.mode.load(Ordering::Acquire) != SPLIT {
+            return Err(AudioError::Stream(
+                "The instruments are not free for an export".into(),
+            ));
+        }
+        self.state.mode.store(EXPORTING, Ordering::Release);
+        self.send_to_worker(AudioCommand::Export(job))
+            .inspect_err(|_| self.state.mode.store(SPLIT, Ordering::Release))
     }
 
     pub fn cancel_start(&mut self) {
@@ -633,7 +647,7 @@ impl Monitor {
         gains: &[[f32; 2]; 16],
     ) {
         let Some(split) = &mut self.split else { return };
-        if self.state.mode.load(Ordering::Acquire) == STOPPING {
+        if self.state.mode.load(Ordering::Acquire) != SPLIT {
             return;
         }
         // Only the callback can reduce free space. Commit the header last so the
@@ -700,6 +714,19 @@ impl Worker {
         }
     }
 
+    fn export(&mut self, job: crate::export::ExportJob, rack: &mut Rack) {
+        let ending = job.run(&mut rack.arena, || !self.blocks.is_abandoned());
+        // Keys may have been released meanwhile, so nothing may still be held.
+        rack.parts.reset();
+        while let Ok(block) = self.blocks.pop() {
+            if let Ok(events) = self.events.read_chunk(block.events) {
+                events.commit_all();
+            }
+        }
+        self.state.mode.store(SPLIT, Ordering::Release);
+        ending.tell();
+    }
+
     fn stale(&self, block: &Header, rack: &mut Rack) -> bool {
         if block.generation == self.handoff.generation.load(Ordering::Acquire) {
             return false;
@@ -730,6 +757,10 @@ impl Worker {
             let stopping = self.state.mode.load(Ordering::Acquire) == STOPPING;
             for _ in 0..self.commands.slots() {
                 if let Ok(cmd) = self.commands.pop() {
+                    if let AudioCommand::Export(job) = cmd {
+                        self.export(*job, rack);
+                        continue;
+                    }
                     drop(rack.parts.command(&mut rack.arena, cmd, &self.state));
                 }
             }

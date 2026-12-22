@@ -283,6 +283,7 @@ impl AppController {
     }
 
     fn start_wav(&mut self, now: u64, id: u64) -> Result<(), AudioError> {
+        self.export_locked().map_err(AudioError::Stream)?;
         let (handle, _) = self.audio.as_mut().ok_or(AudioError::Offline)?;
         let writer = match &mut self.recording.writer {
             Some(writer) => writer,

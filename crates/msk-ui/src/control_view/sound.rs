@@ -232,6 +232,11 @@ impl ControlWindowView {
                     .child(row().h(px(26.)).child("Touch response"))
                     .child(self.curve_buttons(false, cx)),
             );
+        if ctrl.export_progress().is_some() {
+            return column().w_full().gap_2().child(body).child(caption(
+                "Exporting. You hear Grand Piano without effects until it is done.",
+            ));
+        }
         let Some(status) = monitor else {
             return column()
                 .w_full()

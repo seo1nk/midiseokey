@@ -16,6 +16,7 @@ pub mod command;
 pub mod denormal;
 pub mod engine;
 pub mod error;
+mod export;
 pub mod latency;
 mod monitor;
 mod output;
@@ -37,6 +38,7 @@ pub use engine::{
     DEFAULT_LIVE_MIDI_QUEUE_CAPACITY, create_audio_engine, create_default_audio_engine,
 };
 pub use error::AudioError;
+pub use export::{Export, ExportRequest, ExportResult, ExportUpdate};
 pub use latency::{
     HardwareLatencyInfo, OutputDeviceCandidate, OutputDeviceLatency, query_default_output_latency,
     query_output_device_latency, select_output_device,

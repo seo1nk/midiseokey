@@ -301,6 +301,20 @@ impl AudioEngineHandle {
         self.monitor.status(&self.telemetry_snapshot())
     }
 
+    /// Render a song through the shared rack into a WAV file. The Low latency
+    /// monitor must be active. Until the ending is reported, Master is silent
+    /// and the monitor cannot be switched. The player keeps the dry piano.
+    pub fn export_wav(
+        &mut self,
+        request: crate::ExportRequest,
+        report: impl FnMut(crate::ExportUpdate) + Send + 'static,
+    ) -> Result<crate::Export, AudioError> {
+        self.ensure_connected()?;
+        let (job, export) = crate::export::ExportJob::new(request, report)?;
+        self.monitor.export(job)?;
+        Ok(export)
+    }
+
     /// Enable and claim the engine's only bounded Master PCM reader.
     pub fn take_master_output(&mut self) -> Option<crate::MasterOutput> {
         self.monitor.take_output()

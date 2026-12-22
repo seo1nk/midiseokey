@@ -2,15 +2,15 @@
 #![allow(unsafe_code)] // Native COM calls and SDK buffer layouts are isolated in this adapter.
 
 use crate::vst3_editor::NativeEditor;
-use crate::vst3_events::{BlockEvents, BlockOutputs};
+use crate::vst3_events::{BlockEvents, BlockOutputs, HeldKeys, RELEASE_CAPACITY};
 use crate::vst3_scan::native::{
     Initialized, Module, ScannerHost, check, class_uid, create_instance, initialize,
 };
 use crate::{
-    DEFAULT_VST3_PARAM_QUEUE_CAPACITY, PluginCategory, PluginDescriptor, PluginError, PluginFormat,
-    PluginState, ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent,
-    Vst3AudioParamEndpoint, Vst3MidiMappingCache, Vst3UiParamEndpoint, create_vst3_param_bridge,
-    path_mtime_unix_secs, validate_prepare_params,
+    DEFAULT_VST3_PARAM_QUEUE_CAPACITY, PluginCategory, PluginDescriptor, PluginError,
+    PluginEventKind, PluginFormat, PluginState, ProcessTransportContext, RealtimeAudioProcessor,
+    SampleAccurateEvent, Vst3AudioParamEndpoint, Vst3MidiMappingCache, Vst3UiParamEndpoint,
+    create_vst3_param_bridge, path_mtime_unix_secs, validate_prepare_params,
 };
 use std::cell::RefCell;
 use std::ptr;
@@ -500,7 +500,11 @@ pub struct Vst3Plugin {
     feedback: BlockOutputs,
     mapping: Box<Vst3MidiMappingCache>,
     edits: Vst3AudioParamEndpoint,
-    gui: Box<[SampleAccurateEvent]>,
+    /// GUI edits, followed by releases after a reset.
+    first: Box<[SampleAccurateEvent]>,
+    held: HeldKeys,
+    /// The keys must be released before anything else is played.
+    release: bool,
 }
 
 // SAFETY: Only this endpoint calls process/setProcessing, via exclusive &mut
@@ -751,11 +755,13 @@ impl Vst3Plugin {
             feedback: BlockOutputs::new(),
             mapping: Box::new(mapping),
             edits,
-            gui: vec![
+            first: vec![
                 SampleAccurateEvent::control_change(0, 0, 0, 0);
-                DEFAULT_VST3_PARAM_QUEUE_CAPACITY
+                DEFAULT_VST3_PARAM_QUEUE_CAPACITY + RELEASE_CAPACITY
             ]
             .into_boxed_slice(),
+            held: HeldKeys::default(),
+            release: false,
         };
         INSTANCES.with(|instances| instances.borrow_mut().push(Resident(Some(instance))));
         Ok(endpoint)
@@ -791,6 +797,8 @@ impl RealtimeAudioProcessor for Vst3Plugin {
     }
 
     fn reset(&mut self) {
+        // Some instruments go on with the keys they had after processing stops.
+        self.release = true;
         if self.signals.processing.swap(false, Ordering::AcqRel) {
             // SAFETY: Resident retains the processor until this endpoint retires.
             if let Some(p) = unsafe { ComRef::from_raw(self.processor) } {
@@ -820,10 +828,18 @@ impl RealtimeAudioProcessor for Vst3Plugin {
         if frames == 0 || frames > self.setup.maxSamplesPerBlock as usize {
             return;
         }
-        let edits = self.edits.drain_gui_edits_into(&mut self.gui);
+        let mut first = self
+            .edits
+            .drain_gui_edits_into(&mut self.first[..DEFAULT_VST3_PARAM_QUEUE_CAPACITY]);
+        if self.release {
+            for (slot, event) in self.first[first..].iter_mut().zip(self.held.releases()) {
+                *slot = event;
+                first += 1;
+            }
+        }
         if !self
             .events
-            .fill(events, &self.mapping, t, &self.gui[..edits])
+            .fill(events, &self.mapping, t, &self.first[..first])
         {
             self.reset();
             return;
@@ -861,10 +877,18 @@ impl RealtimeAudioProcessor for Vst3Plugin {
                 self.signals.processing.store(true, Ordering::Release);
             }
             if p.process(&mut data) != kResultOk {
+                // It may have taken the new keys before it failed.
+                let on =
+                    |e: &&SampleAccurateEvent| matches!(e.kind, PluginEventKind::NoteOn { .. });
+                events.iter().filter(on).for_each(|e| self.held.track(e));
                 self.reset();
                 return;
             }
         }
+        if std::mem::take(&mut self.release) {
+            self.held = HeldKeys::default();
+        }
+        events.iter().for_each(|e| self.held.track(e));
         self.feedback.finish(&mut self.edits);
         if let Some((main, count)) = self.outputs.main {
             left[..frames].copy_from_slice(&self.outputs.channels[main][..frames]);

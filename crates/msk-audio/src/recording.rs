@@ -1,6 +1,6 @@
 //! Master takes and their separate parts, written by a thread that neither the
 //! callback nor the MIDI recorder ever waits for (`docs/architecture.md` §8.2).
-mod wav;
+pub(crate) mod wav;
 
 use crate::{
     AudioEngineHandle, AudioError, AudioTelemetrySnapshot, MasterBlock, MasterOutput,

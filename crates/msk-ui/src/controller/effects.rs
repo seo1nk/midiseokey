@@ -287,6 +287,7 @@ impl AppController {
 
     /// A delay that changes within a take would shift the rest of the file.
     fn effects_locked(&self) -> Result<(), String> {
+        self.export_locked()?;
         if self.is_recording_wav() {
             return Err("Stop recording before changing the effects.".into());
         }

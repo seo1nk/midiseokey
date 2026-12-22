@@ -6,6 +6,7 @@
 mod audio_panel;
 mod dock;
 mod effects;
+mod export;
 mod icons;
 mod inputs;
 mod part_name;

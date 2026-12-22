@@ -2,7 +2,9 @@
 
 #![allow(unsafe_code)]
 
+mod held;
 mod output_parameters;
+pub(crate) use held::{HeldKeys, RELEASE_CAPACITY};
 pub(crate) use output_parameters::BlockOutputs;
 
 use std::cell::UnsafeCell;
@@ -26,8 +28,9 @@ use crate::processor::{PluginEventKind, ProcessTransportContext, SampleAccurateE
 use crate::vst3_bridge::{Vst3MidiMappingCache, Vst3ParamEdit};
 
 // The audio engine supplies at most 1024 MIDI events per block. Allow a separate
-// reserve for GUI automation. Queue wrappers and point storage are allocated once.
-const EVENT_CAPACITY: usize = 1024;
+// reserve for GUI automation and for the releases after a reset. Queue wrappers
+// and point storage are allocated once.
+const EVENT_CAPACITY: usize = 1024 + RELEASE_CAPACITY;
 const PARAM_CAPACITY: usize = 2048;
 
 struct EventEntry {
@@ -193,14 +196,15 @@ impl BlockEvents {
         }
     }
 
-    /// Rebuilds input lists without allocating. At most 1024 events and 2048
-    /// parameter points fit per block. Returns false if any input exceeds capacity.
+    /// Rebuilds input lists without allocating. `first` holds
+    /// GUI edits and releases, which precede the events at the same sample.
+    /// Returns false if any input exceeds capacity.
     pub(crate) fn fill(
         &mut self,
         events: &[SampleAccurateEvent],
         mapping: &Vst3MidiMappingCache,
         context: &ProcessTransportContext,
-        gui: &[SampleAccurateEvent],
+        first: &[SampleAccurateEvent],
     ) -> bool {
         // SAFETY: The host only calls fill before the synchronous process call,
         // when neither the component nor its workers may access the previous lists.
@@ -214,7 +218,7 @@ impl BlockEvents {
             .song_beats
             .unwrap_or(context.project_time_samples as f64 * beats_per_sample);
         let mut complete = true;
-        for (order, event) in gui.iter().chain(events).enumerate() {
+        for (order, event) in first.iter().chain(events).enumerate() {
             let Ok(sample_offset) = i32::try_from(event.sample_offset) else {
                 complete = false;
                 continue;

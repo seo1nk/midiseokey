@@ -103,6 +103,9 @@ pub enum AudioCommand {
     /// Gives one Part its own instrument, or returns it to the shared one.
     #[doc(hidden)]
     SetPart(Box<crate::monitor::NewPart>),
+    /// Lends the shared rack to an export. Only the Master worker accepts it.
+    #[doc(hidden)]
+    Export(Box<crate::export::ExportJob>),
     /// Changes the rack of the Part on this routed channel.
     #[doc(hidden)]
     EditPart(u8, RackEdit),

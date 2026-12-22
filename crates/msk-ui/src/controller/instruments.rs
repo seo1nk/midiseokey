@@ -265,7 +265,7 @@ impl AppController {
         let Some(status) = self.monitor_status() else {
             return;
         };
-        if status.pending || status.split == split {
+        if status.pending || status.split == split || self.export_refuses(cx) {
             return;
         }
         if self.is_recording_wav() {
@@ -304,6 +304,9 @@ impl AppController {
 
     fn instrument_problem(&self, part: Option<&PartId>) -> Option<&'static str> {
         let monitor = self.engine_monitor();
+        if self.export_progress().is_some() {
+            return Some("Wait for the export to finish before changing instruments.");
+        }
         if monitor.is_some_and(|s| s.pending) {
             return Some("Wait for the monitor switch before changing instruments.");
         }

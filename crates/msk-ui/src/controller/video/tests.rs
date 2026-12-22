@@ -232,6 +232,8 @@ fn a_picture_of_another_size_is_refused() -> Result<(), UiError> {
     Ok(())
 }
 
+// Only macOS draws the letters, as only macOS exports videos.
+#[cfg(target_os = "macos")]
 #[test]
 fn names_are_shown_only_where_they_were_chosen() -> Result<(), UiError> {
     let song = chords(&[&[53, 56, 60, 63, 67], &[60]])?;

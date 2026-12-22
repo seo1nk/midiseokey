@@ -301,10 +301,10 @@ impl AudioEngineHandle {
         self.monitor.status(&self.telemetry_snapshot())
     }
 
-    /// Render a song through the shared rack into a WAV file. The Low latency
+    /// Render a song through the shared rack into a file. The Low latency
     /// monitor must be active. Until the ending is reported, Master is silent
     /// and the monitor cannot be switched. The player keeps the dry piano.
-    pub fn export_wav(
+    pub fn export(
         &mut self,
         request: crate::ExportRequest,
         report: impl FnMut(crate::ExportUpdate) + Send + 'static,

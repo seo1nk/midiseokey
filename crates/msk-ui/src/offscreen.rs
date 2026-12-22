@@ -91,6 +91,11 @@ impl Picture {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn size(&self) -> VideoSize {
+        self.size
+    }
+
     pub(crate) fn clear(&mut self) {
         self.shapes.clear();
     }

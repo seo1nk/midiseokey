@@ -43,7 +43,7 @@ impl Video {
         ))
     }
 
-    fn new(
+    pub(super) fn new(
         song: IndexedSong,
         mut config: VisualizerConfig,
         size: VideoSize,
@@ -70,6 +70,16 @@ impl Video {
     #[must_use]
     pub fn frames(&self) -> u64 {
         self.pedals.len() as u64
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn size(&self) -> VideoSize {
+        self.picture.size()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
     /// First sample of the sound that belongs to picture `frame`.
@@ -120,20 +130,6 @@ impl Video {
             );
         }
         Ok(&self.picture)
-    }
-}
-
-impl AppController {
-    /// The open song as it looks now. None without a song.
-    #[must_use]
-    pub fn video(&self, size: VideoSize) -> Option<Video> {
-        let song = self.song.clone()?;
-        Some(Video::new(
-            song,
-            self.visualizer_config.clone(),
-            size,
-            self.sample_rate,
-        ))
     }
 }
 

@@ -38,7 +38,10 @@ pub use engine::{
     DEFAULT_LIVE_MIDI_QUEUE_CAPACITY, create_audio_engine, create_default_audio_engine,
 };
 pub use error::AudioError;
-pub use export::{Export, ExportRequest, ExportResult, ExportUpdate};
+pub use export::{
+    Export, ExportOutput, ExportRequest, ExportResult, ExportUpdate, ExportWriter, OpenWriter,
+    Written,
+};
 pub use latency::{
     HardwareLatencyInfo, OutputDeviceCandidate, OutputDeviceLatency, query_default_output_latency,
     query_output_device_latency, select_output_device,
@@ -46,7 +49,8 @@ pub use latency::{
 pub use monitor::{MasterBlock, MasterOutput, MonitorStatus};
 pub use output::{AudioOutputDeviceInfo, OutputMode, OutputSettings, list_output_devices};
 pub use recording::{
-    MasterRecorder, WavFormat, WavRequest, WavResult, WavUpdate, recover_wav, unfinished_wavs,
+    MasterRecorder, WavFormat, WavRequest, WavResult, WavUpdate, pcm24, recover_wav,
+    unfinished_wavs,
 };
 pub use scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,

@@ -1,6 +1,26 @@
 //! Turns the open song into a file, opened from the link below its title.
 use super::*;
+use crate::VideoSize;
+use crate::controller::export::ExportKind;
 use msk_audio::WavFormat;
+use msk_scene::BackgroundMode;
+
+/// Every kind of file that this computer can write.
+const KINDS: &[(&str, &str, ExportKind)] = &[
+    ("WAV", "Sound only", ExportKind::Wav),
+    #[cfg(target_os = "macos")]
+    (
+        "MOV",
+        "Video with uncompressed 24-bit sound, for YouTube and editing",
+        ExportKind::Movie(crate::movie::MovieFormat::Mov),
+    ),
+    #[cfg(target_os = "macos")]
+    (
+        "MP4",
+        "Video with AAC sound, for social media",
+        ExportKind::Movie(crate::movie::MovieFormat::Mp4),
+    ),
+];
 
 impl ControlWindowView {
     /// Leads to the choices, and shows a running export from everywhere.
@@ -14,8 +34,8 @@ impl ControlWindowView {
             .text_xs()
             .text_color(rgb(if active { ACCENT_GOLD } else { TEXT_MUTED }))
             .hover(|s| s.text_color(rgb(ACCENT_GOLD)))
-            .tooltip(hint("Turn this song into an audio file"))
-            .child(progress.map_or("Export WAV…".into(), |share| {
+            .tooltip(hint("Turn this song into a sound or video file"))
+            .child(progress.map_or("Export…".into(), |share| {
                 format!("Exporting {:.0}%", share * 100.)
             }))
             .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Export, cx)))
@@ -45,6 +65,37 @@ impl ControlWindowView {
         let ctrl = self.controller.read(cx);
         if let Some(share) = ctrl.export_progress() {
             return Self::export_running(share, cx);
+        }
+        let kind = ctrl.export_kind();
+        let mut kinds = row().gap_1();
+        for &(label, tip, choice) in KINDS {
+            kinds = kinds.child(
+                pill_btn(label, label, kind == choice, ACCENT_GOLD)
+                    .tooltip(hint(tip))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.controller
+                            .update(cx, |c, cx| c.set_export_kind(choice, cx))
+                    })),
+            );
+        }
+        let mut sizes = row().gap_1();
+        for (label, tip, choice) in [
+            ("1080p", "1920 × 1080 at 60 fps", VideoSize::FullHd),
+            ("4K", "3840 × 2160 at 60 fps", VideoSize::UltraHd),
+        ] {
+            sizes = sizes.child(
+                pill_btn(
+                    label,
+                    label,
+                    ctrl.export_video_size() == choice,
+                    ACCENT_GOLD,
+                )
+                .tooltip(hint(tip))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.set_export_video_size(choice, cx))
+                })),
+            );
         }
         let format = ctrl.recording_settings().format;
         let mut formats = row().gap_1();
@@ -89,12 +140,8 @@ impl ControlWindowView {
             other => other.display_name(),
         };
         let problem = ctrl.export_problem();
-        let start = pill_btn(
-            "start-export",
-            "Export WAV…",
-            problem.is_none(),
-            ACCENT_GOLD,
-        );
+        let label = format!("Export {}…", kind.extension().to_uppercase());
+        let start = pill_btn("start-export", label, problem.is_none(), ACCENT_GOLD);
         let start = if problem.is_none() {
             start.on_click(cx.listener(|v, _, _, cx| v.choose_export_file(cx)))
         } else {
@@ -119,8 +166,10 @@ impl ControlWindowView {
             .child(
                 row()
                     .gap_4()
-                    .child(caption("Quality"))
-                    .child(formats)
+                    .child(caption("File"))
+                    .child(kinds)
+                    .child(divider())
+                    .child(if kind.is_video() { sizes } else { formats })
                     .child(divider())
                     .child(caption("Speed"))
                     .child(speeds)
@@ -128,6 +177,15 @@ impl ControlWindowView {
                     .child(start),
             )
             .child(note);
+        if kind.is_video() {
+            let look = "The keyboard and the notes look as chosen in Display.";
+            panel = panel.child(caption(match ctrl.visualizer_config().background_mode {
+                BackgroundMode::Transparent => {
+                    format!("{look} A video cannot be transparent, so its background is dark.")
+                }
+                _ => look.into(),
+            }));
+        }
         if let Some(outcome) = ctrl.export_outcome() {
             let color = if outcome.warning {
                 ACCENT_AMBER

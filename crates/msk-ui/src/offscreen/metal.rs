@@ -5,6 +5,10 @@ use super::{Picture, Shape, VideoSize};
 use crate::error::UiError;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::{
+    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
+};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
@@ -26,6 +30,8 @@ pub struct VideoRenderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     target: Retained<ProtocolObject<dyn MTLTexture>>,
+    /// Lets the graphics processor draw where the video encoder reads.
+    textures: CFRetained<CVMetalTextureCache>,
     size: VideoSize,
 }
 
@@ -42,7 +48,9 @@ impl VideoRenderer {
             let queue = device.newCommandQueue().ok_or_else(|| failed("queue"))?;
             let pipeline = pipeline(&device)?;
             let target = target(&device, size)?;
+            let textures = textures(&device)?;
             Ok(Self {
+                textures,
                 device,
                 queue,
                 pipeline,
@@ -55,16 +63,52 @@ impl VideoRenderer {
     /// Draws one picture and waits for it. Returns the time that the graphics
     /// processor took.
     pub fn draw(&mut self, picture: &Picture) -> Result<Duration, UiError> {
+        autoreleasepool(|_| self.draw_into(picture, &self.target))
+    }
+
+    /// Draws one picture straight into the memory of a video frame.
+    pub(crate) fn draw_frame(
+        &mut self,
+        picture: &Picture,
+        frame: &CVPixelBuffer,
+    ) -> Result<(), UiError> {
+        let (width, height) = self.size.pixels();
+        let mut texture: *mut CVMetalTexture = std::ptr::null_mut();
+        // SAFETY: The cache checks that the frame has one BGRA plane of this
+        // size, and hands over its reference on success.
+        let texture = unsafe {
+            CVMetalTextureCache::create_texture_from_image(
+                None,
+                &self.textures,
+                frame,
+                None,
+                FORMAT,
+                width,
+                height,
+                0,
+                NonNull::from(&mut texture),
+            );
+            NonNull::new(texture).map(|texture| CFRetained::from_raw(texture))
+        }
+        .ok_or_else(|| failed("video frame"))?;
+        let target = CVMetalTextureGetTexture(&texture).ok_or_else(|| failed("video frame"))?;
+        // `texture` keeps the memory until the drawing is done.
+        self.draw_into(picture, &target).map(|_| ())
+    }
+
+    fn draw_into(
+        &self,
+        picture: &Picture,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<Duration, UiError> {
         if picture.size != self.size {
             return Err(UiError::Video("the picture has another size".into()));
         }
-        autoreleasepool(|_| {
-            let commands = self.commands()?;
-            self.encode(picture, &commands)?;
-            finish(&commands)?;
-            let seconds = commands.GPUEndTime() - commands.GPUStartTime();
-            Ok(Duration::try_from_secs_f64(seconds).unwrap_or_default())
-        })
+        let commands = self.commands()?;
+        self.encode(picture, target, &commands)?;
+        finish(&commands)?;
+        let seconds = commands.GPUEndTime() - commands.GPUStartTime();
+        Ok(Duration::try_from_secs_f64(seconds).unwrap_or_default())
     }
 
     /// The last picture, row by row from the top. Four bytes per pixel: blue,
@@ -113,12 +157,13 @@ impl VideoRenderer {
     fn encode(
         &self,
         picture: &Picture,
+        target: &ProtocolObject<dyn MTLTexture>,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<(), UiError> {
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: The first attachment always exists.
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setTexture(Some(&self.target));
+        color.setTexture(Some(target));
         color.setLoadAction(MTLLoadAction::Clear);
         color.setClearColor(MTLClearColor {
             red: 0.,
@@ -233,4 +278,16 @@ fn target(
     device
         .newTextureWithDescriptor(&descriptor)
         .ok_or_else(|| failed("picture"))
+}
+
+fn textures(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<CFRetained<CVMetalTextureCache>, UiError> {
+    let mut cache: *mut CVMetalTextureCache = std::ptr::null_mut();
+    // SAFETY: On success the new cache comes with its reference.
+    unsafe {
+        CVMetalTextureCache::create(None, None, device, None, NonNull::from(&mut cache));
+        NonNull::new(cache).map(|cache| CFRetained::from_raw(cache))
+    }
+    .ok_or_else(|| failed("video memory"))
 }

@@ -24,6 +24,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-media", "objc2-core-video", "AVAnimation", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFDictionary"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-core-audio-types", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-metal", "CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-foundation = { workspace = true, features = ["NSObject", "NSProcessInfo", "NSString"] }
@@ -34,6 +40,10 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["CA
 [dev-dependencies]
 png = "0.18"
 rtrb.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["objc2-core-video"] }
 
 [lints]
 workspace = true

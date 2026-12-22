@@ -1,7 +1,8 @@
 //! EXP-01 a song becomes the file that live playback would have recorded.
 use msk_audio::{
-    AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, Export, ExportRequest, ExportResult,
-    ExportUpdate, PreparedSmfPlayback, WavFormat, create_audio_engine, create_default_audio_engine,
+    AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, Export, ExportOutput, ExportRequest,
+    ExportResult, ExportUpdate, ExportWriter, PreparedSmfPlayback, WavFormat, Written,
+    create_audio_engine, create_default_audio_engine,
 };
 use msk_core::VelocityCurve;
 use msk_midi::{LoadedSmf, demo::generate_expressive_piano_demo, load_smf_bytes};
@@ -10,6 +11,7 @@ use msk_plugin::{
     SampleAccurateEvent, SimulatedHighPdcFxProcessor as Delay,
 };
 use std::{
+    io,
     path::Path,
     sync::{
         Arc,
@@ -149,15 +151,25 @@ impl Rig {
         song: LoadedSmf,
         real_time: bool,
     ) -> TestResult<(Export, Receiver<ExportUpdate>)> {
+        self.export_to(path, ExportOutput::Wav(WavFormat::Float32), song, real_time)
+    }
+
+    fn export_to(
+        &mut self,
+        path: &Path,
+        output: ExportOutput,
+        song: LoadedSmf,
+        real_time: bool,
+    ) -> TestResult<(Export, Receiver<ExportUpdate>)> {
         let (tx, rx) = mpsc::channel();
         let request = ExportRequest {
             path: path.into(),
-            format: WavFormat::Float32,
+            output,
             song: PreparedSmfPlayback::from_smf(Arc::new(song)),
             velocity: VelocityCurve::from_preset(msk_core::VelocityCurvePreset::Linear),
             real_time,
         };
-        let export = self.handle.export_wav(request, move |update| {
+        let export = self.handle.export(request, move |update| {
             let _ = tx.send(update);
         })?;
         Ok((export, rx))
@@ -388,5 +400,88 @@ fn cancelling_or_failing_leaves_the_older_file_and_no_remains() -> TestResult {
     let Rig { handle, audio, .. } = rig;
     drop((audio, handle));
     assert_eq!(ending(&rx)?, ExportUpdate::Cancelled);
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Rate(u32),
+    Sound(Vec<[f32; 2]>),
+    Finished,
+    Dropped,
+}
+
+/// Tells what it is given, and adds a tenth of a second at the end.
+struct Listener(mpsc::Sender<Seen>);
+
+impl ExportWriter for Listener {
+    fn write(&mut self, left: &[f32], right: &[f32]) -> io::Result<()> {
+        let sound = left.iter().zip(right).map(|(&l, &r)| [l, r]).collect();
+        self.0.send(Seen::Sound(sound)).map_err(io::Error::other)
+    }
+    fn finish(self: Box<Self>) -> io::Result<Written> {
+        let _ = self.0.send(Seen::Finished);
+        Ok(Written {
+            clipped: true,
+            silence: RATE / 10,
+        })
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.0.send(Seen::Dropped);
+    }
+}
+
+#[test]
+fn another_kind_of_file_gets_the_same_sound() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("song.wav");
+    let mut rig = Rig::probe(0.01)?;
+    rig.monitor(true)?;
+    let (_export, rx) = rig.export(&path, song()?, false)?;
+    let wav = finished(&rx)?;
+
+    let listen = |tx: mpsc::Sender<Seen>| {
+        ExportOutput::Writer(Box::new(move |rate, _| {
+            let _ = tx.send(Seen::Rate(rate));
+            Ok(Box::new(Listener(tx)))
+        }))
+    };
+    let (tx, seen) = mpsc::channel();
+    let (_export, rx) = rig.export_to(&path, listen(tx), song()?, false)?;
+    let result = finished(&rx)?;
+    assert!(result.clipped && !wav.clipped);
+    let added = Duration::from_millis(100);
+    assert_eq!(result.length, wav.length + added);
+    assert_eq!(result.tail, wav.tail + added);
+
+    let mut seen: Vec<Seen> = seen.iter().collect();
+    assert_eq!(seen.remove(0), Seen::Rate(RATE as u32));
+    assert_eq!(seen.pop(), Some(Seen::Dropped));
+    assert_eq!(seen.pop(), Some(Seen::Finished));
+    let mut sound = Vec::new();
+    for seen in seen {
+        match seen {
+            Seen::Sound(block) => sound.extend(block),
+            other => return Err(format!("{other:?}").into()),
+        }
+    }
+    assert!(sound == read(&path)?, "the sound differs");
+
+    // The end is told only after a cancelled writer has cleaned up.
+    let (tx, seen) = mpsc::channel();
+    let (export, rx) = rig.export_to(&path, listen(tx), song()?, true)?;
+    export.cancel();
+    assert_eq!(ending(&rx)?, ExportUpdate::Cancelled);
+    let seen: Vec<Seen> = seen.try_iter().collect();
+    assert!(!seen.contains(&Seen::Finished));
+    // Cancelled before it began, or cleaned up.
+    assert!(seen.is_empty() || seen.last() == Some(&Seen::Dropped));
+
+    let refused = ExportOutput::Writer(Box::new(|_, _| Err(io::Error::other("no encoder"))));
+    let (_export, rx) = rig.export_to(&path, refused, song()?, false)?;
+    assert!(matches!(ending(&rx)?, ExportUpdate::Failed(why) if why.contains("no encoder")));
     Ok(())
 }

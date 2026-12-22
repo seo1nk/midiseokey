@@ -1,14 +1,46 @@
-//! Turns the open song into a WAV file. The instrument moves to the Master
+//! Turns the open song into a sound or video file. The instrument moves to the Master
 //! worker for that time, as in Low latency, so the player keeps a piano.
 use super::*;
-use msk_audio::{Export, ExportRequest, ExportResult, ExportUpdate, WavFormat};
+use crate::VideoSize;
+use msk_audio::{Export, ExportOutput, ExportRequest, ExportResult, ExportUpdate, WavFormat};
+use std::path::Path;
 use std::time::Instant;
 
 /// A callback that never comes must not leave the export waiting forever.
 const HANDOFF: Duration = Duration::from_secs(5);
 
+/// Kinds of file. Video needs an encoder that only macOS has so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    #[default]
+    Wav,
+    #[cfg(target_os = "macos")]
+    Movie(crate::movie::MovieFormat),
+}
+
+impl ExportKind {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            #[cfg(target_os = "macos")]
+            Self::Movie(format) => format.extension(),
+        }
+    }
+
+    pub fn is_video(self) -> bool {
+        self != Self::Wav
+    }
+
+    fn names(self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(self.extension()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Exports {
+    kind: ExportKind,
+    video_size: VideoSize,
     running: Option<Running>,
     outcome: Option<Outcome>,
     /// Chosen by the player. Without a choice plug-ins get real time.
@@ -74,7 +106,11 @@ fn outcome(update: ExportUpdate) -> Outcome {
     }
     let mut problems = Vec::new();
     if clipped {
-        problems.push("It clips at 0 dBFS. Lower the level or use 32-bit float.".to_owned());
+        problems.push(if ExportKind::Wav.names(&path) {
+            "It clips at 0 dBFS. Lower the level or use 32-bit float.".to_owned()
+        } else {
+            "It clips at 0 dBFS. Lower the level.".to_owned()
+        });
     }
     if latency_changed {
         problems.push("A plug-in changed its delay, so the start may be off.".into());
@@ -101,6 +137,24 @@ impl AppController {
 
     pub(crate) fn export_outcome(&self) -> Option<&Outcome> {
         self.exports.outcome.as_ref()
+    }
+
+    pub(crate) fn export_kind(&self) -> ExportKind {
+        self.exports.kind
+    }
+
+    pub(crate) fn set_export_kind(&mut self, kind: ExportKind, cx: &mut Context<Self>) {
+        self.exports.kind = kind;
+        cx.notify();
+    }
+
+    pub(crate) fn export_video_size(&self) -> VideoSize {
+        self.exports.video_size
+    }
+
+    pub(crate) fn set_export_video_size(&mut self, size: VideoSize, cx: &mut Context<Self>) {
+        self.exports.video_size = size;
+        cx.notify();
     }
 
     pub(crate) fn export_in_real_time(&self) -> bool {
@@ -156,16 +210,14 @@ impl AppController {
     }
 
     pub(crate) fn start_export(&mut self, mut path: PathBuf, cx: &mut Context<Self>) {
-        let wav = |path: &std::path::Path| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        };
+        let kind = self.exports.kind;
         let mut problem = self.export_locked().err();
         if problem.is_none() {
             problem = self.export_problem().map(str::to_owned);
         }
-        if !wav(&path) {
-            path.as_mut_os_string().push(".wav");
+        if !kind.names(&path) {
+            path.as_mut_os_string().push(".");
+            path.as_mut_os_string().push(kind.extension());
             // The save dialog has only asked about the name as it was typed.
             if problem.is_none() && path.exists() {
                 problem = Some("A file with this name exists. Choose another name.".into());
@@ -188,9 +240,10 @@ impl AppController {
 
     fn begin_export(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
         let song = self.song.as_ref().ok_or("Open a MIDI file first.")?;
+        let kind = self.exports.kind;
         let request = ExportRequest {
+            output: self.export_output(song, &path),
             path,
-            format: self.recording_settings().format,
             song: song.playback.clone(),
             velocity: VelocityCurve::from_preset(self.audio_curve_preset),
             real_time: self.export_in_real_time(),
@@ -236,9 +289,27 @@ impl AppController {
             direct,
             _task: task,
         });
-        self.status_message = "Exporting WAV…".into();
+        self.status_message = format!("Exporting {}…", kind.extension().to_uppercase());
         self.wake_timeline(cx);
         Ok(())
+    }
+
+    fn export_output(&self, song: &IndexedSong, path: &Path) -> ExportOutput {
+        match self.exports.kind {
+            ExportKind::Wav => ExportOutput::Wav(self.recording_settings().format),
+            // Later changes to the display do not reach the video.
+            #[cfg(target_os = "macos")]
+            ExportKind::Movie(format) => {
+                let (song, path) = (song.clone(), path.to_owned());
+                let config = self.visualizer_config.clone();
+                let size = self.exports.video_size;
+                ExportOutput::Writer(Box::new(move |rate, cancel| {
+                    let video = Video::new(song, config, size, rate);
+                    let movie = crate::movie::Movie::open(video, path, format, rate, cancel)?;
+                    Ok(Box::new(movie))
+                }))
+            }
+        }
     }
 
     /// Waits until the worker has the instrument, and starts the export there.
@@ -273,7 +344,7 @@ impl AppController {
                 .as_mut()
                 .ok_or(AudioError::Offline.to_string())?;
             let export = handle
-                .export_wav(request, move |update| {
+                .export(request, move |update| {
                     let _ = updates.try_send(update);
                 })
                 .map_err(|err| err.to_string())?;
@@ -318,14 +389,17 @@ impl AppController {
     /// Folder and name to suggest, beside the song if it has a file.
     pub(crate) fn export_target(&self) -> (PathBuf, String) {
         if let Some(song) = self.song_file() {
-            let path = song.with_extension("wav");
+            let path = song.with_extension(self.exports.kind.extension());
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            let dir = path.parent().unwrap_or(Path::new("."));
             return (dir.to_owned(), name.into_owned());
         }
         let dir = dirs::document_dir().or_else(dirs::home_dir);
         let name = self.loaded_smf_name.trim_start_matches("Demo: ");
-        (dir.unwrap_or_default(), format!("{name}.wav"))
+        (
+            dir.unwrap_or_default(),
+            format!("{name}.{}", self.exports.kind.extension()),
+        )
     }
 
     pub(crate) fn set_export_format(&mut self, format: WavFormat, cx: &mut Context<Self>) {

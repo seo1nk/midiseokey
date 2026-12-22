@@ -1,5 +1,5 @@
-//! Renders a whole song through the shared instrument and effects into a WAV
-//! file (`docs/architecture.md` §9). The Master worker does this in place of
+//! Renders a whole song through the shared instrument and effects into a file
+//! (`docs/architecture.md` §9). The Master worker does this in place of
 //! live sound, so the player keeps the dry piano and nothing is loaded twice.
 use crate::{
     AudioError, PreparedSmfPlayback, RtVelocityCurve, SampleAccurateScheduler, SlotArena,
@@ -11,7 +11,7 @@ use msk_plugin::MAX_PLUGIN_BLOCK_FRAMES;
 use std::{
     collections::VecDeque,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,8 +32,8 @@ const REPORT: Duration = Duration::from_millis(100);
 pub struct ExportRequest {
     /// The finished file. An existing one is replaced only on success.
     pub path: PathBuf,
-    /// Sample encoding.
-    pub format: WavFormat,
+    /// What kind of file.
+    pub output: ExportOutput,
     /// The song, always rendered in full and at its own tempo.
     pub song: PreparedSmfPlayback,
     /// The player's touch.
@@ -41,6 +41,87 @@ pub struct ExportRequest {
     /// Render no faster than the song lasts. Instruments that stream samples
     /// from a disk may drop notes otherwise.
     pub real_time: bool,
+}
+
+/// What becomes of the sound.
+pub enum ExportOutput {
+    /// A WAV file at [`ExportRequest::path`].
+    Wav(WavFormat),
+    /// Another writer, opened on the worker's thread for this sample rate. It
+    /// puts its own file at [`ExportRequest::path`].
+    Writer(OpenWriter),
+}
+
+/// Makes the writer once the instrument is free, told the sample rate. The flag
+/// turns true when the export is cancelled, even while [`ExportWriter::finish`]
+/// is at work. An error is not reported as a failure then.
+pub type OpenWriter =
+    Box<dyn FnOnce(u32, Arc<AtomicBool>) -> io::Result<Box<dyn ExportWriter>> + Send>;
+
+/// Takes the finished sound in order: delay cut, end faded. Dropping one that
+/// has not finished must leave no file behind.
+pub trait ExportWriter {
+    /// The next samples. May wait, since nobody listens to this sound.
+    fn write(&mut self, left: &[f32], right: &[f32]) -> io::Result<()>;
+    /// Completes the file.
+    fn finish(self: Box<Self>) -> io::Result<Written>;
+}
+
+/// What a writer did to the sound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Written {
+    /// Samples were limited at full scale.
+    pub clipped: bool,
+    /// Silent samples that the writer added at the end.
+    pub silence: u64,
+}
+
+struct WavWriter {
+    file: Option<WavFile>,
+    path: PathBuf,
+}
+
+impl WavWriter {
+    fn create(path: &Path, format: WavFormat, rate: u32) -> io::Result<Self> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let id = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let file = WavFile::create(dir, &format!("{stem}_{id}"), format, rate)?;
+        Ok(Self {
+            file: Some(file),
+            path: path.into(),
+        })
+    }
+}
+
+impl ExportWriter for WavWriter {
+    fn write(&mut self, left: &[f32], right: &[f32]) -> io::Result<()> {
+        self.file
+            .as_mut()
+            .map_or(Ok(()), |file| file.write(left, right))
+    }
+
+    fn finish(mut self: Box<Self>) -> io::Result<Written> {
+        let Some(file) = self.file.take() else {
+            return Ok(Written::default());
+        };
+        let clipped = file.clipped();
+        file.publish(&self.path)?;
+        Ok(Written {
+            clipped,
+            silence: 0,
+        })
+    }
+}
+
+impl Drop for WavWriter {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            file.discard();
+        }
+    }
 }
 
 /// News from a running export. Exactly one of the others follows the progress.
@@ -67,7 +148,7 @@ pub struct ExportResult {
     pub tail: Duration,
     /// Plug-in delay that was cut from the start.
     pub latency: Duration,
-    /// 24-bit samples were limited at full scale.
+    /// Samples were limited at full scale.
     pub clipped: bool,
     /// A plug-in changed its delay, so the start may be off.
     pub latency_changed: bool,
@@ -160,6 +241,7 @@ impl ExportJob {
         let ending = match self.render(arena, alive) {
             Ok(Some(result)) => ExportUpdate::Finished(result),
             Ok(None) => ExportUpdate::Cancelled,
+            Err(_) if self.cancel.load(Ordering::Acquire) => ExportUpdate::Cancelled,
             Err(err) => ExportUpdate::Failed(err.to_string()),
         };
         arena.reset_all();
@@ -172,35 +254,31 @@ impl ExportJob {
         arena: &mut SlotArena,
         alive: impl FnMut() -> bool,
     ) -> io::Result<Option<ExportResult>> {
-        let path = &self.request.path;
-        let dir = path.parent().unwrap_or(std::path::Path::new("."));
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let id = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let mut file = WavFile::create(
-            dir,
-            &format!("{stem}_{id}"),
-            self.request.format,
-            arena.sample_rate(),
-        )?;
-        let result = self.render_into(&mut file, arena, alive);
-        match result {
-            Ok(Some(mut result)) => {
-                result.clipped = file.clipped();
-                file.publish(&self.request.path)?;
-                Ok(Some(result))
+        let rate = arena.sample_rate();
+        let output = std::mem::replace(
+            &mut self.request.output,
+            ExportOutput::Wav(WavFormat::default()),
+        );
+        let mut writer: Box<dyn ExportWriter> = match output {
+            ExportOutput::Wav(format) => {
+                Box::new(WavWriter::create(&self.request.path, format, rate)?)
             }
-            other => {
-                file.discard();
-                other
-            }
-        }
+            ExportOutput::Writer(open) => open(rate, self.cancel.clone())?,
+        };
+        let Some(mut result) = self.render_into(&mut *writer, arena, alive)? else {
+            return Ok(None);
+        };
+        let written = writer.finish()?;
+        let silence = Duration::from_secs_f64(written.silence as f64 / f64::from(rate));
+        result.clipped = written.clipped;
+        result.length += silence;
+        result.tail += silence;
+        Ok(Some(result))
     }
 
     fn render_into(
         &mut self,
-        file: &mut WavFile,
+        file: &mut dyn ExportWriter,
         arena: &mut SlotArena,
         mut alive: impl FnMut() -> bool,
     ) -> io::Result<Option<ExportResult>> {
@@ -321,7 +399,7 @@ impl Tail {
         self.done
     }
 
-    fn push(&mut self, left: &[f32], right: &[f32], file: &mut WavFile) -> io::Result<()> {
+    fn push(&mut self, left: &[f32], right: &[f32], file: &mut dyn ExportWriter) -> io::Result<()> {
         let mut out = ([0.; MAX_PLUGIN_BLOCK_FRAMES], [0.; MAX_PLUGIN_BLOCK_FRAMES]);
         let mut ready = 0;
         for (&l, &r) in left.iter().zip(right) {

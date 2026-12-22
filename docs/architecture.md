@@ -12,8 +12,8 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 |---|---|---|
 | 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧、MasterのWAV録音 | 音源を共有するPartの個別WAV |
 | 音声 | 共通の`SlotArena`とPart別の内蔵・VST3・AU音源を併用し、それぞれにVST3エフェクトを直列に追加可能。Monitorでは実際の音源か内蔵ピアノを選択可能。Masterで各経路の遅延をそろえ、別デバイスへ送出 | Master全体のFX |
-| 表示 | 共通の演奏履歴をControlはMonitor、ViewOnlyはMasterの時刻で投影。Part別の色・記号 | 動画出力の固定時刻 |
-| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音、曲ごとの音源・エフェクト設定の保存、MIDIからのWAV書き出し | 音声付き動画出力 |
+| 表示 | 共通の演奏履歴をControlはMonitor、ViewOnlyはMasterの時刻で投影。Part別の色・記号。動画は固定時刻で描画（macOS） | Windowsの動画描画 |
+| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音、曲ごとの音源・エフェクト設定の保存、MIDIからのWAV書き出し、音声付きMOV・MP4（macOS） | Windowsの動画出力 |
 
 ### 1.1 処理を分ける原則
 
@@ -37,7 +37,7 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 
 ## 2. システム全体構成と Cargo Workspace 設計
 
-現行の依存は[Cargo.toml](../Cargo.toml)とCargo.lockを参照。`msk-export`はPhase 2の追加候補。動画の[フレーム描画](#sec-9)は画面と描画コードを共有するため、`msk-ui`に置く。
+現行の依存は[Cargo.toml](../Cargo.toml)とCargo.lockを参照。動画の[フレーム描画とファイル出力](#sec-9)は画面と描画コードを共有するため、`msk-ui`に置く。`msk-export`は追加候補として図に残す。
 
 ```text
 midiseokey/
@@ -415,7 +415,7 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 `Color by part`では演奏Partの順に自動配色し、「光の弦」の丸・四角・ひし形を一覧にも表示する。元のトラック番号とチャンネル番号は維持する。非表示にしたPartの番号は詰めず、表示中のPartが使うチャンネルのペダル値だけを背景に反映する。
 - **個別指定**　[Style画面](../crates/msk-ui/src/control_view/part_style.rs)で色と記号を独立に変更する。各項目の`Auto`は現在の自動配色モードに従う。手動色はテーマのパレットに依存せず、極端な明暗でも強弱を示せるようOklchの基準明度を0.46〜0.82に収めてからベロシティに応じて変化させる。記号は「光の弦」の打鍵点を塗り、離鍵点を輪郭で描く。従来のバーは色のみ反映する。
 - **保存と再生**　[ライブ設定](../crates/msk-ui/src/controller/appearance.rs)はPart IDで対象を特定し、`midi-inputs.json`に色を`#RRGGBB`、記号を`Round`・`Square`・`Diamond`で保存する。未知の値は該当項目だけ自動表示に戻す。録音元を照合できる曲は読み込み時に現在の設定をコピーする。ファイル側の変更は開いている曲だけに適用し、ライブ入力の変更やMIDIへの書き戻しは行わない。
-- **描画**　色の変換は設定の適用時に行い、ライブ入力の経路や音声処理を変更しない。ControlとViewOnlyは共通の設定から[色と記号を解決](../crates/msk-scene/src/projector.rs)する。打鍵強度、CC11、ペダル、減衰の計算は従来どおり。動画への反映は出力機能の実装時に扱う。
+- **描画**　色の変換は設定の適用時に行い、ライブ入力の経路や音声処理を変更しない。ControlとViewOnlyは共通の設定から[色と記号を解決](../crates/msk-scene/src/projector.rs)する。打鍵強度、CC11、ペダル、減衰の計算は従来どおり。動画にも同じ設定を使う。
 - **同音の配置**　「光の弦」は[鍵盤からの時間距離](../crates/msk-scene/src/strings/lanes.rs)で重なる区間をまとめ、鍵幅を再生、外部MIDI、PC鍵盤の順に、各入力内ではPart順に分ける。チャンネル配色時は同一Part内の異なるチャンネルも分ける。単独演奏では同じ鍵の連打でもソートを省き、各画面の作業領域を再利用する。
 - **押鍵と余韻**　鍵盤本体は最も強い押鍵の色を使う。鍵盤際は各弦の位置に押鍵中だけ白い記号を置き、離鍵後は光だけを減衰させる。ペダルは弦の長さを変えない。同じPartが連打したときは押鍵を優先する。再生・外部MIDI・PC鍵盤のCC64とCC11は別々に保持し、外部MIDIは割り当て後のチャンネルごとに扱う。
 
@@ -509,7 +509,7 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 ファイル書き出しでは対象Partの音源・FXとMasterをまとめて排他利用する。内蔵モニターの経路とは所有権を分ける。
 
 1. **開始**。再生位置、Part設定、表示設定を固定する。録音・配信が対象グラフを利用中なら競合を伝え、実行中の処理を勝手に止めない。ブロック境界で書き出しワーカーへグラフを渡す。
-2. **実行**。WAVは高速処理または1x、動画は1xで処理する。試聴を有効にした場合だけPCMのコピーを出力し、ライブ入力や試聴音量はファイルに混ぜない。
+2. **実行**。WAVは高速処理または1x、動画も同じ速度を選べる。試聴を有効にした場合だけPCMのコピーを出力し、ライブ入力や試聴音量はファイルに混ぜない。
 3. **終了**。成功、キャンセル、エラーの各経路でグラフを元の所有者へ返し、次の演奏ができることを確認する。完成前のファイルは一時名で管理する。
 
 #### WAV書き出しの実装（EXP-01）
@@ -522,6 +522,18 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 - **対象外**。Part専用の音源、試聴、曲頭の余白、VST3のオフライン処理モード。
 
 VST3には、処理を止めても押鍵を忘れない製品がある。[リセット](../crates/msk-plugin/src/vst3_events/held.rs)後の最初のブロックで、残った押鍵とペダルを必ず解放する。All notes offとMonitorの切り替えにも効く。
+
+#### 動画の書き出しの実装（EXP-03、macOS）
+
+- **音**。WAVと同じ処理で作り、遅延補正とフェードを済ませた音を[動画のライター](../crates/msk-ui/src/movie.rs)へ渡す。MOVの音は24-bit WAVと全サンプルが一致する。
+- **時間軸**。下の設計にある1xの同期制御は使わない。音のサンプル数だけを基準にし、フレーム$k$の絵は$S_{k+1}$までの音が届いたら描く。書き出しの速さは同期に影響しない。
+- **長さ**。音と絵の長い方に合わせる。音が先に終われば無音を、絵が先に終われば鍵盤だけの絵を足す。
+- **スレッド**。描画とエンコードは専用スレッドで行う。処理が遅れたら音の生成を待たせるので、メモリは増え続けない。奏者側の音声コールバックと画面は待たない。
+- **渡す順序**。音と絵は、[AVAssetWriter](../crates/msk-ui/src/movie/writer.rs)が受け取れる方から渡す。片方の受け入れを待ってもう片方を止めてはいけない。macOSは続きの音が届くまで絵を受け取らないことがあり、互いに待って停止する。
+- **形式**。H.264 High、BT.709、60 fps、1080pは24 Mbps、4Kは68 Mbps。AACは320 kbpsで、48 kHzまたは44.1 kHz。再生情報はファイルの先頭に置く。
+- **後始末**。同じフォルダの`.part`に書き、完成後に置き換える。取り消しの合図は動画スレッドへ直接届く。アプリの終了待ちは200 msまでなので、エンコーダを閉じる前に一時ファイルを消す。
+- **異常時**。エンコーダが30秒間何も受け取らなければ失敗として終え、音源を奏者へ返す。
+- **残り**。残りの絵を処理している間の進捗表示はEXP-04。Windowsの動画出力は未実装。
 
 ### 9.2 PDC プリロール破棄・0.5秒ルックアヘッドフェードアウト・1x ロックステップ制御
 
@@ -567,7 +579,7 @@ sequenceDiagram
 - **描画**。図形の一覧を[専用のMetalキュー](../crates/msk-ui/src/offscreen/metal.rs)で描く。gpui 0.3の画面外描画は検査用の機能でしか使えないため、角丸、グロウ、グラデーションの[シェーダ](../crates/msk-ui/src/offscreen/shapes.metal)を同じ計算式で持つ。gpuiの更新時は見た目を比べ直す。
 - **大きさ**。1080pと4Kは同じ1920×1080の配置を使い、4Kは2倍の密度で描く。ウィンドウは使わない。
 - **背景**。Transparentを選んでいる場合はDarkで描く。ChromaKeyはそのまま使う。
-- **残り**。CVPixelBufferへの直接描画とBT.709の指定はEXP-03、HUDはEXP-05。Windowsの描画は未実装。
+- **残り**。HUDはEXP-05。Windowsの描画は未実装。
 
 #### 出力まで含めた設計
 
@@ -738,5 +750,5 @@ monitor_audio_during_export = true
 | P1 | [SYNC](implementation.md#sync) | 出力別の表示時刻、OBS同期、クロック差の補正 | msk-audio、msk-scene、msk-ui |
 | P1 | [WAV](implementation.md#wav) | 個別・全体WAV、MIDI同時録音、長時間録音の保護 | msk-audio、msk-midi、msk-ui |
 | P1 | [FX](implementation.md#fx) | Part別音源、VST3エフェクト、編集と復元 | msk-plugin、msk-audio、msk-ui |
-| P2 | [EXP](implementation.md#exp) | WAV書き出し、動画書き出し、試聴とキャンセル | msk-audio、msk-export（動画、計画）、msk-scene |
+| P2 | [EXP](implementation.md#exp) | WAV書き出し、動画書き出し、試聴とキャンセル | msk-audio、msk-ui（動画）、msk-scene |
 | 拡張 | [EXT](implementation.md#ext) | 外部MIDI出力、カスタム音源、表示・配信環境の追加 | msk-midi、msk-plugin、msk-ui |

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wav::WavFile;
-pub use wav::{WavFormat, recover_wav, unfinished_wavs};
+pub use wav::{WavFormat, pcm24, recover_wav, unfinished_wavs};
 
 const POLL: Duration = Duration::from_millis(4);
 // Lets a block that was being copied when the last take ended arrive and go.

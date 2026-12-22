@@ -98,6 +98,15 @@ impl WavFormat {
     }
 }
 
+/// One sample as a little-endian 24-bit integer, limited at full scale.
+#[must_use]
+pub fn pcm24(sample: f32) -> [u8; 3] {
+    // The cast maps NaN to silence.
+    let value = (sample * 8_388_608.).round() as i32;
+    let [a, b, c, _] = value.clamp(-8_388_608, 8_388_607).to_le_bytes();
+    [a, b, c]
+}
+
 /// Holds the file for as long as it is being recorded, so that another copy of
 /// the app cannot mistake it for the remains of a crash.
 fn open_locked(path: &Path, create: bool) -> io::Result<File> {
@@ -245,12 +254,9 @@ impl WavFile {
             match self.format {
                 WavFormat::Float32 => self.buffer.extend(sample.to_le_bytes()),
                 WavFormat::Pcm24 => {
-                    // The cast maps NaN to silence.
-                    let value = (sample * 8_388_608.).round() as i32;
-                    let limited = value.clamp(-8_388_608, 8_388_607);
                     // Full scale itself rounds one step over. That is not a clip.
                     self.clipped |= sample.abs() > 1.;
-                    self.buffer.extend(&limited.to_le_bytes()[..3]);
+                    self.buffer.extend(pcm24(sample));
                 }
             }
         }

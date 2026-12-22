@@ -8,7 +8,7 @@ This work-in-progress app plays and records MIDI with a built-in piano, VST3 ins
 
 [Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
 
-Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. Send [Master audio to OBS](#send-master-audio-to-obs) through a separate output device. Video export is planned.
+Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. Send [Master audio to OBS](#send-master-audio-to-obs) through a separate output device. [Export a song](#export-a-song) to WAV, or to a video on macOS.
 
 ## Key Features
 
@@ -180,23 +180,30 @@ Open **Parts → MIDI file** to see each part's name, track and channels. Format
 
 New recordings include a stable reference derived from each live part ID in MIDI sequencer metadata. It can link the same part across recordings. The reference omits the raw device ID. Track names remain readable. Files without this metadata use their track and channel numbers.
 
-### Export a song to WAV
+### Export a song
 
-Turn the open MIDI file into an audio file without playing it through your speakers.
+Turn the open MIDI file into an audio file, or into a finished video on macOS, without playing it through your speakers.
 
 1. Choose the instrument and effects in **Sound**.
-2. Click **Export WAV…** below the song title.
-3. Choose 24-bit PCM or 32-bit float, and a speed. **Fast** finishes sooner. **Real time** takes as long as the song and is safer for instruments that stream large sample libraries. It is preselected when the shared sound uses plug-ins.
-4. Click **Export WAV…** and choose where to save.
+2. Click **Export…** below the song title.
+3. Choose the file and its quality.
+   - **WAV** is sound only, in 24-bit PCM or 32-bit float.
+   - **MOV** is a video with uncompressed 24-bit sound, for YouTube and editing.
+   - **MP4** is a video with AAC sound, for social media.
+   - Videos are 1080p or 4K at 60 fps.
+4. Choose a speed. **Fast** finishes sooner. **Real time** takes as long as the song and is safer for instruments that stream large sample libraries. It is preselected when the shared sound uses plug-ins.
+5. Click **Export WAV…**, **Export MOV…** or **Export MP4…** and choose where to save.
 
 The file holds the whole song at 1×, with your touch response. Practice speed, the A–B loop, hidden parts and volume faders for live parts do not change it. Plug-in delay is removed from the start. The file continues until the last sound dies away, for at most 15 seconds after the song, and ends with a half-second fade.
 
+- **What a video shows.** The keyboard and the notes look as chosen in **Display**, with the colors and shapes of each part. Hidden parts stay hidden, although you hear them. With a **Transparent** background the video is dark. It lasts until the last note has left the screen and the last sound has died away.
+- **How long a video takes.** On an Apple M2, 1080p takes about a third of the song’s length and 4K about as long as the song. At 1080p, a minute of video is about 190 MB. At 4K it is about 520 MB.
 - **While it runs.** You can keep playing and recording MIDI. You hear Grand Piano without effects, and the sound cannot be changed. **Cancel** stops the export and removes the unfinished file. An existing file is replaced only when the new one is complete.
 - **Before it starts.** Stop WAV recording and disable Master in **Broadcast**. Both need the same instruments. A playing song is paused.
 - **Parts with their own instrument.** Those instruments are for live playing. The song uses the instrument and effects in **Sound**, as it does in playback.
 - **Warnings.** The app tells you if the file clips at 0 dBFS or a plug-in changed its delay during the export. If notes are missing with **Fast**, try **Real time**.
 
-If the app crashes during an export, an unfinished `*.wav.part` file may stay in the chosen folder. You can delete it.
+If the app crashes during an export, an unfinished file with `.part` in its name may stay in the chosen folder. You can delete it.
 
 ### CLI Modes & Verification
 

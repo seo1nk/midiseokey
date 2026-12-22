@@ -19,6 +19,8 @@ pub mod error;
 mod input_preferences;
 mod recording_preferences;
 pub mod macos_window;
+#[cfg(target_os = "macos")]
+mod movie;
 mod offscreen;
 mod sound_file;
 pub mod view_only;

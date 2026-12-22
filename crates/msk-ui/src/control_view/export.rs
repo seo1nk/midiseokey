@@ -201,12 +201,32 @@ impl ControlWindowView {
             .child(note);
         if kind.is_video() {
             let look = "The keyboard and the notes look as chosen in Display.";
-            panel = panel.child(caption(match ctrl.visualizer_config().background_mode {
+            let look = match ctrl.visualizer_config().background_mode {
                 BackgroundMode::Transparent => {
                     format!("{look} A video cannot be transparent, so its background is dark.")
                 }
                 _ => look.into(),
-            }));
+            };
+            let names = self.names_buttons(
+                "video-names",
+                settings.names,
+                |c, names, cx| {
+                    let settings = ExportSettings {
+                        names,
+                        ..c.export_settings()
+                    };
+                    c.set_export_settings(settings, cx);
+                },
+                cx,
+            );
+            panel = panel.child(
+                row()
+                    .gap_4()
+                    .child(caption("Names in the video"))
+                    .child(names)
+                    .child(divider())
+                    .child(caption(look)),
+            );
         }
         if let Some(outcome) = ctrl.export_outcome() {
             let color = if outcome.warning {

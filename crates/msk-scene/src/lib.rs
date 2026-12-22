@@ -3,9 +3,11 @@
 //! Provides:
 //! - Accurate standard 88-key (`A0`..=`C8`) acoustic piano geometry ([`keyboard`])
 //! - Asymmetric live A/V sync delay queue & live physical note tracker ([`delay_queue`])
+//! - Names for held notes and chords ([`chord`])
 //! - Unified Falling / Rising [`VisualizerProjector`] supporting `Dark`, `Transparent`
 //!   (horizon glow), and `ChromaKey` (spill-suppressed) background modes ([`projector`])
 
+pub mod chord;
 pub mod delay_queue;
 pub mod error;
 pub mod keyboard;
@@ -14,6 +16,7 @@ pub mod strings;
 
 pub use strings::{NoteStyle, Response, StringControls, StringTiming, StringTrace, TAIL_US};
 
+pub use chord::{CHORD_FUTURE_US, CHORD_PAST_US, Chord, NoteName};
 pub use delay_queue::{
     DEFAULT_DELAY_QUEUE_CAPACITY, LiveNoteSpan, LiveNoteStateTracker, LiveSyncTiming,
     LiveVisualDelayQueue, ScheduledVisualEvent,

@@ -17,6 +17,8 @@ struct Shape {
   float blur;
   uint oklab;
   uint kind;
+  uint ink;
+  uint unused[3];
 };
 
 struct Varying {
@@ -170,7 +172,8 @@ float blurred(float2 from_center, float2 size, float radius, float sigma) {
 }
 
 fragment float4 shape_fragment(Varying in [[stage_in]],
-                               constant Shape *shapes [[buffer(0)]]) {
+                               constant Shape *shapes [[buffer(0)]],
+                               device const uchar *ink [[buffer(1)]]) {
   constant Shape &shape = shapes[in.id];
   float2 position = in.position.xy;
   if (shape.kind == 0u) {
@@ -178,6 +181,12 @@ fragment float4 shape_fragment(Varying in [[stage_in]],
   }
 
   float4 color = shape.top;
+  if (shape.kind == 4u) {
+    // One byte for each pixel.
+    uint2 at = uint2(position - shape.shape.xy);
+    color.a *= float(ink[shape.ink + at.y * uint(shape.shape.z) + at.x]) / 255.;
+    return color;
+  }
   float2 half_size = shape.shape.zw / 2.;
   float2 from_center = position - shape.shape.xy - half_size;
   if (shape.kind == 3u) {

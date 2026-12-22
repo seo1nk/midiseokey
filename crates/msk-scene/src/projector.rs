@@ -8,6 +8,7 @@
 //!   with horizon glow band `[y_key - 88px, y_key]`), and `ChromaKey` (spill-suppressed opaque
 //!   bars with outer glow disabled to eliminate OBS green/blue fringing)
 
+use crate::chord::{Chord, Strokes};
 use crate::delay_queue::LiveNoteSpan;
 use crate::error::SceneError;
 use crate::keyboard::{KeyGeometry, KeyboardLayout, Rect};
@@ -383,6 +384,9 @@ pub struct VisualizerScene {
     /// Individual active strings and release lights at the keyboard edge.
     pub contacts: Vec<PartContact>,
     lanes: Vec<Lane>,
+    strokes: Strokes,
+    /// Name of the chord that the visible notes form.
+    pub chord: Option<Chord>,
     /// All 88 projected piano keys (`A0`..=`C8`).
     pub keys: Vec<ProjectedKey>,
     /// Whether ChromaKey spill suppression was active for this frame.
@@ -404,6 +408,8 @@ impl VisualizerScene {
             note_bars: Vec::with_capacity(bar_capacity),
             contacts: Vec::with_capacity(PIANO_KEY_COUNT),
             lanes: Vec::with_capacity(bar_capacity),
+            strokes: Strokes::default(),
+            chord: None,
             keys: Vec::with_capacity(PIANO_KEY_COUNT),
             spill_suppressed: false,
         }
@@ -639,6 +645,7 @@ impl VisualizerProjector {
         out.note_bars.clear();
         out.contacts.clear();
         out.lanes.clear();
+        out.strokes.clear();
 
         // Track active physical key presses: (pressed, peak_visual_vel, highlight_color).
         let mut key_states: [(bool, f32, Rgba); PIANO_KEY_COUNT] =
@@ -673,6 +680,16 @@ impl VisualizerProjector {
                 continue;
             };
 
+            let speed = if is_live { 1. } else { timing.speed };
+            out.strokes.add(
+                note.pitch,
+                note.start_us,
+                note.end_us,
+                visual_time_us,
+                speed,
+                is_live,
+            );
+
             let start_f = note.start_us as f64;
             let effective_end_us = note.end_us.unwrap_or(visual_time_us.max(note.start_us));
             let end_f = effective_end_us.max(note.start_us) as f64;
@@ -697,7 +714,6 @@ impl VisualizerProjector {
                 }
             };
 
-            let speed = if is_live { 1. } else { timing.speed };
             let tail = strings
                 && note.end_us.is_some_and(|end| {
                     end <= visual_time_us && visual_time_us - end < (TAIL_US as f64 * speed) as u64
@@ -901,6 +917,8 @@ impl VisualizerProjector {
                 white_count += 1;
             }
         }
+
+        out.chord = out.strokes.chord();
 
         // Populate all 88 keyboard keys.
         out.keys.clear();

@@ -9,6 +9,7 @@
 //! - Window-local projection buffers fed by the shared controller timeline.
 
 pub(crate) mod canvas;
+mod names;
 mod strings;
 
 use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO, DisplayTarget, VisualFrame};
@@ -22,6 +23,8 @@ use msk_core::{ColorTheme, Rgba};
 use msk_scene::{
     BackgroundVisual, ProjectableNote, SceneError, Viewport, VisualizerProjector, VisualizerScene,
 };
+
+pub(crate) use names::paint_names;
 
 pub(crate) struct WindowProjection {
     projector: VisualizerProjector,
@@ -127,15 +130,17 @@ pub(crate) fn display_element(
                     .ok()
                     .map(|()| border)
             })?;
-            Some((projection, border))
+            let names = controller.read(cx).names(target);
+            Some((projection, border, names))
         },
         move |bounds, state, window, cx| {
-            if let Some((projection, key_border)) = state {
+            if let Some((projection, key_border, names)) = state {
                 projection.update(cx, |slot, cx| {
                     let Some(surface) = slot else {
                         return;
                     };
                     paint_visualizer_scene(bounds, &surface.scene, key_border, window);
+                    paint_names(bounds, &surface.scene, names, window);
                     if show_keys {
                         paint_shortcuts(bounds, &surface.scene, window, cx);
                     }

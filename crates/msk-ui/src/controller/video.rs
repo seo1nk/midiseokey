@@ -2,8 +2,9 @@
 //! the song and the display settings: not on a clock, a window or the order in
 //! which the pictures are drawn.
 use super::*;
+use crate::display_preferences::Names;
 use crate::offscreen::{Picture, VideoSize};
-use crate::visualizer::{WindowProjection, paint_scene};
+use crate::visualizer::{WindowProjection, paint_names, paint_scene};
 use msk_core::ColorTheme;
 use msk_scene::Viewport;
 
@@ -18,6 +19,7 @@ const PEDAL_GONE: f32 = 0.005;
 pub struct Video {
     song: IndexedSong,
     config: VisualizerConfig,
+    names: Names,
     sample_rate: u32,
     /// Glow of the pedal in each picture. Following it in order, once, makes
     /// every picture the same however often it is drawn.
@@ -38,6 +40,7 @@ impl Video {
         Ok(Self::new(
             song,
             VisualizerConfig::default(),
+            Names::default(),
             size,
             sample_rate,
         ))
@@ -46,6 +49,7 @@ impl Video {
     pub(super) fn new(
         song: IndexedSong,
         mut config: VisualizerConfig,
+        names: Names,
         size: VideoSize,
         sample_rate: u32,
     ) -> Self {
@@ -58,6 +62,7 @@ impl Video {
             pedals: pedals(&song, &config, sample_rate),
             song,
             config,
+            names,
             sample_rate,
             notes: Vec::new(),
             projection: None,
@@ -126,6 +131,12 @@ impl Video {
                 self.picture.bounds(),
                 &projection.scene,
                 ColorTheme::from_id(self.config.theme_id).key_border,
+                &mut self.picture,
+            );
+            paint_names(
+                self.picture.bounds(),
+                &projection.scene,
+                self.names,
                 &mut self.picture,
             );
         }

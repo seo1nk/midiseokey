@@ -31,6 +31,7 @@ Connect independent keyboards and a separate USB pedal in **MIDI input → Set u
     - `Transparent` mode: `Alpha = 0` upper playfield + `88 px` localized horizon glow above the 88 keys.
     - `ChromaKey` mode: solid green/blue backdrop with spill-suppressed opaque bars (no outer translucent halo).
   - **Idle rendering** stops advancing the visual timeline when playback, live bars and pedal transitions settle.
+  - **Note and chord names** can be shown separately in your own window, in ViewOnly and in exported videos.
   - **ViewOnly output** provides a separate capture window with physical pixel presets, custom dimensions and saved placement. On macOS, a timer drives GPUI when the native display link stops while the window is covered.
 
 ---
@@ -109,6 +110,21 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 - When parts play the same key, each string gets its own lane. Look at the keyboard edge to see who is still holding the key. A bright marker means a physical press. A fading patch of color without a marker is a released note. Sustain can prolong the glow without stretching the string.
 - Under **Envelope**, use the arrows to select **All channels** or one MIDI channel. **Piano** uses the built-in piano's register-dependent decay and continuous damper pedal (CC64). **Organ** holds, **Strings** swells and **Bass** decays quickly.
 - These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. File playback, connected MIDI inputs and the computer keyboard use separate pedal and expression histories.
+
+### Show note and chord names
+
+The names of the keys you hold, such as `C4`, and of the chord they form, such as `Fm9/C`, can appear in the top left corner. They are off until you turn them on, and each picture has its own setting:
+
+| Picture | Setting |
+| --- | --- |
+| Your own window | **Display → Names here** |
+| ViewOnly, for OBS | **Display → In ViewOnly** |
+| An exported video | **Export… → Names in the video** |
+
+- Note names appear with the key. A chord name follows once you have held the same keys for 1/20 second, so that a chord never flashes up in parts. It stays 0.4 seconds after you let go.
+- Only held keys count, not notes that ring on with the pedal. A broken chord therefore has no name. Neither have fewer than three different notes, or keys without a common chord name.
+- The lowest key is the bass. The same keys can have several names, and the app does not know the key of the music: C, E, G and A are `C6` above C and `Am7` above A.
+- Songs and live playing are named together. Hidden parts are left out. Middle C is `C4`.
 
 ### Set a part’s color and marker
 
@@ -196,7 +212,7 @@ Turn the open MIDI file into an audio file, or into a finished video on macOS, w
 
 The file holds the whole song at 1×, with your touch response. Practice speed, the A–B loop, hidden parts and volume faders for live parts do not change it. Plug-in delay is removed from the start. The file continues until the last sound dies away, for at most 15 seconds after the song, and ends with a half-second fade.
 
-- **What a video shows.** The keyboard and the notes look as chosen in **Display**, with the colors and shapes of each part. Hidden parts stay hidden, although you hear them. With a **Transparent** background the video is dark. It lasts until the last note has left the screen and the last sound has died away.
+- **What a video shows.** The keyboard and the notes look as chosen in **Display**, with the colors and shapes of each part. Hidden parts stay hidden, although you hear them. With a **Transparent** background the video is dark. [Note and chord names](#show-note-and-chord-names) have their own setting here. The video lasts until the last note has left the screen and the last sound has died away.
 - **How long a video takes.** On an Apple M2, 1080p takes about a third of the song’s length and 4K about as long as the song. At 1080p, a minute of video is about 190 MB. At 4K it is about 520 MB.
 - **While it runs.** The app shows the progress and roughly how long it takes. You can keep playing and recording MIDI. You hear Grand Piano without effects, and the sound cannot be changed. **Listen** can be switched at any time in **Real time** and never changes the file. A Mac does not fall asleep by itself, but closing the lid still puts it to sleep. **Cancel** stops the export and removes the unfinished file. An existing file is replaced only when the new one is complete.
 - **Before it starts.** Stop WAV recording and disable Master in **Broadcast**. Both need the same instruments. A playing song is paused.
@@ -204,7 +220,7 @@ The file holds the whole song at 1×, with your touch response. Practice speed, 
 - **Warnings.** The app tells you if the file clips at 0 dBFS or a plug-in changed its delay during the export. If notes are missing with **Fast**, try **Real time**.
 - **If it fails.** The app tells you why, for example that the disk is full. **Try again** makes the same file once more while the song is still open.
 
-If the app crashes during an export, the next launch removes the unfinished file and shows **Export failed** below the song title. If the file was on a drive that is not connected, it is removed at a later launch. The app remembers the kind of file, the video size and **Listen**.
+If the app crashes during an export, the next launch removes the unfinished file and shows **Export failed** below the song title. If the file was on a drive that is not connected, it is removed at a later launch. The app remembers the kind of file, the video size, the names in the video and **Listen**.
 
 ### CLI Modes & Verification
 

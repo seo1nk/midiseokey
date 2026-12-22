@@ -15,6 +15,7 @@ mod audio_preferences;
 mod capture;
 pub mod control_view;
 pub mod controller;
+mod display_preferences;
 pub mod error;
 mod export_preferences;
 mod export_remains;

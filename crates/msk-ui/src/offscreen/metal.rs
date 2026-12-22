@@ -175,7 +175,7 @@ impl VideoRenderer {
         let encoder = commands
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| failed("render pass"))?;
-        let drawn = self.encode_shapes(&picture.shapes, &encoder);
+        let drawn = self.encode_shapes(&picture.shapes, &picture.ink, &encoder);
         encoder.endEncoding();
         drawn
     }
@@ -183,28 +183,40 @@ impl VideoRenderer {
     fn encode_shapes(
         &self,
         shapes: &[Shape],
+        ink: &[u8],
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) -> Result<(), UiError> {
         if shapes.is_empty() {
             return Ok(());
         }
+        // The shader needs a buffer even without any text.
+        let ink = if ink.is_empty() { &[0][..] } else { ink };
         // SAFETY: Metal copies the shapes, which are plain numbers laid out as
-        // the shader declares them.
-        let buffer = unsafe {
-            self.device.newBufferWithBytes_length_options(
-                NonNull::from(shapes).cast::<c_void>(),
-                size_of_val(shapes),
-                MTLResourceOptions::StorageModeShared,
+        // the shader declares them, and the bytes of the texts.
+        let (buffer, ink) = unsafe {
+            let copy = |bytes, length| {
+                self.device.newBufferWithBytes_length_options(
+                    bytes,
+                    length,
+                    MTLResourceOptions::StorageModeShared,
+                )
+            };
+            (
+                copy(NonNull::from(shapes).cast::<c_void>(), size_of_val(shapes)),
+                copy(NonNull::from(ink).cast::<c_void>(), ink.len()),
             )
-        }
-        .ok_or_else(|| failed("shapes"))?;
+        };
+        let buffer = buffer.ok_or_else(|| failed("shapes"))?;
+        let ink = ink.ok_or_else(|| failed("texts"))?;
         let (width, height) = self.size.pixels();
         let size = [width as f32, height as f32];
         encoder.setRenderPipelineState(&self.pipeline);
-        // SAFETY: Both stages read `shapes.len()` shapes and one size.
+        // SAFETY: Both stages read `shapes.len()` shapes and one size. The
+        // coverage of every text lies within `ink`.
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(Some(&buffer), 0, 0);
             encoder.setFragmentBuffer_offset_atIndex(Some(&buffer), 0, 0);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&ink), 0, 1);
             encoder.setVertexBytes_length_atIndex(
                 NonNull::from(&size).cast::<c_void>(),
                 size_of_val(&size),

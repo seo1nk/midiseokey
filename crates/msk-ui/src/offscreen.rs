@@ -4,6 +4,8 @@
 //! Placement follows gpui, which rounds to whole pixels before drawing.
 
 #[cfg(target_os = "macos")]
+mod letters;
+#[cfg(target_os = "macos")]
 mod metal;
 
 use crate::visualizer::canvas::{Canvas, DIAMOND, Fill};
@@ -46,6 +48,8 @@ const QUAD: u32 = 0;
 const SHADOW: u32 = 1;
 const INSET: u32 = 2;
 const DIAMOND_SHAPE: u32 = 3;
+#[cfg(target_os = "macos")]
+const TEXT: u32 = 4;
 
 /// Read as is by the shader, which declares the same fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,15 +74,30 @@ struct Shape {
     blur: f32,
     oklab: u32,
     kind: u32,
+    /// Where the coverage of a text starts in [`Picture::ink`].
+    ink: u32,
+    unused: [u32; 3],
 }
 
 /// One picture, ready to be drawn.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Picture {
     size: VideoSize,
     /// Left, top, right, bottom.
     clip: [f32; 4],
     shapes: Vec<Shape>,
+    /// How much of each pixel the texts cover, one after another.
+    ink: Vec<u8>,
+    /// Texts drawn so far. The same few names return again and again.
+    #[cfg(target_os = "macos")]
+    letters: std::collections::HashMap<(String, bool), letters::Letters>,
+}
+
+/// Pictures are the same if they look the same.
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && self.shapes == other.shapes && self.ink == other.ink
+    }
 }
 
 impl Picture {
@@ -88,6 +107,9 @@ impl Picture {
             size,
             clip: [0., 0., w as f32, h as f32],
             shapes: Vec::new(),
+            ink: Vec::new(),
+            #[cfg(target_os = "macos")]
+            letters: std::collections::HashMap::new(),
         }
     }
 
@@ -98,6 +120,7 @@ impl Picture {
 
     pub(crate) fn clear(&mut self) {
         self.shapes.clear();
+        self.ink.clear();
     }
 
     pub(crate) fn bounds(&self) -> Bounds<Pixels> {
@@ -169,6 +192,8 @@ const NOTHING: Shape = Shape {
     blur: 0.,
     oklab: 0,
     kind: QUAD,
+    ink: 0,
+    unused: [0; 3],
 };
 
 fn rgba(color: Hsla) -> [f32; 4] {
@@ -278,6 +303,48 @@ impl Canvas for Picture {
                 ..NOTHING
             },
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn text(
+        &mut self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        places: &[(Point<Pixels>, Hsla)],
+    ) -> Pixels {
+        let s = self.size.scale();
+        // A picture uses one size for bold text and one for the rest.
+        let letters = self
+            .letters
+            .entry((text.to_owned(), bold))
+            .or_insert_with(|| letters::Letters::new(text, size * s, bold));
+        let ink = self.ink.len() as u32;
+        self.ink.extend_from_slice(&letters.coverage);
+        let (w, h) = (letters.width as f32, letters.height as f32);
+        let ([left, above], advance) = (letters.origin, letters.advance);
+        for &(place, color) in places {
+            let (x, y) = (self.round(place.x) - left, self.round(place.y) - above);
+            let shape = [x, y, w, h];
+            self.add(
+                shape,
+                0.,
+                Shape {
+                    shape,
+                    top: rgba(color),
+                    kind: TEXT,
+                    ink,
+                    ..NOTHING
+                },
+            );
+        }
+        px(advance / s)
+    }
+
+    /// Videos are made on macOS only.
+    #[cfg(not(target_os = "macos"))]
+    fn text(&mut self, _: &str, _: f32, _: bool, _: &[(Point<Pixels>, Hsla)]) -> Pixels {
+        px(0.)
     }
 
     fn clipped(&mut self, bounds: Bounds<Pixels>, paint: impl FnOnce(&mut Self)) {

@@ -352,6 +352,7 @@ impl AppController {
             kind,
             video_size,
             listen,
+            ..
         } = self.exports.settings;
         let attempt = Attempt {
             path: path.clone(),
@@ -441,9 +442,11 @@ impl AppController {
                     real_time: self.export_in_real_time(),
                 };
                 let config = self.visualizer_config.clone();
-                let size = self.exports.settings.video_size;
+                let ExportSettings {
+                    video_size, names, ..
+                } = self.exports.settings;
                 ExportOutput::Writer(Box::new(move |rate, cancel| {
-                    let video = Video::new(song, config, size, rate);
+                    let video = Video::new(song, config, names, video_size, rate);
                     let movie = crate::movie::Movie::open(video, file, rate, cancel)?;
                     Ok(Box::new(movie))
                 }))

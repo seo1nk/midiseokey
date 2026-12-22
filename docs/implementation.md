@@ -1,8 +1,8 @@
 # midiseokey 実装チェックリスト
 
-2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
+2026-12-22 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はEXP-05の音名・コード名HUD。FX-04の実機検証は後回しにする。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01〜03、FX-01〜03、EXP-01〜04（動画はmacOS）を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次はSYNC-03の実機でのOBS録画による同期検証。FX-04の実機検証は後回しにする。Phase 2の実装は、WindowsとFX-04の検証を除いて完了した。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01〜03、FX-01〜03、EXP-01〜05（動画はmacOS）を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -138,7 +138,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 - [x] **EXP-02** 再生と共通のPart設定・ノーツ・背景を固定時刻で描画する。1080p／4K・60 fpsでウィンドウサイズや最小化に左右されない。macOSで[ウィンドウを使わずに描く](architecture.md#sec-9)。[テスト](../crates/msk-ui/src/controller/video/tests.rs)で、描く順序によらず同じ絵になること、時刻のずれが積もらないこと、Partの色・記号・表示の反映、曲末の長さを確認。デモ曲の32枚をgpuiの描画と比べ、Barsは最大13画素で1/255の差、Lightning stringsはひし形の縁（全体の0.05%以下）だけが異なった。Apple M2での速度は1080pで約1,140枚/秒、4Kで約490枚/秒。[絵の保存と速度の測定](../crates/msk-ui/examples/video_frames.rs)ができる。Windowsの描画は未実装。
 - [x] **EXP-03** 音声付きMOV（H.264＋PCM 24 bit）とMP4（H.264＋AAC）を出力する。冒頭・中間・末尾の同期、最終ノーツ、残響、フェード、フレーム数を生成ファイルで検査する。macOSで[Export…](../README.md#export-a-song)から保存できる。[テスト](../crates/msk-ui/src/movie/tests.rs)で完成ファイルを読み戻し、全フレームの時刻、選んだフレームの絵、WAVとの音の一致、AACの打鍵位置（誤差1 ms以内）、最終ノーツと残響、取り消しと失敗時の後始末を確認。[書き出し中の演奏への影響](latency-measurement.md#video-export)も測定した。Windowsは未実装。
 - [x] **EXP-04** 出力設定、進捗、試聴、キャンセル、障害復帰を用意する。配信・録音との競合を開始前に知らせ、失敗後も音源を戻して演奏できる。[試聴のテスト](../crates/msk-audio/tests/export.rs)で、ファイルとMasterに影響しないことを確認。[コールバックのテスト](../crates/msk-audio/tests/rt_no_alloc.rs)でメモリ確保0件。[異常終了後の片付け](../crates/msk-ui/src/export_remains.rs)、ディスク満杯、4K等速の試聴は[実アプリでも確認](latency-measurement.md#export-recovery)。Windowsは未確認。
-- [ ] **EXP-05** 音名・コード名HUDを追加し、手元、配信、動画で表示対象を選べるようにする。
+- [x] **EXP-05** 音名・コード名HUDを追加し、手元、配信、動画で表示対象を選べるようにする。[Display](../README.md#show-note-and-chord-names)と書き出しの設定で、音名とコード名を個別に選べる。[判定のテスト](../crates/msk-scene/src/chord/tests.rs)で、和音名、転回形、異名同音のつづり、指がずれた打鍵・離鍵で途中の名前が出ないことを確認。[動画のテスト](../crates/msk-ui/src/controller/video/tests.rs)で、選んだ動画だけに表示され、描く順序によらないことを確認。[画面と4K動画、描画時間](latency-measurement.md#names)は実アプリで確認した。USB鍵盤での演奏とWindowsは未確認。
 
 <a id="ext"></a>
 

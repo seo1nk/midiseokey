@@ -1,6 +1,8 @@
 //! Task-oriented controls below the keyboard.
 use super::icons::*;
 use super::*;
+use crate::controller::DisplayTarget;
+use crate::display_preferences::Names;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -452,8 +454,24 @@ impl ControlWindowView {
                 ),
             );
         }
+        let label = |text| caption(text).w(px(78.)).flex_none();
+        let names = column()
+            .gap_2()
+            .child(row().child(label("Names here")).child(self.names_buttons(
+                "window-names",
+                ctrl.names(DisplayTarget::Local),
+                |c, names, cx| c.set_names(DisplayTarget::Local, names, cx),
+                cx,
+            )))
+            .child(row().child(label("In ViewOnly")).child(self.names_buttons(
+                "view-only-names",
+                ctrl.names(DisplayTarget::ViewOnly),
+                |c, names, cx| c.set_names(DisplayTarget::ViewOnly, names, cx),
+                cx,
+            )));
         let settings = row()
-            .gap_6()
+            .flex_wrap()
+            .gap_4()
             .child(column().gap_2().child(themes).child(colors))
             .child(divider().h(px(60.)))
             .child(
@@ -474,11 +492,55 @@ impl ControlWindowView {
                         AppController::adjust_manual_av_offset_ms,
                         AppController::reset_manual_av_offset_ms,
                     )),
-            );
+            )
+            .child(names);
         column()
             .gap_2()
             .child(self.string_settings(cx))
             .child(settings)
+    }
+
+    /// Chooses the names that one picture shows.
+    pub(super) fn names_buttons(
+        &self,
+        id: &'static str,
+        names: Names,
+        set: fn(&mut AppController, Names, &mut Context<AppController>),
+        cx: &Context<Self>,
+    ) -> Div {
+        let Names { notes, chord } = names;
+        let mut buttons = row().gap_1();
+        for (n, label, tip, on, new) in [
+            (
+                0_usize,
+                "Notes",
+                "Names of the held keys, such as C4",
+                notes,
+                Names {
+                    notes: !notes,
+                    chord,
+                },
+            ),
+            (
+                1,
+                "Chord",
+                "Name of the chord that the held keys form, such as Cmaj7",
+                chord,
+                Names {
+                    notes,
+                    chord: !chord,
+                },
+            ),
+        ] {
+            buttons = buttons.child(
+                pill_btn((id, n), label, on, ACCENT_GOLD)
+                    .tooltip(hint(tip))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.controller.update(cx, |c, cx| set(c, new, cx));
+                    })),
+            );
+        }
+        buttons
     }
 
     fn string_settings(&self, cx: &Context<Self>) -> Div {

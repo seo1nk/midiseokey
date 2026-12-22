@@ -1,6 +1,7 @@
 //! What Export makes. Saved on every choice.
 use crate::VideoSize;
 use crate::controller::export::ExportKind;
+use crate::display_preferences::Names;
 use crate::recording_preferences::{read, write};
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
@@ -10,6 +11,8 @@ use std::{io, path::PathBuf};
 pub(crate) struct ExportSettings {
     pub kind: ExportKind,
     pub video_size: VideoSize,
+    /// Shown in a video.
+    pub names: Names,
     /// Let the player hear an export in real time.
     pub listen: bool,
 }
@@ -49,13 +52,17 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             kind: ExportKind::Wav,
             video_size: VideoSize::UltraHd,
+            names: Names {
+                notes: true,
+                chord: false,
+            },
             listen: true,
         };
         write(&path, &settings)?;
         assert_eq!(read::<ExportSettings>(&path)?, settings);
         std::fs::write(&path, br#"{"listen":true}"#)?;
         let older = read::<ExportSettings>(&path)?;
-        assert!(older.listen && older.kind == ExportKind::Wav);
+        assert!(older.listen && older.kind == ExportKind::Wav && older.names == Names::default());
         Ok(())
     }
 }

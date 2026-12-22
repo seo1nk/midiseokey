@@ -9,7 +9,26 @@ fn demo() -> Result<IndexedSong, UiError> {
 }
 
 fn video(song: IndexedSong, config: VisualizerConfig) -> Video {
-    Video::new(song, config, VideoSize::FullHd, RATE)
+    Video::new(song, config, Names::default(), VideoSize::FullHd, RATE)
+}
+
+/// One chord after another, each held for most of a second.
+fn chords(chords: &[&[u8]]) -> Result<IndexedSong, UiError> {
+    const SECOND: u64 = 2 * 960;
+    let mut events = Vec::new();
+    for (second, chord) in (0..).zip(chords) {
+        let mut add = |tick, event| events.push(SmfWriteEvent { tick, event });
+        for &pitch in *chord {
+            let on = TimestampedMidiEvent::note_on(0, 0, pitch, 90, 0, 0);
+            add(second * SECOND, on);
+        }
+        for &pitch in *chord {
+            let off = TimestampedMidiEvent::note_off(0, 0, pitch, 0, 0, 0);
+            add(second * SECOND + SECOND * 9 / 10, off);
+        }
+    }
+    let bytes = write_smf_960_multitrack(&[events], &[None], &[])?;
+    IndexedSong::new(load_smf_bytes(&bytes)?)
 }
 
 /// Notes in view and lights at the keyboard.
@@ -55,6 +74,7 @@ fn both_sizes_show_the_same_layout() -> Result<(), UiError> {
     let mut uhd = Video::new(
         demo()?,
         VisualizerConfig::default(),
+        Names::default(),
         VideoSize::UltraHd,
         RATE,
     );
@@ -176,7 +196,7 @@ fn drawing_needs_no_window_and_repeats_to_the_pixel() -> Result<(), UiError> {
             background_mode: BackgroundMode::chroma_green(),
             ..Default::default()
         };
-        let mut video = Video::new(demo()?, config, size, RATE);
+        let mut video = Video::new(demo()?, config, Names::default(), size, RATE);
         // A thread that never had a window.
         let (first, again, pixels) = std::thread::spawn(move || -> Result<_, UiError> {
             let mut renderer = VideoRenderer::new(size)?;
@@ -209,5 +229,59 @@ fn a_picture_of_another_size_is_refused() -> Result<(), UiError> {
     let mut renderer = crate::offscreen::VideoRenderer::new(VideoSize::UltraHd)?;
     let mut hd = video(demo()?, VisualizerConfig::default());
     assert!(renderer.draw(hd.picture(0)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn names_are_shown_only_where_they_were_chosen() -> Result<(), UiError> {
+    let song = chords(&[&[53, 56, 60, 63, 67], &[60]])?;
+    let plain = video(song.clone(), VisualizerConfig::default())
+        .picture(30)?
+        .clone();
+    let mut seen = vec![plain];
+    for (notes, chord) in [(true, false), (false, true), (true, true)] {
+        let names = Names { notes, chord };
+        let config = VisualizerConfig::default();
+        let mut video = Video::new(song.clone(), config, names, VideoSize::FullHd, RATE);
+        let picture = video.picture(30)?.clone();
+        // What was drawn before leaves nothing behind.
+        video.picture(100)?;
+        assert_eq!(*video.picture(30)?, picture);
+        assert!(!seen.contains(&picture));
+        seen.push(picture);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_video_names_each_chord_from_its_first_picture() -> Result<(), UiError> {
+    for flow_mode in [FlowMode::Rising, FlowMode::Falling] {
+        for note_style in [
+            msk_scene::NoteStyle::LightStrings,
+            msk_scene::NoteStyle::Bars,
+        ] {
+            let config = VisualizerConfig {
+                flow_mode,
+                note_style,
+                ..Default::default()
+            };
+            let mut video = video(chords(&[&[48, 53, 56, 63, 67], &[47, 51, 54, 57]])?, config);
+            let mut name = |frame| -> Result<_, UiError> {
+                video.picture(frame)?;
+                let chord = video.projection.as_ref().and_then(|p| p.scene.chord);
+                Ok(chord.map(|chord| chord.to_string()))
+            };
+            // Between two chords the last name stays.
+            for (frame, expected) in [
+                (0, Some("Fm9/C")),
+                (59, Some("Fm9/C")),
+                (60, Some("B7")),
+                (137, Some("B7")),
+                (139, None),
+            ] {
+                assert_eq!(name(frame)?.as_deref(), expected, "{frame}");
+            }
+        }
+    }
     Ok(())
 }

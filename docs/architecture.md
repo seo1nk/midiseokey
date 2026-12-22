@@ -399,7 +399,7 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 ## 7. `gpui` UI・マルチウィンドウ・OBSキャプチャ詳細設計
 
 ### 7.1 UI映り込みゼロのマルチウィンドウ設計と解像度固定
-- `ControlWindowView` と分離生成される `ViewOnlyWindowView` は、`gpui` の型レベルで `PianoVisualizerElement`（＋Phase 2 の `ChordHudElement`）以外の UI コンポーネントを一切持たない。
+- `ControlWindowView` と分離生成される `ViewOnlyWindowView` は、`gpui` の型レベルで `PianoVisualizerElement`以外の UI コンポーネントを一切持たない。[音名・コード名](#names)も同じ描画の一部で、操作には反応しない。
 - **解像度プリセット＆位置固定**: フレームレス（`titlebar: None`）の ViewOnly 窓でも OBS のクロップ・レイアウト設定が毎回ズレないよう、コントロール窓側から ViewOnly 窓のクライアント領域サイズ（`1920x1080`、`1920x360`、任意幅×高さ px）とスクリーン座標を数値指定・ロック・次回起動時復元できる。
 
 <a id="sec-7-2"></a>
@@ -418,6 +418,20 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 - **描画**　色の変換は設定の適用時に行い、ライブ入力の経路や音声処理を変更しない。ControlとViewOnlyは共通の設定から[色と記号を解決](../crates/msk-scene/src/projector.rs)する。打鍵強度、CC11、ペダル、減衰の計算は従来どおり。動画にも同じ設定を使う。
 - **同音の配置**　「光の弦」は[鍵盤からの時間距離](../crates/msk-scene/src/strings/lanes.rs)で重なる区間をまとめ、鍵幅を再生、外部MIDI、PC鍵盤の順に、各入力内ではPart順に分ける。チャンネル配色時は同一Part内の異なるチャンネルも分ける。単独演奏では同じ鍵の連打でもソートを省き、各画面の作業領域を再利用する。
 - **押鍵と余韻**　鍵盤本体は最も強い押鍵の色を使う。鍵盤際は各弦の位置に押鍵中だけ白い記号を置き、離鍵後は光だけを減衰させる。ペダルは弦の長さを変えない。同じPartが連打したときは押鍵を優先する。再生・外部MIDI・PC鍵盤のCC64とCC11は別々に保持し、外部MIDIは割り当て後のチャンネルごとに扱う。
+
+<a id="names"></a>
+
+#### 音名・コード名（EXP-05）
+
+手元、ViewOnly、動画のそれぞれで、音名とコード名を個別に表示できる。初期値はすべて非表示。
+
+- **対象**　画面の鍵盤で押されている鍵。非表示のPartは除き、曲とライブ演奏は合わせて判定する。ペダルで伸びている音は含めない。音名は鍵の色と同じフレームで変わる。
+- **コード名の確定**　[判定](../crates/msk-scene/src/chord.rs)は、押している鍵が50 ms変わらなかった時点で確定し、離鍵後も0.4秒残す。指ごとの打鍵・離鍵のずれで途中の和音名が点滅するのを防ぐ。曲は50 ms先まで分かるため、和音がそろった瞬間に表示する。
+- **時刻だけで決まる計算**　前のフレームの状態を持たず、表示時刻の前後のノーツから毎回求める。シーク、A–Bループ、途中で開いたViewOnly、動画のどれでも同じ結果になる。手元はMonitor、ViewOnlyはMasterの時刻に従う。
+- **読み方の優先順**　最低音を根音とする和音、転回形、別の低音に乗る三和音・七の和音（`F/G`）、5度を省いた七の和音の順に選ぶ。異なる音が3つ未満、または一般的な名前がなければ表示しない。根音と5度だけの`D5`は、鍵の音名と区別できないため採用しない。
+- **つづり**　和音の構成音は度数に合わせる（B7の3度は`D♯`）。調は判定しない。中央のハは`C4`。
+- **描画**　配置は[共通](../crates/msk-ui/src/visualizer/names.rs)で、文字だけを画面はgpui、動画は[CoreText](../crates/msk-ui/src/offscreen/letters.rs)で描く。背景に左右されないよう暗い縁を付け、ChromaKeyでは縁も不透明にする。画面では文字を画素に揃え、同じ字を位置ごとに作り直さない。揃える前は、新しい和音の描画に最大8 msかかった。[計測](latency-measurement.md#names)
+- **保存**　手元とViewOnlyは`display.json`、動画は`export.json`。
 
 ### 7.3 OS別の OBS キャプチャ挙動と防護策
 1. **macOS（ScreenCaptureKit アルファ透過＋裏窓フリーズ防止）**:
@@ -584,7 +598,8 @@ sequenceDiagram
 - **描画**。図形の一覧を[専用のMetalキュー](../crates/msk-ui/src/offscreen/metal.rs)で描く。gpui 0.3の画面外描画は検査用の機能でしか使えないため、角丸、グロウ、グラデーションの[シェーダ](../crates/msk-ui/src/offscreen/shapes.metal)を同じ計算式で持つ。gpuiの更新時は見た目を比べ直す。
 - **大きさ**。1080pと4Kは同じ1920×1080の配置を使い、4Kは2倍の密度で描く。ウィンドウは使わない。
 - **背景**。Transparentを選んでいる場合はDarkで描く。ChromaKeyはそのまま使う。
-- **残り**。HUDはEXP-05。Windowsの描画は未実装。
+- **音名・コード名**。画面と[同じ判定と配置](#names)で描く。CoreTextで作った文字の濃淡を図形の一覧と一緒に渡し、同じシェーダで重ねる。
+- **残り**。Windowsの描画は未実装。
 
 #### 出力まで含めた設計
 
@@ -706,7 +721,7 @@ theme = "ObsidianGold"
 background_mode = "Transparent"    # "Dark" | "Transparent" | "ChromaKey"
 chroma_key_hex = "#00FF00"
 fps_cap = 0                        # 0 = Native VSync (120/240Hz), 60 = Stream Cap
-show_chord_hud = false             # Phase 2: ライブ/再生時の音名・コード名HUD
+# 音名・コード名はdisplay.jsonに保存（手元とViewOnlyで別々）
 
 [view_only_window]
 preset_size = [1920, 1080]         # OBSレイアウト維持用の固定ピクセルサイズ
@@ -717,7 +732,7 @@ last_origin = [100, 100]
 format_preset = "YouTubeMovPcm24"  # "YouTubeMovPcm24" | "SnsMp4Aac"
 resolution = [1920, 1080]          # [1920, 1080] | [3840, 2160]
 fps = 60
-include_chord_hud = false          # 書き出し映像への音名・コード名HUD描画ON/OFF
+names = { notes = false, chord = false }  # 書き出し映像の音名・コード名
 pre_roll_sec = 0.5
 max_post_roll_sec = 15.0
 monitor_audio_during_export = true

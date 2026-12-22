@@ -57,6 +57,16 @@ pub(crate) trait Canvas: Sized {
     /// A little taller than wide.
     fn diamond(&mut self, center: Point<Pixels>, radius: f32, color: Hsla);
 
+    /// One line of text at every place, each with its own color. A place is
+    /// where the first letter stands. Returns the distance to the next letter.
+    fn text(
+        &mut self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        places: &[(Point<Pixels>, Hsla)],
+    ) -> Pixels;
+
     fn clipped(&mut self, bounds: Bounds<Pixels>, paint: impl FnOnce(&mut Self));
 
     fn quad(&mut self, bounds: Bounds<Pixels>, radii: Corners<Pixels>, fill: Fill) {
@@ -123,6 +133,43 @@ impl Canvas for Window {
         if let Ok(path) = path.build() {
             self.paint_path(path, color);
         }
+    }
+
+    fn text(
+        &mut self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        places: &[(Point<Pixels>, Hsla)],
+    ) -> Pixels {
+        let mut font = gpui::font(".SystemUIFont");
+        if bold {
+            font.weight = gpui::FontWeight::BOLD;
+        }
+        let run = gpui::TextRun {
+            len: text.len(),
+            font,
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = self
+            .text_system()
+            .shape_line(text.to_owned().into(), px(size), &[run], None);
+        // The system draws a letter anew for every fraction of a pixel. On whole
+        // pixels each letter is drawn once and never holds up a strike later.
+        let scale = self.scale_factor();
+        let whole = |at: Point<Pixels>| at.map(|v| (v * scale).round() / scale);
+        for &(place, color) in places {
+            for run in &line.runs {
+                for glyph in &run.glyphs {
+                    let at = whole(place) + whole(glyph.position);
+                    let _ = self.paint_glyph(at, run.font_id, glyph.id, line.font_size, color);
+                }
+            }
+        }
+        line.width
     }
 
     fn clipped(&mut self, bounds: Bounds<Pixels>, paint: impl FnOnce(&mut Self)) {

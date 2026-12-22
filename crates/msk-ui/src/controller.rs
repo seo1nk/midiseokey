@@ -10,6 +10,7 @@
 //! - Multi-window OBS [`crate::ViewOnlyWindowView`] management with macOS shadow & App Nap guards.
 
 use crate::capture::{CaptureSettings, CaptureSize};
+use crate::display_preferences::{DisplaySettings, Names};
 use crate::error::UiError;
 use crate::macos_window::{
     AppNapGuard, configure_borderless_obs_window, configure_transparent_obs_window,
@@ -462,6 +463,7 @@ pub struct AppController {
     /// Until then each song starts with the coloring that suits it.
     coloring_chosen: bool,
     exports: export::Exports,
+    display: DisplaySettings,
     piano_volume: u8,
     monitor_volume: Option<u8>,
     reverb_mix: u8,
@@ -567,6 +569,7 @@ impl AppController {
             strain: Default::default(),
             coloring_chosen: false,
             exports: export::Exports::load(),
+            display: DisplaySettings::load(),
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
             reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
@@ -799,6 +802,29 @@ impl AppController {
             &self.live_styles,
             self.song.as_ref(),
         )
+    }
+
+    pub(crate) fn names(&self, target: DisplayTarget) -> Names {
+        match target {
+            DisplayTarget::Local => self.display.names,
+            DisplayTarget::ViewOnly => self.display.view_only_names,
+        }
+    }
+
+    pub(crate) fn set_names(
+        &mut self,
+        target: DisplayTarget,
+        names: Names,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            DisplayTarget::Local => self.display.names = names,
+            DisplayTarget::ViewOnly => self.display.view_only_names = names,
+        }
+        if let Err(err) = self.display.save() {
+            self.status_message = format!("The display settings were not saved. {err}");
+        }
+        cx.notify();
     }
 
     /// Refreshes transport telemetry while the visual clock is asleep.

@@ -278,7 +278,8 @@ impl Display {
     }
 }
 
-/// Notes in view at `time`, and those whose light is still fading.
+/// Notes in view at `time`, those whose light is still fading, and those that
+/// decide the name of the chord.
 pub(super) fn notes_around(
     song: &IndexedSong,
     config: &VisualizerConfig,
@@ -291,8 +292,13 @@ pub(super) fn notes_around(
         FlowMode::Rising => (time.saturating_sub(span), time),
         FlowMode::Falling => (time, time.saturating_add(span)),
     };
-    let release_lo = time.saturating_sub((tail_us(config) as f64 * speed) as u64);
-    song.project_notes(lo.min(release_lo), hi, out);
+    let ago = |us: u64| time.saturating_sub((us as f64 * speed) as u64);
+    let ahead = time.saturating_add((msk_scene::CHORD_FUTURE_US as f64 * speed) as u64);
+    song.project_notes(
+        lo.min(ago(tail_us(config).max(msk_scene::CHORD_PAST_US))),
+        hi.max(ahead),
+        out,
+    );
 }
 
 pub(super) fn span_us(config: &VisualizerConfig) -> u64 {

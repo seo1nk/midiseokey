@@ -3,8 +3,8 @@
 use super::*;
 use crate::recording_preferences::{RecordTarget, RecordingSettings};
 use async_channel::Sender;
-use msk_audio::{MasterRecorder, WavRequest, WavResult, WavUpdate};
-use std::time::SystemTime;
+use msk_audio::{MasterRecorder, WavRequest, WavResult, WavUpdate, recover_wav, unfinished_wavs};
+use std::{io, path::Path, time::SystemTime};
 
 struct Take {
     id: u64,
@@ -85,6 +85,40 @@ impl Session {
     }
 }
 
+type Recovery = io::Result<Option<(PathBuf, Duration)>>;
+
+/// Tells the player about WAV files that a crash left behind.
+fn recovery_message(results: Vec<(PathBuf, Recovery)>) -> Option<String> {
+    let mut recovered = Vec::new();
+    let mut failed = Vec::new();
+    for (part, result) in results {
+        match result {
+            Ok(Some((path, length))) => {
+                let secs = length.as_secs();
+                recovered.push(format!(
+                    "{} ({}:{:02})",
+                    path.display(),
+                    secs / 60,
+                    secs % 60
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => failed.push(format!("{} ({err})", part.display())),
+        }
+    }
+    let list = |title: &str, items: &[String]| match items {
+        [] => None,
+        [one] => Some(format!("{title} {one}.")),
+        [first, rest @ ..] => Some(format!("{title} {first} and {} more.", rest.len())),
+    };
+    let text = [
+        list("Recovered interrupted WAV →", &recovered),
+        list("Cannot recover WAV, file kept →", &failed),
+    ];
+    let text: Vec<_> = text.into_iter().flatten().collect();
+    (!text.is_empty()).then(|| text.join(" "))
+}
+
 pub(super) struct Recording {
     settings: RecordingSettings,
     session: Session,
@@ -122,6 +156,34 @@ impl Recording {
                     break;
                 }
             }
+        })
+    }
+
+    /// Completes WAV files of a crashed session. A take can start meanwhile.
+    pub fn recover(cx: &mut Context<AppController>) -> Task<()> {
+        let parts = unfinished_wavs(Path::new(RECORDINGS_DIR));
+        cx.spawn(async move |this, cx| {
+            if parts.is_empty() {
+                return;
+            }
+            let repair = parts.into_iter().map(|part| {
+                let result = recover_wav(&part);
+                (part, result)
+            });
+            let results = cx.background_spawn(async move { repair.collect() }).await;
+            let Some(message) = recovery_message(results) else {
+                return;
+            };
+            let _ = this.update(cx, |controller, cx| {
+                // Startup messages soon replace the status line. This stays,
+                // unless a take has already begun and may have its own news.
+                let session = &mut controller.recording.session;
+                if session.take.is_none() {
+                    session.issue.get_or_insert_with(|| message.clone());
+                }
+                controller.recording_status(message, cx);
+                cx.notify();
+            });
         })
     }
 
@@ -292,6 +354,25 @@ mod tests {
             incomplete: vec![(None, "Master: disk full".into())],
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn recovery_reports_each_outcome_and_ignores_files_without_audio() {
+        let saved = |name: &str| Ok(Some((name.into(), Duration::from_secs(72))));
+        assert_eq!(recovery_message(vec![("a".into(), Ok(None))]), None);
+        let one = recovery_message(vec![("a".into(), saved("a.wav"))]);
+        assert_eq!(
+            one.as_deref(),
+            Some("Recovered interrupted WAV → a.wav (1:12).")
+        );
+        let mixed = recovery_message(vec![
+            ("a".into(), saved("a.wav")),
+            ("b".into(), saved("b.wav")),
+            ("c.part".into(), Err(io::Error::other("damaged"))),
+        ])
+        .unwrap_or_default();
+        assert!(mixed.contains("a.wav (1:12) and 1 more."));
+        assert!(mixed.ends_with("file kept → c.part (damaged)."));
     }
 
     #[test]

@@ -80,7 +80,9 @@ The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume**
 - The label beside **Record** shows what is captured. Click it to choose **MIDI**, **WAV** or **MIDI + WAV**, and 24-bit PCM or 32-bit float. MIDI is the default and the choice is remembered.
 - WAV contains the Master mix after effects, including a playing song. Output faders, test tones and the piano heard through Low latency monitoring are left out. Files recorded together share a name and starting point.
 - **Files → Master + parts** also writes each separate Master sound to its own file: every part with its own **Grand Piano** in [Low latency Master](#align-live-parts-on-master), and one `_shared` file for everything on the shared VST3. All files start and end on the same sample and add up to the Master mix. In **Direct**, or with only the built-in piano, parts share one instrument and only Master is saved.
-- If audio is lost or the disk fails, the WAV is kept as `*.incomplete.wav` with a message. MIDI recording continues. A crash leaves an unfinished `*.wav.part` that cannot be recovered yet.
+- If audio is lost or the disk fails, the WAV is kept as `*.incomplete.wav` with a message. MIDI recording continues.
+- After a crash or power cut, the next launch repairs the unfinished WAV and saves it as `*.recovered.wav`. Usually no more than the last few seconds are missing. If a file cannot be repaired, it stays as `*.wav.part` and the app says why.
+- Recordings over 4 GB, about 4 hours in 24-bit at 48 kHz, are saved as RF64 with the same `.wav` extension. Most audio software opens them, but some older players do not.
 
 ### Record named MIDI tracks
 

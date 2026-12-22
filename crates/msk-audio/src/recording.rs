@@ -14,12 +14,16 @@ use std::{
     time::{Duration, Instant},
 };
 use wav::WavFile;
-pub use wav::WavFormat;
+pub use wav::{WavFormat, recover_wav, unfinished_wavs};
 
 const POLL: Duration = Duration::from_millis(4);
 // Lets a block that was being copied when the last take ended arrive and go.
 const SETTLE: Duration = Duration::from_millis(200);
 const STALL: Duration = Duration::from_secs(2);
+/// How much of a take a crash or power cut can cost.
+const CHECKPOINT: Duration = Duration::from_secs(2);
+// A slow drive gets proportionally fewer, so that it can keep up with audio.
+const CHECKPOINT_SHARE: u32 = 20;
 
 /// What to write for one take.
 #[derive(Debug, Clone)]
@@ -243,6 +247,7 @@ struct Track {
     next: u64,
     lost: u64,
     interrupted: Option<Duration>,
+    checkpoint: Instant,
 }
 
 /// All files of a take. They are cut at the same frames.
@@ -326,6 +331,14 @@ impl Take {
                 }
             }
         }
+    }
+
+    /// Keeps what was written before a file error. Other files go on.
+    fn fail(&mut self, track: Track, err: &io::Error) -> String {
+        let reason = err.to_string();
+        let path = track.file.abandon(u64::MAX);
+        self.incomplete(path, &track.label, &reason);
+        format!("{}: {reason}", track.label)
     }
 
     fn incomplete(&mut self, path: Option<PathBuf>, label: &str, reason: &str) {
@@ -473,6 +486,7 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
                     next: begin.start,
                     lost: 0,
                     interrupted: None,
+                    checkpoint: Instant::now() + CHECKPOINT,
                 }),
                 Err(err) => take.incomplete(None, &label, &err.to_string()),
             }
@@ -530,12 +544,7 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
                 continue;
             }
             let trouble = match take.write(&mut track, block) {
-                Err(err) => {
-                    let reason = err.to_string();
-                    let path = track.file.abandon(u64::MAX);
-                    take.incomplete(path, &track.label, &reason);
-                    Some(format!("{}: {reason}", track.label))
-                }
+                Err(err) => Some(take.fail(track, &err)),
                 Ok(()) => {
                     let trouble = track
                         .interrupted
@@ -555,6 +564,7 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
 
     /// Ends that need no further block, and outputs that stopped delivering.
     fn settle_takes(&mut self) {
+        let mut checkpoint = true;
         for mut take in std::mem::take(&mut self.takes) {
             let mut trouble = None;
             for mut track in std::mem::take(&mut take.tracks) {
@@ -572,6 +582,18 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
                     track.interrupted = Some(at);
                     let text = format!("{}: audio stopped at {}", track.label, clock(at));
                     trouble.get_or_insert(text);
+                }
+                // One file at a time, so that the queues are read in between.
+                if checkpoint && Instant::now() >= track.checkpoint {
+                    checkpoint = false;
+                    let begun = Instant::now();
+                    if let Err(err) = track.file.checkpoint() {
+                        let text = take.fail(track, &err);
+                        trouble.get_or_insert(text);
+                        continue;
+                    }
+                    let pause = CHECKPOINT.max(begun.elapsed() * CHECKPOINT_SHARE);
+                    track.checkpoint = Instant::now() + pause;
                 }
                 take.tracks.push(track);
             }

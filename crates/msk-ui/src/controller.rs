@@ -592,6 +592,9 @@ impl AppController {
                 .push(recording::Recording::listen(wav_updates, cx));
             controller
                 ._background_tasks
+                .push(recording::Recording::recover(cx));
+            controller
+                ._background_tasks
                 .push(spawn_maintenance_task(cx));
             if let Some(path) = initial_midi_path {
                 controller.load_smf_from_path(path, cx);

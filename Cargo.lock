@@ -2965,6 +2965,7 @@ dependencies = [
  "msk-midi",
  "msk-plugin",
  "rtrb",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

@@ -2,6 +2,7 @@
 use msk_audio::{
     AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, AudioError, MasterRecorder,
     PluginSlot, SlotArena, WavFormat, WavRequest, WavResult, WavUpdate, create_audio_engine,
+    recover_wav, unfinished_wavs,
 };
 use msk_midi::{load_smf_file, recording::RecordingWorker, stamp_raw_midi_message};
 use msk_plugin::{
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BLOCK: u64 = 256;
 
@@ -176,9 +177,9 @@ fn request(id: u64, dir: &Path, format: WavFormat) -> WavRequest {
 /// Stereo frames of a finished file, scaled to -1..1.
 fn read(path: &Path) -> Result<Vec<[f32; 2]>, Box<dyn std::error::Error>> {
     let bytes = std::fs::read(path)?;
-    let width = usize::from(bytes[34]) / 8;
-    let (header, data) = bytes.split_at(80);
-    assert_eq!(header[76..80], (data.len() as u32).to_le_bytes());
+    let width = usize::from(bytes[70]) / 8;
+    let (header, data) = bytes.split_at(116);
+    assert_eq!(header[112..116], (data.len() as u32).to_le_bytes());
     Ok(data
         .chunks_exact(width * 2)
         .map(|frame| {
@@ -498,6 +499,134 @@ fn parts_and_master_share_frames_whatever_their_latency_and_entrance() -> TestRe
     }
     assert_eq!(rig.handle.monitor_status().dropped_blocks, 0);
     Ok(())
+}
+
+const KILLED: &str = "MSK_WAV_KILLED_IN";
+const NOTE_BLOCKS: u64 = 10;
+
+/// Plays and records until the test below kills this process.
+fn record_until_killed(dir: &Path) -> TestResult {
+    let mut rig = Rig::new(None)?;
+    rig.render(BLOCK);
+    let start = rig.frame;
+    rig.begin(1, dir, WavFormat::Pcm24, start)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        rig.note(rig.frame)?;
+        rig.render(rig.frame + NOTE_BLOCKS * BLOCK);
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err("nobody killed the recording".into())
+}
+
+#[test]
+fn a_killed_process_leaves_a_valid_file_that_the_next_launch_completes() -> TestResult {
+    if let Some(dir) = std::env::var_os(KILLED) {
+        return record_until_killed(Path::new(&dir));
+    }
+    let dir = tempfile::tempdir()?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "a_killed_process_leaves_a_valid_file_that_the_next_launch_completes",
+        ])
+        .env(KILLED, dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let part = dir.path().join("rec_1.wav.part");
+    let promised = || -> Option<u32> {
+        let bytes = std::fs::read(&part).ok()?;
+        Some(u32::from_le_bytes(bytes.get(112..116)?.try_into().ok()?))
+    };
+    // Wait for a header written during the take, not at its start or end.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while promised().is_none_or(|bytes| bytes == 0) {
+        assert!(Instant::now() < deadline, "no checkpoint");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(unfinished_wavs(dir.path()), std::slice::from_ref(&part));
+    let still_recording = recover_wav(&part)?;
+    child.kill()?;
+    child.wait()?;
+    assert_eq!(still_recording, None);
+
+    // Every player can already open what the last checkpoint promised.
+    let promised = promised().ok_or("missing header")? as usize;
+    assert!(std::fs::metadata(&part)?.len() as usize >= 116 + promised);
+    let (path, length) = recover_wav(&part)?.ok_or("nothing recovered")?;
+    assert_eq!(path, dir.path().join("rec_1_0.recovered.wav"));
+    let audio = read(&path)?;
+    assert!(audio.len() * 6 >= promised);
+    assert!((length.as_secs_f64() - audio.len() as f64 / 48_000.).abs() < 1e-6);
+    let notes = impulses(&audio);
+    assert_eq!(notes.len(), audio.len().div_ceil(2_560));
+    for (i, (at, _)) in notes.into_iter().enumerate() {
+        assert_eq!(at, i * 2_560, "a missing or misplaced block");
+    }
+    assert!(unfinished_wavs(dir.path()).is_empty());
+    Ok(())
+}
+
+/// A real full volume, on a disk image of its own. Run with `--ignored`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "mounts a small disk image"]
+fn a_full_disk_keeps_a_playable_incomplete_file() -> TestResult {
+    fn hdiutil(args: &[&std::ffi::OsStr]) -> TestResult {
+        let output = std::process::Command::new("hdiutil").args(args).output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(String::from_utf8_lossy(&output.stderr).into())
+    }
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("small.dmg");
+    let disk = dir.path().join("disk");
+    let os = std::ffi::OsStr::new;
+    hdiutil(&[
+        os("create"),
+        os("-size"),
+        os("6m"),
+        os("-fs"),
+        os("HFS+"),
+        os("-volname"),
+        os("msk-full"),
+        image.as_os_str(),
+    ])?;
+    hdiutil(&[
+        os("attach"),
+        os("-nobrowse"),
+        os("-mountpoint"),
+        disk.as_os_str(),
+        image.as_os_str(),
+    ])?;
+    let record = || -> TestResult<WavResult> {
+        let mut rig = Rig::new(None)?;
+        rig.render(BLOCK);
+        rig.begin(1, &disk, WavFormat::Pcm24, BLOCK)?;
+        // 6 MB hold about 20 s. Stop is never pressed.
+        for _ in 0..60 {
+            rig.render(rig.frame + 48_000);
+            if let Ok((_, WavUpdate::Finished(result))) =
+                rig.updates.recv_timeout(Duration::from_millis(30))
+            {
+                return Ok(result);
+            }
+        }
+        Err("the disk never filled up".into())
+    };
+    let result = record().and_then(|result| {
+        let [(Some(path), reason)] = result.incomplete.as_slice() else {
+            return Err(format!("{result:?}").into());
+        };
+        println!("{reason} · {} bytes", std::fs::metadata(path)?.len());
+        assert!(path.ends_with("rec_1_0.incomplete.wav"));
+        assert!(read(path)?.len() > 48_000 * 5);
+        Ok(())
+    });
+    hdiutil(&[os("detach"), os("-force"), disk.as_os_str()])?;
+    result
 }
 
 /// Opens the default output without sounding a note. Run with `--ignored`.

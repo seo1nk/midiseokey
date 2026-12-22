@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         logs.push(rx);
         Box::new(Timed { inner, log })
     };
-    let vst3 = || Vst3Plugin::open(&desc, RATE, 512);
+    let vst3 = || Vst3Plugin::open(&desc, None, RATE, 512);
     let mut piano = BuiltInPianoProcessor::new();
     piano.prepare(f64::from(RATE), 512)?;
     let mut au = AudioUnitProcessor::open_uid("aumu:dls :appl")?;

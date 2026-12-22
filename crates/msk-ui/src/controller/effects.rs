@@ -1,9 +1,10 @@
 //! Effects behind the shared instrument and behind a part's own one. Every edit
 //! leaves the instrument and the other effects loaded.
-use super::instruments::Editor;
+use super::instruments::Source;
 use super::*;
+use crate::sound_file::{PluginId, SavedEffect};
 use msk_audio::{MAX_SLOTS, RackEdit, RoutingPlan};
-use msk_plugin::BuiltInReverbProcessor;
+use msk_plugin::{BuiltInReverbProcessor, PluginCategory, REVERB_PARAM_WET};
 
 const REVERB: u8 = 1;
 /// Slot of the latency test in Audio settings. It always runs last.
@@ -19,11 +20,13 @@ pub(crate) enum EffectChoice {
 
 pub(super) struct Effect {
     slot: u8,
-    name: String,
+    /// None for the built-in reverb.
+    pub(super) source: Option<Source>,
+    /// Name given by the player, to tell two of a kind apart.
+    label: Option<String>,
     on: bool,
     /// Wet level of a part's reverb. The shared one has its fader in Sound.
     mix: u8,
-    pub(super) editor: Option<Editor>,
 }
 
 /// What the Effects tab shows of one effect.
@@ -38,6 +41,8 @@ pub(crate) struct EffectInfo {
     pub skipped: bool,
     /// Whether its window is open, or None if it has none.
     pub editor: Option<bool>,
+    /// Why the saved plug-in is not running. The sound passes it unchanged.
+    pub problem: Option<String>,
 }
 
 /// Effects in the order in which the sound passes them.
@@ -62,8 +67,22 @@ impl Chain {
         self.0.is_empty()
     }
 
-    pub fn editors(&mut self) -> impl Iterator<Item = &mut Option<Editor>> {
-        self.0.iter_mut().map(|e| &mut e.editor)
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        self.0.iter().filter_map(|e| e.source.as_ref())
+    }
+
+    pub fn sources_mut(&mut self) -> impl Iterator<Item = &mut Source> {
+        self.0.iter_mut().filter_map(|e| e.source.as_mut())
+    }
+
+    pub fn save(&self, problems: &mut Vec<String>) -> Vec<SavedEffect> {
+        let save = |effect: &Effect| SavedEffect {
+            plugin: effect.source.as_ref().map(|s| s.save(problems)),
+            label: effect.label.clone(),
+            on: effect.on,
+            mix: effect.mix,
+        };
+        self.0.iter().map(save).collect()
     }
 
     pub fn find(&self, slot: u8) -> Option<&Effect> {
@@ -72,6 +91,11 @@ impl Chain {
 
     pub fn find_mut(&mut self, slot: u8) -> Option<&mut Effect> {
         self.0.iter_mut().find(|e| e.slot == slot)
+    }
+
+    /// Slot, reverb level and whether it is on, of each effect.
+    pub fn switches(&self) -> impl Iterator<Item = (u8, u8, bool)> {
+        self.0.iter().map(|e| (e.slot, e.mix, e.on))
     }
 
     fn free_slot(&self) -> Option<u8> {
@@ -101,34 +125,102 @@ impl Effect {
     fn reverb() -> Self {
         Self {
             slot: REVERB,
-            name: "Reverb".into(),
+            source: None,
+            label: None,
             on: true,
             mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
-            editor: None,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match (&self.label, &self.source) {
+            (Some(label), _) => label,
+            (None, Some(source)) => &source.id.name,
+            (None, None) => "Reverb",
         }
     }
 
     fn latency_samples(&self) -> u32 {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        return self.editor.as_ref().map_or(0, Editor::latency_samples);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        0
+        self.source.as_ref().map_or(0, Source::latency_samples)
     }
 }
 
+/// Effects of a saved rack, ready to be installed.
+pub(super) struct Built {
+    pub chain: Chain,
+    /// Opened processors by slot. The shared reverb is always installed already.
+    pub processors: Vec<(u8, Box<dyn RealtimeAudioProcessor>)>,
+    pub plan: RoutingPlan,
+}
+
 impl AppController {
-    pub(super) fn chain(&self, part: Option<&PartId>) -> Option<&Chain> {
-        match part {
-            Some(id) => self.part_sounds.get(id).map(|sound| &sound.effects),
-            None => Some(&self.shared_effects),
-        }
+    fn chain(&self, part: Option<&PartId>) -> Option<&Chain> {
+        self.rack(part).map(|rack| &rack.effects)
     }
 
-    pub(super) fn chain_mut(&mut self, part: Option<&PartId>) -> Option<&mut Chain> {
-        match part {
-            Some(id) => self.part_sounds.get_mut(id).map(|sound| &mut sound.effects),
-            None => Some(&mut self.shared_effects),
+    fn chain_mut(&mut self, part: Option<&PartId>) -> Option<&mut Chain> {
+        self.rack_mut(part).map(|rack| &mut rack.effects)
+    }
+
+    fn open_reverb(&self, mix: u8) -> Result<Box<dyn RealtimeAudioProcessor>, String> {
+        let mut reverb = Box::new(BuiltInReverbProcessor::new());
+        reverb
+            .prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
+            .map_err(|err| format!("Reverb prepare failed. {err}"))?;
+        reverb.set_parameter(REVERB_PARAM_WET, f64::from(mix) / 100.);
+        Ok(reverb)
+    }
+
+    /// Opens saved effects. Those that fail keep their place and settings.
+    pub(super) fn build_effects(
+        &self,
+        saved: &[SavedEffect],
+        shared: bool,
+    ) -> Result<Built, String> {
+        let mut chain = Chain::new();
+        let mut processors: Vec<(u8, Box<dyn RealtimeAudioProcessor>)> = Vec::new();
+        for effect in saved {
+            let (slot, source) = match &effect.plugin {
+                // A damaged file could name it twice.
+                None if chain.find(REVERB).is_some() => continue,
+                None => (REVERB, None),
+                Some(plugin) => {
+                    let slot = chain.free_slot().ok_or("The sound has too many effects.")?;
+                    let (processor, source) = self.open_saved(plugin, PluginCategory::Effect);
+                    processors.extend(processor.map(|p| (slot, p)));
+                    (slot, Some(source))
+                }
+            };
+            let mix = effect.mix.min(100);
+            if slot == REVERB && !shared {
+                processors.push((slot, self.open_reverb(mix)?));
+            }
+            chain.0.push(Effect {
+                slot,
+                source,
+                label: effect.label.clone(),
+                on: effect.on,
+                mix,
+            });
         }
+        if shared && chain.find(REVERB).is_none() {
+            chain.0.push(Effect {
+                on: false,
+                ..Effect::reverb()
+            });
+        }
+        Ok(Built {
+            plan: Chain::plan(chain.slots().into_iter())?,
+            chain,
+            processors,
+        })
+    }
+
+    /// Plug-in slots of the shared rack.
+    pub(super) fn shared_plugin_slots(&self) -> Vec<u8> {
+        let mut slots = self.shared.effects.slots();
+        slots.retain(|slot| *slot != REVERB);
+        slots
     }
 
     /// None if the part plays the shared instrument and its effects.
@@ -139,7 +231,7 @@ impl AppController {
             let shared_reverb = part.is_none() && effect.slot == REVERB;
             EffectInfo {
                 slot: effect.slot,
-                name: effect.name.clone(),
+                name: effect.name().to_owned(),
                 on: if shared_reverb {
                     self.reverb_enabled
                 } else {
@@ -152,20 +244,15 @@ impl AppController {
                 }),
                 skipped: self.live_bypass_high_pdc && effect.latency_samples() > 0,
                 latency_ms: effect.latency_samples() as f32 * 1_000. / rate,
-                editor: self.window_open(effect),
+                editor: effect.source.as_ref().and_then(Source::window_open),
+                problem: effect
+                    .source
+                    .as_ref()
+                    .and_then(Source::problem)
+                    .map(str::to_owned),
             }
         };
         Some(chain.0.iter().map(info).collect())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn window_open(&self, effect: &Effect) -> Option<bool> {
-        effect.editor.as_ref().map(Editor::is_open)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn window_open(&self, _: &Effect) -> Option<bool> {
-        None
     }
 
     /// Sends a change to the rack of the part, or to the shared one.
@@ -240,27 +327,25 @@ impl AppController {
         let mut slots = chain.slots();
         slots.insert(place, slot);
         let plan = Chain::plan(slots.into_iter())?;
-        let (processor, effect): (Box<dyn RealtimeAudioProcessor>, _) = match choice {
+        let (processor, effect) = match choice {
             EffectChoice::Reverb => {
-                let mut reverb = Box::new(BuiltInReverbProcessor::new());
-                reverb
-                    .prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
-                    .map_err(|err| format!("Reverb prepare failed. {err}"))?;
-                (reverb, Effect::reverb())
+                let effect = Effect::reverb();
+                (self.open_reverb(effect.mix)?, effect)
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             EffectChoice::Vst3(desc) => {
-                let (plugin, editor) = self.open_vst3(desc)?;
+                let id = PluginId::from(desc);
+                let (processor, plugin) = self.open_plugin(&id, None, PluginCategory::Effect)?;
+                let live = Ok(plugin);
                 let effect = Effect {
                     slot,
-                    name: desc.name.clone(),
-                    editor,
+                    source: Some(Source { id, live }),
                     ..Effect::reverb()
                 };
-                (Box::new(plugin), effect)
+                (processor, effect)
             }
         };
-        let name = effect.name.clone();
+        let name = effect.name().to_owned();
         self.edit_rack(
             part,
             RackEdit::insert(usize::from(slot), processor, Some(plan)),
@@ -303,7 +388,7 @@ impl AppController {
             .chain_mut(part)
             .ok_or("This part is no longer assigned.")?;
         chain.0.swap(from, to);
-        let names: Vec<_> = chain.0.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<_> = chain.0.iter().map(Effect::name).collect();
         Ok(names.join(" → "))
     }
 
@@ -343,7 +428,11 @@ impl AppController {
             .and_then(|chain| chain.find_mut(slot))
             .ok_or("This effect was removed.")?;
         effect.on = on;
-        Ok(format!("{} {}", effect.name, if on { "on" } else { "off" }))
+        Ok(format!(
+            "{} {}",
+            effect.name(),
+            if on { "on" } else { "off" }
+        ))
     }
 
     pub(crate) fn remove_effect(
@@ -373,7 +462,57 @@ impl AppController {
         let effect = at
             .map(|at| chain.0.remove(at))
             .ok_or("This effect was removed.")?;
-        Ok(format!("Removed {}", effect.name))
+        Ok(format!("Removed {}", effect.name()))
+    }
+
+    /// Names an effect. An empty name brings back the plug-in's own.
+    pub(crate) fn rename_effect(
+        &mut self,
+        part: Option<&PartId>,
+        slot: u8,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let name: String = name.trim().chars().take(40).collect();
+        if let Some(effect) = self.chain_mut(part).and_then(|c| c.find_mut(slot)) {
+            effect.label = None;
+            effect.label = Some(name).filter(|n| !n.is_empty() && n != effect.name());
+        }
+        cx.notify();
+    }
+
+    /// Installs a saved effect that opened after all.
+    pub(super) fn revive_effect(
+        &mut self,
+        part: Option<&PartId>,
+        slot: u8,
+    ) -> Result<String, String> {
+        self.effects_locked()?;
+        let chain = self.chain(part).ok_or("This effect was removed.")?;
+        let effect = chain.find(slot).ok_or("This effect was removed.")?;
+        let source = effect.source.as_ref().ok_or("Nothing to open.")?;
+        let on = effect.on;
+        let plan = Chain::plan(chain.slots().into_iter())?;
+        let (processor, source) =
+            self.open_saved(&source.save(&mut Vec::new()), PluginCategory::Effect);
+        let Some(processor) = processor else {
+            return Err(source.problem().unwrap_or_default().to_owned());
+        };
+        let insert = RackEdit::insert(usize::from(slot), processor, Some(plan));
+        self.edit_rack(part, insert)?;
+        if !on {
+            self.edit_rack(
+                part,
+                RackEdit::Bypass {
+                    slot_id: usize::from(slot),
+                    bypassed: true,
+                },
+            )?;
+        }
+        let chain = self.chain_mut(part).ok_or("This effect was removed.")?;
+        let effect = chain.find_mut(slot).ok_or("This effect was removed.")?;
+        effect.source = Some(source);
+        Ok(format!("{} is back", effect.name()))
     }
 
     /// Wet level of the built-in reverb, in percent.
@@ -390,7 +529,7 @@ impl AppController {
         }
         let edit = RackEdit::Parameter {
             slot_id: usize::from(REVERB),
-            param_id: msk_plugin::REVERB_PARAM_WET,
+            param_id: REVERB_PARAM_WET,
             value: f64::from(percent) / 100.,
         };
         match self.edit_rack(part, edit) {

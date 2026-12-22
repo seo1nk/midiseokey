@@ -7,18 +7,22 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::ffi::c_void;
 use vst3::{ComPtr, Steinberg::IPlugView};
 
-pub(super) struct EditorWindow {
+pub(crate) struct EditorWindow {
     window: Retained<NSWindow>,
     content: Retained<NSView>,
 }
 
 impl EditorWindow {
-    pub(super) fn new(
+    pub(crate) fn new(
         title: &str,
         width: i32,
         height: i32,
         _view: &ComPtr<IPlugView>,
     ) -> Result<Self, PluginError> {
+        Self::open(title, width, height)
+    }
+
+    pub(crate) fn open(title: &str, width: i32, height: i32) -> Result<Self, PluginError> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| PluginError::Vst3Host("open the editor on the main thread".into()))?;
         let size = NSSize::new(f64::from(width), f64::from(height));
@@ -46,30 +50,34 @@ impl EditorWindow {
         Ok(Self { window, content })
     }
 
-    pub(super) fn parent(&self) -> *mut c_void {
+    pub(crate) fn add(&self, view: &NSView) {
+        self.content.addSubview(view);
+    }
+
+    pub(crate) fn parent(&self) -> *mut c_void {
         Retained::as_ptr(&self.content).cast_mut().cast()
     }
 
-    pub(super) fn resize(&self, width: i32, height: i32) -> bool {
+    pub(crate) fn resize(&self, width: i32, height: i32) -> bool {
         // VST3 NSView sizes use logical points, including on Retina displays.
         self.window
             .setContentSize(NSSize::new(f64::from(width), f64::from(height)));
         true
     }
 
-    pub(super) fn show(&self) {
+    pub(crate) fn show(&self) {
         self.window.makeKeyAndOrderFront(None);
     }
 
-    pub(super) fn hide(&self) {
+    pub(crate) fn hide(&self) {
         self.window.orderOut(None);
     }
 
-    pub(super) fn is_visible(&self) -> bool {
+    pub(crate) fn is_visible(&self) -> bool {
         self.window.isVisible() || self.window.isMiniaturized()
     }
 
-    pub(super) fn focused(&self) -> bool {
+    pub(crate) fn focused(&self) -> bool {
         self.window.isKeyWindow()
     }
 }

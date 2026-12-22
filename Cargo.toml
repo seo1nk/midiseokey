@@ -26,6 +26,7 @@ msk-ui = { path = "crates/msk-ui" }
 
 anyhow = "1.0"
 async-channel = "2.5"
+base64 = "0.23"
 cpal = "0.16"
 dirs = "6"
 tempfile = "3.27"

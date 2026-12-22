@@ -65,6 +65,17 @@ impl ControlWindowView {
         );
         let count = effects.len();
         let reverb = effects.iter().any(|e| e.mix.is_some());
+        // The same plug-in missing twice is one problem.
+        let mut problems: Vec<(String, Vec<u8>)> = Vec::new();
+        for effect in &effects {
+            let Some(problem) = &effect.problem else {
+                continue;
+            };
+            match problems.iter_mut().find(|(known, _)| known == problem) {
+                Some((_, slots)) => slots.push(effect.slot),
+                None => problems.push((problem.clone(), vec![effect.slot])),
+            }
+        }
         for (index, effect) in effects.into_iter().enumerate() {
             chain = chain
                 .child(caption("→"))
@@ -75,6 +86,11 @@ impl ControlWindowView {
             .gap_2()
             .child(header)
             .child(chain)
+            .children(
+                problems
+                    .into_iter()
+                    .map(|(problem, slots)| self.problem_row(slots, &problem, cx)),
+            )
             .child(self.effect_picker(!reverb, cx))
     }
 
@@ -108,6 +124,29 @@ impl ControlWindowView {
                     .update(cx, |c, cx| c.move_effect(part.as_ref(), slot, later, cx))
             })
         };
+        let renaming = self.renaming.as_ref().filter(|r| r.slot == slot);
+        let name = if let Some(renaming) = renaming {
+            div().id("name").w(px(150.)).child(renaming.field.clone())
+        } else {
+            let current = effect.name.clone();
+            div()
+                .id(format!("name-{slot}"))
+                .max_w(px(150.))
+                .truncate()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if effect.on && effect.problem.is_none() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                }))
+                .cursor_pointer()
+                .tooltip(hint("Rename"))
+                .child(effect.name)
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.start_effect_name(slot, current.clone(), window, cx)
+                }))
+        };
         let mut card = row()
             .flex_none()
             .gap_1()
@@ -118,15 +157,7 @@ impl ControlWindowView {
             .bg(rgb(BG_BAR))
             .border_1()
             .border_color(rgb(BORDER_SUBTLE))
-            .child(
-                div()
-                    .max_w(px(150.))
-                    .truncate()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if effect.on { TEXT_PRIMARY } else { TEXT_MUTED }))
-                    .child(effect.name),
-            );
+            .child(name);
         if effect.latency_ms > 0. {
             let warn = effect.on && (effect.skipped || effect.latency_ms > 10.);
             let delay = if effect.skipped {
@@ -163,7 +194,6 @@ impl ControlWindowView {
                     .update(cx, |c, cx| c.toggle_effect(toggle_part.as_ref(), slot, cx))
             })),
         );
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(open) = effect.editor {
             let part = part.clone();
             card = card.child(

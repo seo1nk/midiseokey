@@ -11,9 +11,9 @@ v1.2 · 2026-12-21 · Rust 2024 / gpui · macOS / Windows
 | 境界 | 現在 | 移行先 |
 |---|---|---|
 | 入力と録音 | 複数の独立した鍵盤・外部ペダルとPC鍵盤、Part別のFormat 0/1保存とWAL復旧、MasterのWAV録音 | 音源を共有するPartの個別WAV |
-| 音声 | 共通の`SlotArena`とPart別の内蔵・VST3・AU音源を併用し、それぞれにVST3エフェクトを直列に追加可能。Monitorでは実際の音源か内蔵ピアノを選択可能。Masterで各経路の遅延をそろえ、別デバイスへ送出 | Master全体のFX、音源とエフェクトの設定の保存 |
+| 音声 | 共通の`SlotArena`とPart別の内蔵・VST3・AU音源を併用し、それぞれにVST3エフェクトを直列に追加可能。Monitorでは実際の音源か内蔵ピアノを選択可能。Masterで各経路の遅延をそろえ、別デバイスへ送出 | Master全体のFX |
 | 表示 | 共通の演奏履歴をControlはMonitor、ViewOnlyはMasterの時刻で投影。Part別の色・記号 | 動画出力の固定時刻 |
-| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音 | MIDIからのWAVバウンス、音声付き動画出力 |
+| ファイル | SMF読込・録音、直近2分保存、WAL復旧、MasterのWAV同時録音、曲ごとの音源・エフェクト設定の保存 | MIDIからのWAVバウンス、音声付き動画出力 |
 
 ### 1.1 処理を分ける原則
 
@@ -86,7 +86,7 @@ flowchart TD
 
 ## 3. 技術スタック・主要クレート選定
 
-表には将来の選定候補も含む。特にWindowsのドライバ、AUエディタ、WAV・動画出力は検証または実装が残っている。
+表には将来の選定候補も含む。特にWindowsのドライバ、動画出力は検証または実装が残っている。
 
 | 領域 | 採用クレート / OS API | 選定理由・役割 |
 | :--- | :--- | :--- |
@@ -133,7 +133,7 @@ flowchart TD
 
 ### Partごとの音源と遅延補正（OUT-04・FX-01）
 
-- **割り当て**　[Parts画面](../crates/msk-ui/src/control_view/mixer.rs)で、複数のライブPartがあるときに音源を選ぶ。選択は起動中だけPart IDで保持する。Partごとに独立した `SlotArena` を制御スレッドで準備し、完成したものだけをコマンドキューで渡す。共通の音源とFXには残りのPart、PC鍵盤、SMFだけを渡す。外した音源の破棄も音声コールバックの外で行う。
+- **割り当て**　[Parts画面](../crates/msk-ui/src/control_view/mixer.rs)で、複数のライブPartがあるときに音源を選ぶ。選択はPart IDで保持し、[音の設定ファイル](#sec-10-sound)に保存できる。Partごとに独立した `SlotArena` を制御スレッドで準備し、完成したものだけをコマンドキューで渡す。共通の音源とFXには残りのPart、PC鍵盤、SMFだけを渡す。外した音源の破棄も音声コールバックの外で行う。
 - **再ロードの回避**　[Part別の音源](../crates/msk-audio/src/monitor/parts.rs)は共通ラックと一緒に1つのまとまりとして移動する。DirectとLow latencyの切り替え、Partの並べ替え、別Partの変更では同じ実体を使い続ける。割り当て時は、共通音源で押したままの鍵とペダルを解放する。
 - **Direct**　音声コールバックが全音源を順に処理する。奏者には各音源の出力を補正なしで加算して返し、Masterと録音だけ最も遅い経路にそろえる。手元の表示は最も速い経路に合わせる。音源を別スレッドに分けると完了待ちが必要になるため、並列化しない。
 - **Low latency**　[Masterワーカー](../crates/msk-audio/src/monitor.rs)が全音源を所有する。Part別の音源は最大4本の[補助スレッド](../crates/msk-audio/src/monitor/crew.rs)で同時に処理し、完了を待って固定の順で加算する。奏者の内蔵ピアノはこの処理を待たない。
@@ -152,7 +152,7 @@ flowchart TD
 - **入り切り**　遅延0のエフェクトは256フレームで原音と混ぜながら切り替え、クリック音を防ぐ。遅延があるものは原音と混ぜると音が濁るため、すぐに切り替える。
 - **遅延**　Pro-Q 4は、処理モードで遅延が変わっても `restartComponent` で通知しない。このため1秒ごとに全エフェクトの `getLatencySamples()` を読み直し、変化を補正に反映する。
 - **WAV録音中**　追加、削除、並べ替えと、遅延があるエフェクトのバイパスを拒否する。途中で遅延が変わると、残りの音の位置がずれるため。
-- **制約**　メインの入出力がステレオのVST3だけを読み込む。処理に失敗したブロックは原音を通す。サイドチェーン入力には無音を渡す。サンプルレートを変えると追加したエフェクトを外し、画面で知らせる。
+- **制約**　メインの入出力がステレオのVST3だけを読み込む。処理に失敗したブロックは原音を通す。サイドチェーン入力には無音を渡す。サンプルレートを変えるときは全プラグインの設定を写し取り、新しいレートで開き直す。
 
 ### 出力を分ける場合の処理経路（計画）
 
@@ -355,7 +355,7 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 
 ## 6. プラグインチェーンホスト設計（VST3 & AudioUnit & 検疫スキャナ）
 
-現行のVST3選択画面は音源の差し替えと対応エディタを扱う。Part別のVST3・AUインスタンスは[Partの音源](#sec-4-parts)として実装済み。VST3エフェクトの直列挿入は[エフェクトの列](#sec-4-effects)として実装済み。AUエフェクト、AUエディタやセッション復元には未実装項目がある。以下は目標仕様を含む。
+現行のVST3選択画面は音源の差し替えと対応エディタを扱う。Part別のVST3・AUインスタンスは[Partの音源](#sec-4-parts)として実装済み。VST3エフェクトの直列挿入は[エフェクトの列](#sec-4-effects)として実装済み。設定の保存と復元は[音の設定ファイル](#sec-10-sound)、VST3とAUの純正画面は[`PluginHandle`](../crates/msk-plugin/src/handle.rs)で共通に扱う。AUエフェクトの選択画面とAUv3専用の画面は未実装。以下は目標仕様を含む。
 
 ### 6.1 別プロセス検疫プラグインスキャナ（Out-of-Process Quarantine Scanner）
 メインプロセスの起動 `< 0.5秒` と耐クラッシュ性を守るため、プラグインディレクトリの走査は以下の2段階で行う：
@@ -383,10 +383,10 @@ t_emit[d] = t_in + max(0, L[d] - presentation_lead[d] + visual_offset[d])
 
 ### 6.4 AudioUnit v2 ホストと 3系統 GUI フォールバック（macOS）
 - **サンプル精度レンダリング**: `MusicDeviceMIDIEvent(au, status, d1, d2, sample_offset)` でブロック内オフセット指定送信後に `AudioUnitRender` を実行。AU スロット設定で「`CC88` 高分解能 Prefix 送出 ON/OFF（非対応 AU プラグイン誤動作防止用の標準 ON / 個別 OFF トグル）」を提供する。
-- **AU 純正 GUI の 3段階解決**:
+- **AU 純正 GUI の 3段階解決**（2と、3に当たるシステム標準の画面を[実装済み](../crates/msk-plugin/src/au_editor.rs)。1は未実装）:
   1. `AUAudioUnit` ブリッジ経由の `requestViewController`（モダン AUv3 互換ビュー）
   2. `kAudioUnitProperty_CocoaUI` からバンドルをロードし `AUCocoaUIBase` (`uiViewForAudioUnit:withSize:`) で `NSView` を生成するレガシー Cocoa 経路（**Ivory II American Concert D** で必須）
-  3. カスタム GUI 非搭載 AU 向けに、パラメータ一覧を `gpui` スライダーとして自動生成する Generic Parameter View フォールバック
+  3. カスタム GUI 非搭載 AU 向けに、macOSの `AUGenericView` でパラメータ一覧を表示するフォールバック
 
 ### 6.5 プラグイン純正 GUI ウィンドウと `gpui` の共存防護
 - **ショートカットキー横取り防止（Focus Guard）**: `NativePluginWindowManager` が開いているいずれかのプラグイン `NSWindow` / `HWND` が OS のフォーカス（`NSApp.keyWindow` / `GetForegroundWindow`）を持っている間は、`gpui` 側のグローバル／アプリキーバインド（`Space` 再生停止等）を無効化し、プラグイン内のプリセット名入力や数値入力を一切妨害しない。
@@ -569,7 +569,41 @@ OSの設定ディレクトリ内の `midiseokey` に、音声出力を `audio-ou
 
 [ライブ入力の設定](../crates/msk-ui/src/input_preferences.rs)は `version = 1` と `layout` を持つJSON。割り当ての適用成功時とミキサー変更時に、容量1のキューに最新状態を入れる。書き込みはバックグラウンドでまとめ、検証してから同じディレクトリの一時ファイルを同期して置換する。終了時に最後の書き込みを待つ。起動時に破損や未対応版を検出した場合は上書きを止め、警告を表示してその回の手動設定を受け付ける。
 
-以下はセッション保存の設計例で、現行アプリが読み込む設定ファイルではない。機器固有の設定と、曲に紐づくPart・トラック対応、音源・FX状態、色・記号を分ける。セッションがないMIDIも既定値で開けるようにする。機器やプラグインが見つからない場合は元の設定を保持し、代替音源を選べるようにする。
+<a id="sec-10-sound"></a>
+
+### 10.1 音の設定ファイル（FX-03）
+
+[音の設定](../crates/msk-ui/src/sound_file.rs)は、共通の音源と全エフェクト、専用音源を持つ全Part、ピアノの音量、タッチを1つのJSONにまとめる。`song.mid`の音は隣の`song.midiseokey`に置く。曲がなければ保存先を尋ねる。
+
+```json
+{
+  "version": 1,
+  "piano_volume": 48,
+  "touch": "Linear",
+  "shared": {
+    "effects": [
+      { "plugin": { "format": "Vst3", "uid": "vst3:…", "name": "Pro-Q 4", "vendor": "FabFilter",
+                    "state": { "component": "<base64>", "controller": "<base64>" } },
+        "label": "低音を抑える", "on": true, "mix": 0 },
+      { "on": true, "mix": 22 }
+    ]
+  },
+  "parts": [{ "id": "…", "name": "Synth", "instrument": { "…": "…" }, "effects": [] }]
+}
+```
+
+`instrument`がなければ内蔵ピアノ、`plugin`がなければ内蔵リバーブを表す。
+
+- **プラグインの状態**　VST3はコンポーネントとコントローラーの状態を別々に保存する。AUは`kAudioUnitProperty_ClassInfo`をバイナリplistにし、`component`に入れる。[状態の型](../crates/msk-plugin/src/state.rs)は中身を解釈しない。取得と復元はUIスレッドで行い、復元したプラグインは準備が終わってから音声側へ渡す。
+- **見つからないプラグイン**　[制御側](../crates/msk-ui/src/controller/instruments.rs)が識別子と状態を読み込んだまま保持し、次の保存でも同じ内容を書く。音源は内蔵ピアノで代替し、エフェクトは素通しにする。Retryで再スキャンし、同じスロットに戻す。
+- **読み込みの時機**　[曲を開いたとき](../crates/msk-ui/src/controller/sounds.rs)、プラグインや専用音源を使っていなければ自動で適用する。使用中なら確認を求める。WAVの録音中、Low latency、Monitorの切り替え中は読み込まない。
+- **前回の音**　プラグインを使って終了すると、OSの設定ディレクトリの`midiseokey/last-sound.midiseokey`に残す。次回は画面で提案するだけで、自動では読み込まない。起動の遅れと、不良プラグインによるクラッシュの繰り返しを避けるため。
+- **Partの照合**　Part ID、同じ名前の順に対応先を探す。対応先がないPartの設定は、次の保存でも残す。
+- **書き込み**　同じディレクトリの一時ファイルを同期してから置換する。状態を取得できないプラグインが1つでもあれば保存を中止し、元のファイルを残す。新しい版のファイルは読み込まず、その旨を表示する。
+
+### 10.2 セッション全体の設計例
+
+以下は計画中の設計例で、現行アプリが読み込む設定ファイルではない。機器固有の設定と、曲に紐づくPart・トラック対応、色・記号を分ける。音源とエフェクトの状態は10.1で扱う。セッションがないMIDIも既定値で開けるようにする。
 
 ```toml
 schema_version = 2
@@ -605,7 +639,6 @@ gain_db = 0.0
 pan = 0.0
 mute = false
 solo = false
-chain_id = "piano-chain"
 
 [[parts]]
 id = "strings-b"
@@ -618,7 +651,6 @@ color = "#38BDF8"
 marker = "Square"
 record_midi = true
 record_wav = true
-chain_id = "strings-chain"
 
 [curves]
 link_visual_to_audio = false
@@ -648,28 +680,6 @@ include_chord_hud = false          # 書き出し映像への音名・コード�
 pre_roll_sec = 0.5
 max_post_roll_sec = 15.0
 monitor_audio_during_export = true
-
-[[chains.piano-chain.slots]]
-role = "Instrument"
-format = "AU"                      # "VST3" | "AU"
-identifier = "aumu:Ivry:SynG"      # Ivory American Concert D
-state_file = "states/slot_0_ivory.bin"
-send_au_cc88 = true
-bypassed = false
-
-[[chains.piano-chain.slots]]
-role = "Effect"
-format = "VST3"
-identifier = "56535456565676616C68616C6C617676"
-state_file = "states/slot_1_reverb.vstpreset"
-bypassed = false
-
-[[chains.strings-chain.slots]]
-role = "Instrument"
-format = "VST3"
-identifier = "00000000000000000000000000000001"  # 例示用のID
-state_file = "states/strings.vstpreset"
-bypassed = false
 ```
 
 ---

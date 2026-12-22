@@ -30,6 +30,7 @@ use msk_audio::{
 mod appearance;
 mod broadcast;
 mod effects;
+mod sounds;
 mod input_session;
 mod inputs;
 mod instruments;
@@ -40,6 +41,7 @@ use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
 pub(crate) use effects::{EffectChoice, EffectInfo};
 pub(crate) use instruments::InstrumentChoice;
+pub(crate) use sounds::SaveTarget;
 use inputs::LiveInput;
 use msk_core::part::PartId;
 use msk_core::routing::InputLayout;
@@ -403,7 +405,7 @@ pub struct AppController {
     // Hardware MIDI & PC keyboard test input
     pub(crate) input_layout: InputLayout,
     /// Parts with an instrument of their own. The rest share the selected one.
-    part_sounds: std::collections::HashMap<PartId, instruments::PartSound>,
+    part_sounds: std::collections::HashMap<PartId, instruments::Rack>,
     live_styles: Vec<Appearance>,
     input_writer: Option<InputWriter>,
     pub(crate) input_warning: Option<String>,
@@ -449,10 +451,10 @@ pub struct AppController {
     available_au_instruments: Arc<[PluginDescriptor]>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_catalog: Vst3Catalog,
-    shared_editor: Option<instruments::Editor>,
-    shared_effects: effects::Chain,
+    /// What everything without an instrument of its own plays through.
+    shared: instruments::Rack,
+    sounds: sounds::Sounds,
     strain: instruments::Strain,
-    selected_instrument: InstrumentSelection,
     piano_volume: u8,
     monitor_volume: Option<u8>,
     reverb_mix: u8,
@@ -553,10 +555,9 @@ impl AppController {
             available_au_instruments: Arc::from([]),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_catalog: Vst3Catalog::default(),
-            shared_editor: None,
-            shared_effects: effects::Chain::shared(),
+            shared: instruments::Rack::shared(),
+            sounds: Default::default(),
             strain: Default::default(),
-            selected_instrument: InstrumentSelection::BuiltInPiano,
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
             reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
@@ -599,10 +600,11 @@ impl AppController {
             controller
                 ._background_tasks
                 .push(spawn_maintenance_task(cx));
+            controller.restore_inputs(cx);
+            controller.offer_last_sound();
             if let Some(path) = initial_midi_path {
                 controller.load_smf_from_path(path, cx);
             }
-            controller.restore_inputs(cx);
             cx.notify();
             controller
         });
@@ -611,9 +613,10 @@ impl AppController {
         // completion asynchronously; the main thread never joins the disk worker.
         let owner = entity.clone();
         cx.on_app_quit(move |cx| {
-            let (done, wav, collector, settings) = owner.update(cx, |controller, cx| {
+            let (done, wav, collector, settings, sound) = owner.update(cx, |controller, cx| {
                 controller.inputs.clear();
                 controller.release_pc_keys(cx);
+                controller.keep_last_sound();
                 controller.close_editors();
                 let wav = controller.recording.close().map(|writer| {
                     cx.background_spawn(async move {
@@ -631,7 +634,14 @@ impl AppController {
                     controller.status_message = err.to_string();
                 }
                 let settings = controller.input_writer.take().map(InputWriter::finish);
-                (controller.recorder.completion(), wav, collector, settings)
+                let sound = controller.sounds.writing.take();
+                (
+                    controller.recorder.completion(),
+                    wav,
+                    collector,
+                    settings,
+                    sound,
+                )
             });
             async move {
                 if let Some(writer) = wav {
@@ -644,6 +654,9 @@ impl AppController {
                 msk_plugin::service_vst3_instances();
                 let _ = done.recv().await;
                 if let Some(writer) = settings {
+                    writer.await;
+                }
+                if let Some(writer) = sound {
                     writer.await;
                 }
             }
@@ -778,12 +791,19 @@ impl AppController {
 
     /// Refreshes transport telemetry while the visual clock is asleep.
     pub fn run_maintenance(&mut self) {
+        let mut changed = false;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if msk_plugin::service_vst3_instances()
+        {
+            changed |= msk_plugin::service_vst3_instances();
+        }
+        for source in self.racks().flat_map(instruments::Rack::sources) {
+            changed |= source.refresh_latency();
+        }
+        if changed
             && let Some((handle, _)) = &mut self.audio
             && let Err(err) = handle.send_command(msk_audio::AudioCommand::RefreshLatencies)
         {
-            self.status_message = format!("Could not refresh VST3 latency. {err}");
+            self.status_message = format!("Could not refresh the plug-in latency. {err}");
         }
         if !self.timeline_running {
             self.cached_telemetry = self.telemetry();
@@ -874,6 +894,7 @@ impl AppController {
         match self.load_demo_song_internal() {
             Ok(()) => {
                 self.status_message = String::from("Demo song loaded");
+                self.follow_song(None, false, cx);
             }
             Err(err) => {
                 self.status_message = format!("Demo load error: {err}");
@@ -923,15 +944,26 @@ impl AppController {
             .to_string_lossy()
             .into_owned();
         self.smf_open_error = None;
-        let load = cx.background_spawn(async move { IndexedSong::open(&path) });
+        let file = path.clone();
+        let load = cx.background_spawn(async move {
+            let song = IndexedSong::open(&file)?;
+            Ok::<_, UiError>((song, crate::sound_file::beside(&file).is_file()))
+        });
         // Dropping the previous GPUI task cancels its continuation, even if the
         // underlying disk read has already started. Only the latest choice installs.
         self.smf_load = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |controller, cx| {
                 controller.smf_load = None;
-                match result.and_then(|song| controller.install_loaded_smf(song, label.clone())) {
-                    Ok(()) => controller.status_message = format!("Loaded MIDI · {label}"),
+                let installed = result.and_then(|(song, sound)| {
+                    controller.install_loaded_smf(song, label.clone())?;
+                    Ok(sound)
+                });
+                match installed {
+                    Ok(sound) => {
+                        controller.status_message = format!("Loaded MIDI · {label}");
+                        controller.follow_song(Some(path), sound, cx);
+                    }
                     Err(err) => {
                         let mut message = format!("Cannot open {label} — {err}");
                         // Only a failed launch without any song needs a fallback.
@@ -1289,7 +1321,7 @@ impl AppController {
             }
             return;
         }
-        let Some(command) = level.command(&self.selected_instrument, percent) else {
+        let Some(command) = level.command(&self.shared.selection, percent) else {
             return;
         };
         if self.send_audio(cx, |handle| handle.send_command(command)) {
@@ -1323,6 +1355,8 @@ impl AppController {
             .into());
         }
         let changed_rate = self.sample_rate != settings.sample_rate;
+        // Plug-ins are opened again at the new rate, with their current settings.
+        let sound = changed_rate.then(|| self.capture_sound());
         let mut warning = None;
         if let Some((handle, stream)) = &mut self.audio {
             stream.switch_output(settings, self.clock, |arena| {
@@ -1367,19 +1401,24 @@ impl AppController {
             }
         }
         if changed_rate {
-            self.shared_editor = None;
-            let chain = effects::Chain::shared();
-            let lost = std::mem::replace(&mut self.shared_effects, chain).has_plugins();
-            self.selected_instrument = InstrumentSelection::BuiltInPiano;
-            if self.restore_part_sounds() | lost {
-                warning = Some("Output active. Add effects and part plug-ins again.".into());
-            }
+            // The engine dropped every rack prepared for the previous rate.
+            self.shared = instruments::Rack::shared();
+            self.part_sounds.clear();
             self.requested_playing = Some(false);
             self.timeline.clear();
         }
+        self.sample_rate = settings.sample_rate;
+        if let Some((setup, mut problems)) = sound {
+            match self.apply_sound(&setup) {
+                Ok(more) => problems.extend(more),
+                Err(problem) => problems.push(problem),
+            }
+            if !problems.is_empty() {
+                warning = Some(format!("Output active. {}", problems.join(". ")));
+            }
+        }
         self.audio_warning = warning;
         self.audio_device_name.clone_from(&settings.device_name);
-        self.sample_rate = settings.sample_rate;
         self.cached_telemetry = self.telemetry();
         self.refresh_app_nap_guard();
         self.status_message = format!(
@@ -1917,7 +1956,7 @@ impl AppController {
     /// Returns the active Slot 0 instrument selection.
     #[must_use]
     pub const fn selected_instrument(&self) -> &InstrumentSelection {
-        &self.selected_instrument
+        &self.shared.selection
     }
 
     /// Returns whether Built-in Reverb (Slot 1) is enabled.

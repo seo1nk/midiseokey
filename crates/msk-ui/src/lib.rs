@@ -18,6 +18,7 @@ pub mod error;
 mod input_preferences;
 mod recording_preferences;
 pub mod macos_window;
+mod sound_file;
 pub mod view_only;
 pub mod visualizer;
 #[cfg(any(target_os = "macos", target_os = "windows"))]

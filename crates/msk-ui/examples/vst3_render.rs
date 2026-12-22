@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let mut silent = false;
     for live in [true, false] {
-        let instrument = Vst3Plugin::open(&desc, 48_000, 512)?;
+        let instrument = Vst3Plugin::open(&desc, None, 48_000, 512)?;
         println!(
             "Opened {} · {} samples latency",
             instrument.name(),

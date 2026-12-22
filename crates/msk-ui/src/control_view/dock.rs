@@ -25,6 +25,7 @@ impl ControlWindowView {
         self.dragging = None;
         self.part_drag = None;
         self.part_style = None;
+        self.renaming = None;
         self.tab = tab;
         cx.notify();
     }
@@ -136,7 +137,7 @@ impl ControlWindowView {
             dock.child(
                 div()
                     .id("dock-body")
-                    .max_h(px(164.))
+                    .max_h(px(200.))
                     .overflow_y_scroll()
                     .child(row().min_h(px(108.)).px_6().py_3().child(body)),
             )
@@ -315,6 +316,7 @@ impl ControlWindowView {
             Some(InstrumentSelection::BuiltInPiano) | None => None,
             Some(plugin) => Some(plugin.display_name()),
         };
+        let problem = ctrl.instrument_problem_text(part);
         let panel = column().w_full().gap_2().child(
             row()
                 .gap_3()
@@ -361,6 +363,7 @@ impl ControlWindowView {
                     d.child(div().min_w_0().truncate().child(title))
                 }),
         );
+        let panel = panel.children(problem.map(|p| self.problem_row(vec![0], p, cx)));
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let panel = panel.child(self.render_vst3_picker(cx));
         #[cfg(target_os = "macos")]

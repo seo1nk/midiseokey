@@ -2,13 +2,13 @@
 
 **Ultra-lightweight, studio-grade MIDI player, recorder, plugin host, and OBS piano visualizer built in Rust + `gpui` 0.3.**
 
-This work-in-progress app plays and records MIDI with a built-in piano, VST3 instruments on macOS and Windows, and AudioUnit instruments on macOS. It also includes a SoundFont processor. VST3 instruments can open their own editors. AudioUnit editors and session recall are still in development.
+This work-in-progress app plays and records MIDI with a built-in piano, VST3 instruments on macOS and Windows, and AudioUnit instruments on macOS. It also includes a SoundFont processor. Plug-ins open their own editors, and [a sound file](#save-and-reopen-your-sound) brings back every instrument, effect and setting with your song.
 
 ---
 
 [Product requirements](docs/prd.md) · [Architecture](docs/architecture.md) · [Implementation checklist](docs/implementation.md)
 
-Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. Send [Master audio to OBS](#send-master-audio-to-obs) through a separate output device. WAV recording and video export are planned.
+Connect independent keyboards and a separate USB pedal in **MIDI input → Set up inputs…**. Keyboards can both send on channel 1. Recordings keep [named parts on separate MIDI tracks](#record-named-midi-tracks). With a VST3 instrument you can [monitor the built-in piano](#monitor-the-built-in-piano) while rendering a separate internal Master. Send [Master audio to OBS](#send-master-audio-to-obs) through a separate output device. Video export is planned.
 
 ## Key Features
 
@@ -71,7 +71,7 @@ cargo run --release -- path/to/performance.mid
 
 The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexander Holm’s Salamander Grand Piano v3. The player selects a soft, medium or strong recording and uses continuous velocity for level and brightness. It supports 64 voices, a continuous damper pedal (CC64), sostenuto (CC66) and soft pedal (CC67). Playback works offline.
 
-The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
+The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. Use **Save** under **Sound file** to [keep them](#save-and-reopen-your-sound).
 
 - In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
 - In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response. **Song offset** shifts file playback in both windows.
@@ -161,8 +161,8 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
 - The top panel shows the active output. **Estimated output** adds the measured buffer, driver latency and active instrument and effect delays. It shows **Unknown** until the first callback or if driver latency is unavailable. A bypassed FX delay is listed separately and excluded from the estimate.
 - **Late callbacks** counts blocks that took longer to render than the duration of their audio. **Dropped MIDI events** counts losses on the audio path. Check the change in these session counters while playing. See the [measurement procedure](docs/latency-measurement.md) for timing from MIDI input to analog output.
-- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Parts with their own plug-in need it chosen again, and added effects need to be added again. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
-- The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
+- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and reopens every plug-in with its current settings, which can take a while for large sample libraries. With plug-ins loaded, the button reads **Apply & reopen plug-ins**.
+- The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Instruments and effects are kept in [sound files](#save-and-reopen-your-sound) instead.
 
 ### Open a MIDI file while the app is running
 
@@ -213,13 +213,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### Optional instruments
 
-Open **Sound → Change instrument** to switch sounds. On macOS, choose **Scan Audio Units** to list installed Audio Unit instruments. No scan is needed for the built-in piano.
+Open **Sound → Change instrument** to switch sounds. On macOS, choose **Scan Audio Units** to list installed Audio Unit instruments. **Open Editor** shows an Audio Unit’s own window, or a plain list of its controls if it has none. No scan is needed for the built-in piano.
 
 #### Play a VST3 instrument
 
 1. Open **Sound → Change instrument** and choose **Scan VST3**. The app checks standard installation folders in the background and runs new or changed plug-ins in a separate scanner process. **Retry failed VST3** repeats failed scans after you resolve authorization or installation issues.
 2. Click a **VST3** instrument name to load its default sound into slot 0. Use **Next VST3** to browse additional instruments. Use only trusted plug-ins, since the selected instrument runs inside the app.
-3. Choose **Open Editor** to browse presets and adjust the instrument in its own window. If the plug-in starts with an empty rack, load a sound there first. Use **Close Editor** or close the native window to keep playing with the same settings. Switching instruments or quitting discards the current instance.
+3. Choose **Open Editor** to browse presets and adjust the instrument in its own window. If the plug-in starts with an empty rack, load a sound there first. Use **Close Editor** or close the native window to keep playing with the same settings. Switching instruments discards the current one, so [save the sound](#save-and-reopen-your-sound) first if you want it back.
 4. Return focus to the control window for computer keyboard shortcuts. Play a MIDI keyboard, use the computer keys, or press **Space** to play the current song. Choose **Built-in Grand Piano** to switch back. The FX chain stays in place.
 
 The host uses 32-bit floating-point audio, routes the first main output to stereo, and sends sample-offset notes and mapped MIDI controllers. The scanner’s editor check is advisory. Some editors only become available after the instrument is running. The picker currently supports one audio class per bundle. VST3 effects are added in [Effects](#add-vst3-effects).
@@ -250,7 +250,7 @@ For example, play a VST3 electric piano on one keyboard and an Audio Unit synth 
 
 The part keeps its effects when you change its instrument. **Same as Sound** removes them.
 
-Changing one part, reordering parts or switching the monitor does not reload the other instruments. You can change a part’s instrument in either mode, but not while recording WAV. Switch between phrases, because held notes may be cut off. The choices last for this session. Each plug-in loads a separate copy, so large sample libraries use more memory.
+Changing one part, reordering parts or switching the monitor does not reload the other instruments. You can change a part’s instrument in either mode, but not while recording WAV. Switch between phrases, because held notes may be cut off. [Save the sound](#save-and-reopen-your-sound) to keep the choices. Each plug-in loads a separate copy, so large sample libraries use more memory.
 
 In **Direct** you hear each part as soon as its instrument answers, and only Master waits for the slowest one. Computer keys and song playback stay on the shared instrument even when their channels match a live part. A part with its own instrument bypasses the shared effects, including reverb. It has [effects of its own](#add-vst3-effects).
 
@@ -263,8 +263,9 @@ Put an equalizer or another effect between an instrument and its reverb.
 1. For the shared instrument, open **Sound → Effects**. For a part with its own instrument, open **Parts**, click the button under **Instrument** and choose **Effects**.
 2. Choose **Scan VST3** if the list is empty, then click an effect under **Add**. It goes before a closing reverb. A part can also add the built-in **Reverb**.
 3. Choose **Edit** to open the effect’s own window. **On** and **Off** compare the sound with and without it. **‹** and **›** change the order, and **×** removes it.
+4. Click an effect’s name to rename it, for example to tell two equalizers apart. Press **Enter** to keep the name or **Esc** to cancel. An empty name restores the original.
 
-The instrument and the other effects stay loaded through all of these changes. Each instrument can have up to 13 plug-in effects. They need a stereo input and output, and last for this session.
+The instrument and the other effects stay loaded through all of these changes. Each instrument can have up to 13 plug-in effects. They need a stereo input and output.
 
 You hear the effects in **Direct**. In **Low latency** you hear Grand Piano without them. Master and WAV files have them in both modes. An effect that delays the sound shows the delay in milliseconds. In **Direct** you hear that delay too, so look for a low-latency or zero-latency setting in the effect. Moving, adding or removing effects is not possible while recording WAV, nor is switching one that adds delay.
 
@@ -272,6 +273,29 @@ To check a trusted effect without sending sound to speakers, run the following c
 
 ```bash
 cargo run --release -p msk-ui --example vst3_effect -- "/path/to/Effect.vst3"
+```
+
+#### Save and reopen your sound
+
+A sound file keeps the instruments, effects, their order and names, and the settings inside each plug-in. It also keeps the piano volume, reverb and touch response.
+
+1. Open **Sound** and click **Save** beside **Sound file**. With a MIDI file open, the sound is saved next to it under the same name, such as `song.midiseokey` for `song.mid`. Otherwise the app asks where to save.
+2. Later saves update the same file. **Save as…** makes another one.
+3. Click **Open…** or drop a `.midiseokey` file onto the control window to load it. Loading replaces the current sound.
+
+Opening a MIDI file also loads the sound saved beside it. If you are already using plug-ins or a part has its own instrument, the app keeps them and asks. Choose **Load it** or **Keep current sound**.
+
+When you quit with plug-ins loaded, the app keeps a copy of the sound. The next launch starts with the built-in piano and asks whether to **Continue with the last session’s sound?**
+
+- **Missing plug-ins.** If a plug-in is not installed or cannot open, the app names it and keeps its settings. Grand Piano plays in place of an instrument, and sound passes through a missing effect unchanged. Saving again does not lose the settings. After installing or authorizing the plug-in, click **Retry**.
+- **Other keyboards.** Sounds return to the same parts, or to parts with the same name. If a part is not set up now, its sound stays in the file. Input assignments, part volumes and colors are [remembered separately](#remembered-inputs).
+- **Samples.** The file holds settings and not the sample libraries, so another computer needs the same plug-ins and libraries.
+- **When you can load.** Stop WAV recording and return to **Direct** first. Load between phrases, because held notes are cut off.
+
+To check without speakers whether a trusted plug-in returns to its saved settings, run the following command. Add `"NAME=VALUE"` to change VST3 parameters first, with values from 0 to 1.
+
+```bash
+cargo run --release -p msk-ui --example plugin_state -- "/path/to/Plugin.vst3"
 ```
 
 #### Check an instrument without speakers

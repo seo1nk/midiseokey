@@ -2,6 +2,9 @@
 //! instrument across monitor switches, other parts' changes and reordering.
 use super::effects::Chain;
 use super::*;
+use crate::sound_file::{PluginId, SavedPlugin};
+use msk_audio::RackEdit;
+use msk_plugin::{PluginCategory, PluginFormat, PluginHandle, PluginState};
 
 /// What the player picked, before it is loaded.
 #[derive(Clone)]
@@ -29,41 +32,131 @@ impl InstrumentChoice {
     }
 }
 
-/// A native plug-in window. It closes with its instrument.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(super) struct Editor {
-    handle: msk_plugin::Vst3EditorHandle,
+/// The main-thread side of a loaded plug-in. Its window closes with it.
+pub(super) struct Plugin {
+    handle: PluginHandle,
     /// Runs only while the window is visible.
     poll: Option<Task<()>>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-impl Drop for Editor {
+impl Drop for Plugin {
     fn drop(&mut self) {
         self.handle.close();
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-impl Editor {
-    pub fn is_open(&self) -> bool {
-        self.poll.is_some()
+/// A plug-in in use, or the settings of one that did not open. Those stay until
+/// the player picks something else, and are saved again.
+pub(super) struct Source {
+    pub id: PluginId,
+    pub live: Result<Plugin, Kept>,
+}
+
+pub(super) struct Kept {
+    state: PluginState,
+    pub problem: String,
+}
+
+impl Source {
+    /// Whether its window is open, or None if there is none.
+    pub fn window_open(&self) -> Option<bool> {
+        let plugin = self.live.as_ref().ok()?;
+        plugin.handle.has_editor().then_some(plugin.poll.is_some())
+    }
+
+    pub fn problem(&self) -> Option<&str> {
+        self.live.as_ref().err().map(|kept| kept.problem.as_str())
     }
 
     pub fn latency_samples(&self) -> u32 {
-        self.handle.latency_samples()
+        self.live
+            .as_ref()
+            .map_or(0, |plugin| plugin.handle.latency_samples())
+    }
+
+    pub fn refresh_latency(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_ok_and(|plugin| plugin.handle.refresh_latency())
+    }
+
+    pub fn close_window(&mut self) {
+        if let Ok(plugin) = &mut self.live {
+            plugin.poll = None;
+            plugin.handle.close();
+        }
+    }
+
+    /// Copies the settings. A plug-in that fails to hand them over is reported
+    /// in `problems`.
+    pub fn save(&self, problems: &mut Vec<String>) -> SavedPlugin {
+        let state = match &self.live {
+            Err(kept) => kept.state.clone(),
+            Ok(plugin) => plugin.handle.state().unwrap_or_else(|err| {
+                problems.push(format!(
+                    "{} did not hand over its settings ({err})",
+                    self.id.name
+                ));
+                PluginState::default()
+            }),
+        };
+        SavedPlugin {
+            id: self.id.clone(),
+            state,
+        }
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub(super) struct Editor;
+/// An instrument and the effects behind it.
+pub(super) struct Rack {
+    pub selection: InstrumentSelection,
+    /// None for the built-in piano.
+    pub instrument: Option<Source>,
+    /// They stay when the instrument changes.
+    pub effects: Chain,
+}
 
-pub(super) struct PartSound {
-    selection: InstrumentSelection,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-    editor: Option<Editor>,
-    /// They stay when the part changes its instrument.
-    pub(super) effects: Chain,
+impl Rack {
+    /// The built-in piano with its reverb.
+    pub fn shared() -> Self {
+        Self {
+            selection: InstrumentSelection::BuiltInPiano,
+            instrument: None,
+            effects: Chain::shared(),
+        }
+    }
+
+    pub fn set_instrument(&mut self, source: Option<Source>) {
+        self.selection = source
+            .as_ref()
+            .map_or(InstrumentSelection::BuiltInPiano, |s| (&s.id).into());
+        self.instrument = source;
+    }
+
+    pub fn has_plugins(&self) -> bool {
+        self.instrument.is_some() || self.effects.has_plugins()
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        self.instrument.iter().chain(self.effects.sources())
+    }
+
+    fn source_mut(&mut self, slot: u8) -> Option<&mut Source> {
+        if slot > 0 {
+            return self.effects.find_mut(slot)?.source.as_mut();
+        }
+        self.instrument.as_mut()
+    }
+}
+
+impl From<&PluginId> for InstrumentSelection {
+    fn from(id: &PluginId) -> Self {
+        let (uid, name, vendor) = (id.uid.clone(), id.name.clone(), id.vendor.clone());
+        match id.format {
+            PluginFormat::AudioUnit => Self::AudioUnit { uid, name, vendor },
+            _ => Self::Vst3 { uid, name, vendor },
+        }
+    }
 }
 
 /// Whether the player's own sound breaks up, judged once per second.
@@ -85,11 +178,6 @@ impl Strain {
         };
         self.seconds > 0
     }
-}
-
-struct Loaded {
-    processor: Box<dyn RealtimeAudioProcessor>,
-    sound: PartSound,
 }
 
 /// Where instruments go when parts change places. Every channel needs a target,
@@ -142,15 +230,27 @@ impl AppController {
             .map(|(handle, _)| handle.monitor_status())
     }
 
-    /// Whether anything sounds that did not come with the app.
+    pub(super) fn rack(&self, part: Option<&PartId>) -> Option<&Rack> {
+        match part {
+            Some(id) => self.part_sounds.get(id),
+            None => Some(&self.shared),
+        }
+    }
+
+    pub(super) fn rack_mut(&mut self, part: Option<&PartId>) -> Option<&mut Rack> {
+        match part {
+            Some(id) => self.part_sounds.get_mut(id),
+            None => Some(&mut self.shared),
+        }
+    }
+
+    pub(super) fn racks(&self) -> impl Iterator<Item = &Rack> {
+        [&self.shared].into_iter().chain(self.part_sounds.values())
+    }
+
+    /// Whether anything is loaded that did not come with the app.
     pub(crate) fn uses_plugins(&self) -> bool {
-        let plugin = |s: &InstrumentSelection| *s != InstrumentSelection::BuiltInPiano;
-        plugin(&self.selected_instrument)
-            || self.shared_effects.has_plugins()
-            || self
-                .part_sounds
-                .values()
-                .any(|s| plugin(&s.selection) || s.effects.has_plugins())
+        self.racks().any(Rack::has_plugins)
     }
 
     /// Present if there is a choice between hearing the instruments and the dry
@@ -223,12 +323,10 @@ impl AppController {
         choice: &InstrumentChoice,
         cx: &mut Context<Self>,
     ) {
-        let current = match part {
-            Some(id) => self.part_sound(id),
-            None => Some(&self.selected_instrument),
-        };
+        let current = self.rack(part);
+        let failed = self.instrument_problem_text(part).is_some();
         // A double click must not create two copies of a large sample library.
-        if choice.is(current) {
+        if choice.is(current.map(|rack| &rack.selection)) && !failed {
             return;
         }
         let result = match self.instrument_problem(part) {
@@ -244,25 +342,19 @@ impl AppController {
     }
 
     fn set_shared_sound(&mut self, choice: &InstrumentChoice) -> Result<String, String> {
-        let Loaded {
-            mut processor,
-            sound,
-        } = self.load(choice)?;
-        if sound.selection == InstrumentSelection::BuiltInPiano {
+        let (mut processor, source) = self.load(choice)?;
+        if source.is_none() {
             processor.set_parameter(
                 msk_plugin::piano::PIANO_PARAM_VOLUME,
                 f64::from(self.piano_volume) / 100.0,
             );
         }
-        let (handle, _) = self.audio.as_mut().ok_or(AudioError::Offline.to_string())?;
-        handle
-            .insert_processor(0, processor, None)
+        self.edit_rack(None, RackEdit::insert(0, processor, None))
             .map_err(|err| format!("Instrument switch failed. {err}"))?;
-        self.shared_editor = sound.editor;
-        self.selected_instrument = sound.selection;
+        self.shared.set_instrument(source);
         Ok(format!(
             "Instrument · {}",
-            self.selected_instrument.display_name()
+            self.shared.selection.display_name()
         ))
     }
 
@@ -275,132 +367,174 @@ impl AppController {
             .filter(|_| parts.len() > 1)
             .ok_or("This part is no longer assigned.")?;
         let name = parts[index].name.clone();
-        if self.part_sounds.contains_key(id) && !matches!(choice, InstrumentChoice::Shared) {
-            let Loaded { processor, sound } = self.load(choice)?;
-            self.edit_rack(Some(id), msk_audio::RackEdit::insert(0, processor, None))?;
-            let title = sound.selection.display_name();
-            if let Some(current) = self.part_sounds.get_mut(id) {
-                current.selection = sound.selection;
-                current.editor = sound.editor;
-            }
-            return Ok(format!("{name} · {title}"));
+        if matches!(choice, InstrumentChoice::Shared) {
+            self.set_part_rack(index, None)?;
+            let previous = self.part_sounds.remove(id);
+            let lost = previous.is_some_and(|rack| !rack.effects.is_empty());
+            let note = if lost {
+                ". Its effects were removed."
+            } else {
+                ""
+            };
+            return Ok(format!("{name} · same as Sound{note}"));
         }
-        let loaded = match choice {
-            InstrumentChoice::Shared => None,
-            choice => Some(self.load(choice)?),
-        };
-        let mut sound = None;
-        let mut rack = None;
-        if let Some(loaded) = loaded {
-            let mut arena = msk_audio::SlotArena::new(
-                self.sample_rate,
-                msk_audio::DEFAULT_PDC_WARNING_THRESHOLD_MS,
-            );
+        let (processor, source) = self.load(choice)?;
+        if self.part_sounds.contains_key(id) {
+            self.edit_rack(Some(id), RackEdit::insert(0, processor, None))?;
+        } else {
+            let mut arena = self.empty_arena();
             arena
-                .insert_slot(0, Box::new(PluginSlot::new(loaded.processor)), None)
+                .insert_slot(0, Box::new(PluginSlot::new(processor)), None)
                 .map_err(|err| err.to_string())?;
-            sound = Some(loaded.sound);
-            rack = Some(arena);
+            self.set_part_rack(index, Some(arena))?;
         }
+        let rack = self.part_sounds.entry(id.clone()).or_insert_with(|| Rack {
+            effects: Chain::new(),
+            ..Rack::shared()
+        });
+        rack.set_instrument(source);
+        Ok(format!("{name} · {}", rack.selection.display_name()))
+    }
+
+    pub(super) fn empty_arena(&self) -> msk_audio::SlotArena {
+        msk_audio::SlotArena::new(
+            self.sample_rate,
+            msk_audio::DEFAULT_PDC_WARNING_THRESHOLD_MS,
+        )
+    }
+
+    pub(super) fn set_part_rack(
+        &mut self,
+        index: usize,
+        rack: Option<msk_audio::SlotArena>,
+    ) -> Result<(), String> {
         let (handle, _) = self.audio.as_mut().ok_or(AudioError::Offline.to_string())?;
         handle
             .set_part_instrument(index as u8, rack)
-            .map_err(|err| format!("Instrument switch failed. {err}"))?;
-        let title = sound
-            .as_ref()
-            .map_or("same as Sound".into(), |s| s.selection.display_name());
-        let previous = match sound {
-            Some(sound) => self.part_sounds.insert(id.clone(), sound),
-            None => self.part_sounds.remove(id),
-        };
-        let lost = previous.is_some_and(|sound| !sound.effects.is_empty());
-        let note = if lost {
-            ". Its effects were removed."
-        } else {
-            ""
-        };
-        Ok(format!("{name} · {title}{note}"))
+            .map_err(|err| format!("Instrument switch failed. {err}"))
     }
 
-    fn load(&self, choice: &InstrumentChoice) -> Result<Loaded, String> {
+    /// The piano has no source.
+    fn load(
+        &self,
+        choice: &InstrumentChoice,
+    ) -> Result<(Box<dyn RealtimeAudioProcessor>, Option<Source>), String> {
         if self.audio.is_none() {
             return Err(AudioError::Offline.to_string());
         }
-        let rate = f64::from(self.sample_rate);
-        match choice {
-            InstrumentChoice::Shared => Err("Choose an instrument.".into()),
-            InstrumentChoice::BuiltInPiano => {
-                let mut piano = Box::new(BuiltInPianoProcessor::new());
-                piano
-                    .prepare(rate, MAX_PLUGIN_BLOCK_FRAMES)
-                    .map_err(|err| format!("Built-in Piano prepare failed. {err}"))?;
-                Ok(Loaded {
-                    processor: piano,
-                    sound: PartSound {
-                        selection: InstrumentSelection::BuiltInPiano,
-                        editor: None,
-                        effects: Chain::new(),
-                    },
-                })
-            }
-            #[cfg(target_os = "macos")]
-            InstrumentChoice::AudioUnit(desc) => {
-                let mut au = msk_plugin::AudioUnitProcessor::open_uid(&desc.uid)
-                    .map_err(|err| format!("AU open failed ({}). {err}", desc.name))?;
-                au.prepare(rate, MAX_PLUGIN_BLOCK_FRAMES)
-                    .map_err(|err| format!("AU prepare failed ({}). {err}", desc.name))?;
-                Ok(Loaded {
-                    processor: Box::new(au),
-                    sound: PartSound {
-                        selection: InstrumentSelection::AudioUnit {
-                            uid: desc.uid.clone(),
-                            name: desc.name.clone(),
-                            vendor: desc.vendor.clone(),
-                        },
-                        editor: None,
-                        effects: Chain::new(),
-                    },
-                })
-            }
-            #[cfg(not(target_os = "macos"))]
-            InstrumentChoice::AudioUnit(desc) => {
-                Err(format!("AUv2 unavailable on this OS ({})", desc.name))
-            }
+        let desc = match choice {
+            InstrumentChoice::Shared => return Err("Choose an instrument.".into()),
+            InstrumentChoice::BuiltInPiano => return Ok((self.open_piano()?, None)),
+            InstrumentChoice::AudioUnit(desc) => desc,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            InstrumentChoice::Vst3(desc) => {
-                let (instrument, editor) = self.open_vst3(desc)?;
-                Ok(Loaded {
-                    processor: Box::new(instrument),
-                    sound: PartSound {
-                        selection: InstrumentSelection::Vst3 {
-                            uid: desc.uid.clone(),
-                            name: desc.name.clone(),
-                            vendor: desc.vendor.clone(),
-                        },
-                        editor,
-                        effects: Chain::new(),
-                    },
-                })
-            }
-        }
+            InstrumentChoice::Vst3(desc) => desc,
+        };
+        let id = PluginId::from(desc);
+        let (processor, plugin) = self.open_plugin(&id, None, PluginCategory::Instrument)?;
+        let live = Ok(plugin);
+        Ok((processor, Some(Source { id, live })))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(super) fn open_vst3(
+    pub(super) fn open_piano(&self) -> Result<Box<dyn RealtimeAudioProcessor>, String> {
+        let mut piano = Box::new(BuiltInPianoProcessor::new());
+        piano
+            .prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
+            .map_err(|err| format!("Built-in Piano prepare failed. {err}"))?;
+        Ok(piano)
+    }
+
+    /// Opens a plug-in with its own defaults or with saved settings.
+    pub(super) fn open_plugin(
         &self,
-        desc: &PluginDescriptor,
-    ) -> Result<(msk_plugin::Vst3Plugin, Option<Editor>), String> {
-        let catalog = &self.vst3_catalog;
-        let known = catalog.instruments.contains(desc) || catalog.effects.contains(desc);
-        if catalog.scanning || !known || !vst3_catalog::remains_verified(desc) {
-            return Err("VST3 verification changed. Scan VST3 again.".into());
+        id: &PluginId,
+        state: Option<&PluginState>,
+        category: PluginCategory,
+    ) -> Result<(Box<dyn RealtimeAudioProcessor>, Plugin), String> {
+        let failed = |err: msk_plugin::PluginError| format!("{} did not open ({err})", id.name);
+        let (processor, handle): (Box<dyn RealtimeAudioProcessor>, _) = match id.format {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            PluginFormat::Vst3 => {
+                let catalog = &self.vst3_catalog;
+                let list = match category {
+                    PluginCategory::Instrument => &catalog.instruments,
+                    PluginCategory::Effect => &catalog.effects,
+                };
+                let desc = list
+                    .iter()
+                    .find(|desc| desc.uid.eq_ignore_ascii_case(&id.uid))
+                    .filter(|desc| !catalog.scanning && vst3_catalog::remains_verified(desc))
+                    .ok_or_else(|| format!("{} was not found", id.name))?;
+                let plugin = msk_plugin::Vst3Plugin::open(
+                    desc,
+                    state,
+                    self.sample_rate,
+                    MAX_PLUGIN_BLOCK_FRAMES,
+                )
+                .map_err(failed)?;
+                let handle = PluginHandle::Vst3(plugin.handle());
+                (Box::new(plugin), handle)
+            }
+            #[cfg(target_os = "macos")]
+            PluginFormat::AudioUnit => {
+                let mut unit = msk_plugin::AudioUnitProcessor::open_uid(&id.uid).map_err(failed)?;
+                if let Some(state) = state {
+                    unit.restore(state).map_err(failed)?;
+                }
+                unit.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
+                    .map_err(failed)?;
+                let handle = PluginHandle::AudioUnit(unit.handle());
+                (Box::new(unit), handle)
+            }
+            _ => return Err(format!("{} does not run on this system", id.name)),
+        };
+        if processor.category() != category {
+            return Err(format!("{} does not fit here", id.name));
         }
-        let plugin = msk_plugin::Vst3Plugin::open(desc, self.sample_rate, MAX_PLUGIN_BLOCK_FRAMES)
-            .map_err(|err| format!("VST3 open failed ({}). {err}", desc.name))?;
-        let editor = plugin
-            .editor_handle()
-            .map(|handle| Editor { handle, poll: None });
-        Ok((plugin, editor))
+        Ok((processor, Plugin { handle, poll: None }))
+    }
+
+    /// Opens a saved plug-in, or keeps its settings if that fails.
+    pub(super) fn open_saved(
+        &self,
+        saved: &SavedPlugin,
+        category: PluginCategory,
+    ) -> (Option<Box<dyn RealtimeAudioProcessor>>, Source) {
+        let opened = self.open_plugin(&saved.id, Some(&saved.state), category);
+        let (processor, live) = match opened {
+            Ok((processor, plugin)) => (Some(processor), Ok(plugin)),
+            Err(problem) => {
+                let state = saved.state.clone();
+                (None, Err(Kept { state, problem }))
+            }
+        };
+        let id = saved.id.clone();
+        (processor, Source { id, live })
+    }
+
+    /// Installs a saved instrument that opened after all.
+    pub(super) fn revive_instrument(&mut self, part: Option<&PartId>) -> Result<String, String> {
+        if let Some(problem) = self.instrument_problem(part) {
+            return Err(problem.into());
+        }
+        let rack = self
+            .rack(part)
+            .ok_or("This part has no instrument of its own.")?;
+        let source = rack.instrument.as_ref().ok_or("Nothing to open.")?;
+        let saved = source.save(&mut Vec::new());
+        let (processor, source) = self.open_saved(&saved, PluginCategory::Instrument);
+        let Some(processor) = processor else {
+            return Err(source.problem().unwrap_or_default().to_owned());
+        };
+        self.edit_rack(part, RackEdit::insert(0, processor, None))?;
+        if let Some(rack) = self.rack_mut(part) {
+            rack.set_instrument(Some(source));
+        }
+        Ok(format!("{} is back", saved.id.name))
+    }
+
+    /// Why the saved instrument is not playing.
+    pub(crate) fn instrument_problem_text(&self, part: Option<&PartId>) -> Option<&str> {
+        self.rack(part)?.instrument.as_ref()?.problem()
     }
 
     /// Lets instruments follow their parts into `layout` without reloading.
@@ -424,53 +558,24 @@ impl AppController {
         Ok(())
     }
 
-    /// The engine dropped every instrument prepared for the previous rate.
-    /// Built-in pianos come back. Returns whether a plug-in was lost.
-    pub(super) fn restore_part_sounds(&mut self) -> bool {
-        let mut lost = false;
-        for (id, sound) in std::mem::take(&mut self.part_sounds) {
-            let plugin = sound.selection != InstrumentSelection::BuiltInPiano;
-            lost |= plugin || !sound.effects.is_empty();
-            lost |= plugin
-                || self
-                    .set_part_sound(&id, &InstrumentChoice::BuiltInPiano)
-                    .is_err();
-        }
-        lost
-    }
-
     pub(super) fn close_editors(&mut self) {
-        self.shared_editor = None;
-        let parts = self.part_sounds.values_mut().map(|sound| {
-            sound.editor = None;
-            &mut sound.effects
-        });
-        for chain in parts.chain([&mut self.shared_effects]) {
-            chain.editors().for_each(|editor| *editor = None);
+        for rack in self.part_sounds.values_mut().chain([&mut self.shared]) {
+            let effects = rack.effects.sources_mut();
+            rack.instrument
+                .iter_mut()
+                .chain(effects)
+                .for_each(Source::close_window);
         }
     }
-}
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-impl AppController {
     /// The window of a plug-in in the part's rack. Slot 0 is the instrument.
-    fn editor_mut(&mut self, part: Option<&PartId>, slot: u8) -> Option<&mut Editor> {
-        if slot > 0 {
-            return self.chain_mut(part)?.find_mut(slot)?.editor.as_mut();
-        }
-        match part {
-            Some(id) => self.part_sounds.get_mut(id)?.editor.as_mut(),
-            None => self.shared_editor.as_mut(),
-        }
+    fn editor_mut(&mut self, part: Option<&PartId>, slot: u8) -> Option<&mut Plugin> {
+        self.rack_mut(part)?.source_mut(slot)?.live.as_mut().ok()
     }
 
     /// Whether the instrument's window is open, or None if there is none to open.
     pub(crate) fn editor_open(&self, part: Option<&PartId>) -> Option<bool> {
-        let editor = match part {
-            Some(id) => self.part_sounds.get(id)?.editor.as_ref(),
-            None => self.shared_editor.as_ref(),
-        };
-        editor.map(Editor::is_open)
+        self.rack(part)?.instrument.as_ref()?.window_open()
     }
 
     pub(crate) fn toggle_editor(&mut self, part: Option<PartId>, slot: u8, cx: &mut Context<Self>) {

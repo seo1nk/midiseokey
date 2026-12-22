@@ -129,3 +129,26 @@ FabFilter Pro-Q 4（評価期間中）を音声出力なしで動かし、48 kHz
 - 純正の画面はアプリから開けた。評価期間の案内が表示されたが、音の制限はなかった。
 
 実機のスピーカーでの聴き比べ、複数のエフェクトを重ねた負荷、Windowsは対象外。
+
+<a id="plugin-state"></a>
+
+## 2026-12-22 プラグイン設定の保存と復元
+
+音声出力なしでプラグインを開いて状態を写し取り、同じプラグインをもう1つ開いて復元した。VST3は全パラメーターの値を、AUは復元後に書き出した状態のバイト列を比べた。Pro-Q 4だけは、先にバンド1の設定を変えた。
+
+`cargo run --release -p msk-ui --example plugin_state -- "/Library/Audio/Plug-Ins/VST3/FabFilter Pro-Q 4.vst3" "Band 1 Used=1" "Band 1 Gain=0.1"`
+
+| プラグイン | 形式 | 状態の大きさ | 結果 |
+|---|---|---:|---|
+| FabFilter Pro-Q 4 | VST3 | 2.6 KB | 713パラメーターすべて一致。出力の差0 |
+| Analog Lab V | VST3 | 77 KB | 2,645パラメーターすべて一致 |
+| UVIWorkstation | VST3 | 0.9 KB | 2,209パラメーターすべて一致 |
+| Analog Lab V | AU | 43 KB | バイト列が一致 |
+| UVIWorkstation | AU | 1.1 KB | バイト列が一致 |
+| DLSMusicDevice、AUDelay | AU | 0.9 KB、0.2 KB | バイト列が一致 |
+
+- 状態の取得は最大8.3 ms、設定付きの再オープンは最大0.24秒（Analog Lab VのVST3）だった。
+- Analog Lab VとDLSMusicDeviceは、同じ実体で同じ和音を2回弾いても、復元の前後と同程度に波形が変わる。このため音の一致では判定していない。
+- UVIWorkstationは音色を読み込んでいないため無音だった。
+
+音色を読み込んだUVIWorkstation、数GBの音源を開き直す時間、Windowsは対象外。

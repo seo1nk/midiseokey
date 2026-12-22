@@ -109,8 +109,8 @@ fn main() -> Result {
     handle.set_part_instrument(1, Some(part))?;
     let mut effects = Vec::new();
     for _ in 0..2 {
-        let effect = Vst3Plugin::open(&desc, RATE, 512)?;
-        effects.push((effect.editor_handle().ok_or("no controller")?, effect));
+        let effect = Vst3Plugin::open(&desc, None, RATE, 512)?;
+        effects.push((effect.handle(), effect));
     }
     let mut handles = Vec::new();
     let mut effects = effects.into_iter();
@@ -236,8 +236,8 @@ fn main() -> Result {
     }
 
     drop(handles);
-    let mut effect = Vst3Plugin::open(&desc, RATE, 512)?;
-    let control = effect.editor_handle().ok_or("no controller")?;
+    let mut effect = Vst3Plugin::open(&desc, None, RATE, 512)?;
+    let control = effect.handle();
     for (title, value) in &settings {
         if let Some((id, _)) = titles.iter().find(|(_, known)| known == title) {
             control.set_parameter(*id, *value);

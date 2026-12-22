@@ -8,9 +8,9 @@ use crate::vst3_scan::native::{
 };
 use crate::{
     DEFAULT_VST3_PARAM_QUEUE_CAPACITY, PluginCategory, PluginDescriptor, PluginError, PluginFormat,
-    ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent, Vst3AudioParamEndpoint,
-    Vst3MidiMappingCache, Vst3UiParamEndpoint, create_vst3_param_bridge, path_mtime_unix_secs,
-    validate_prepare_params,
+    PluginState, ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent,
+    Vst3AudioParamEndpoint, Vst3MidiMappingCache, Vst3UiParamEndpoint, create_vst3_param_bridge,
+    path_mtime_unix_secs, validate_prepare_params,
 };
 use std::cell::RefCell;
 use std::ptr;
@@ -510,12 +510,13 @@ unsafe impl Send for Vst3Plugin {}
 
 /// Main-thread controls for the specific loaded plug-in. A handle never
 /// retains native plug-in code and cannot target a replacement instance.
-pub struct Vst3EditorHandle {
+pub struct Vst3Handle {
     signals: Arc<Signals>,
     title: String,
+    has_editor: bool,
 }
 
-impl Vst3EditorHandle {
+impl Vst3Handle {
     fn with_instance<T>(&self, f: impl FnOnce(&mut Instance) -> T) -> Option<T> {
         INSTANCES.with(|registry| {
             // Release the registry borrow before sending AppKit/Win32 messages.
@@ -533,6 +534,21 @@ impl Vst3EditorHandle {
             registry.borrow_mut().push(entry);
             result
         })
+    }
+
+    /// Whether the plug-in may have a window.
+    #[must_use]
+    pub fn has_editor(&self) -> bool {
+        self.has_editor
+    }
+
+    /// Copies the current settings while the plug-in keeps playing.
+    pub fn state(&self) -> Result<PluginState, PluginError> {
+        self.with_instance(|instance| {
+            instance.sync_parameters();
+            crate::vst3_stream::capture(&instance.component, instance.controller.as_ref())
+        })
+        .unwrap_or_else(|| Err(error("plug-in has retired")))
     }
 
     /// Shows the controller's native editor without creating another instance.
@@ -603,6 +619,16 @@ impl Vst3EditorHandle {
         .unwrap_or_default()
     }
 
+    /// Current value of a parameter as its editor shows it, normalized to 0..1.
+    #[must_use]
+    pub fn parameter(&self, id: u32) -> Option<f64> {
+        self.with_instance(|instance| {
+            // SAFETY: The controller stays initialized on this UI thread.
+            unsafe { Some(instance.controller.as_ref()?.getParamNormalized(id)) }
+        })
+        .flatten()
+    }
+
     /// Changes a parameter as its editor would, normalized to 0..1. Returns
     /// false if the plug-in is gone or its queue is full.
     pub fn set_parameter(&self, id: u32, value: f64) -> bool {
@@ -630,18 +656,21 @@ impl Vst3EditorHandle {
 impl Vst3Plugin {
     /// Save this handle on the UI thread before moving the plug-in to audio.
     #[must_use]
-    pub fn editor_handle(&self) -> Option<Vst3EditorHandle> {
-        // The isolated scanner may run without a window server or an active
-        // component. Only the connected controller can answer createView reliably.
-        self.has_controller.then(|| Vst3EditorHandle {
+    pub fn handle(&self) -> Vst3Handle {
+        Vst3Handle {
             signals: Arc::clone(&self.signals),
             title: format!("{} — midiseokey", self.name),
-        })
+            // The isolated scanner may run without a window server or an active
+            // component. Only the connected controller can answer createView reliably.
+            has_editor: self.has_controller,
+        }
     }
 
-    /// Opens the exact class identified by a successful quarantine scan.
+    /// Opens the exact class identified by a successful quarantine scan, with its
+    /// own defaults or with settings that [`Vst3Handle::state`] copied before.
     pub fn open(
         desc: &PluginDescriptor,
+        state: Option<&PluginState>,
         sample_rate: u32,
         max_block_frames: usize,
     ) -> Result<Self, PluginError> {
@@ -652,6 +681,9 @@ impl Vst3Plugin {
         validate_prepare_params(f64::from(sample_rate), max_block_frames)?;
         let (ui, edits) = create_vst3_param_bridge(DEFAULT_VST3_PARAM_QUEUE_CAPACITY);
         let mut instance = Instance::open(desc, ui)?;
+        if let Some(state) = state {
+            crate::vst3_stream::restore(&instance.component, instance.controller.as_ref(), state)?;
+        }
         let mut setup = ProcessSetup {
             processMode: REALTIME,
             symbolicSampleSize: F32,

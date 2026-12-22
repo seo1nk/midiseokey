@@ -199,7 +199,11 @@ impl ControlWindowView {
                 .min_w_0()
                 .gap_1()
                 .child(caption(ctrl.selected_instrument().display_name()).truncate());
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if let Some(problem) = ctrl.instrument_problem_text(None) {
+                details = details
+                    .child(caption("Grand Piano plays instead").text_color(rgb(ACCENT_AMBER)))
+                    .child(self.problem_row(vec![0], problem, cx));
+            }
             if let Some(open) = ctrl.editor_open(None) {
                 details = details.child(
                     row().child(
@@ -229,7 +233,11 @@ impl ControlWindowView {
                     .child(self.curve_buttons(false, cx)),
             );
         let Some(status) = monitor else {
-            return body;
+            return column()
+                .w_full()
+                .gap_2()
+                .child(body)
+                .child(self.sound_file_row(cx));
         };
         let mut routing = row().w_full().gap_3().child("Monitor");
         for (label, enabled) in [("Direct", false), ("Low latency", true)] {
@@ -284,7 +292,12 @@ impl ControlWindowView {
                     }),
             );
         }
-        column().w_full().gap_2().child(body).child(routing)
+        column()
+            .w_full()
+            .gap_2()
+            .child(body)
+            .child(routing)
+            .child(self.sound_file_row(cx))
     }
 
     pub(super) fn curve_buttons(&self, visual: bool, cx: &Context<Self>) -> Div {

@@ -301,7 +301,7 @@ impl ControlWindowView {
             let change_rate = active.as_ref().is_some_and(|a| a.sample_rate != rate);
             let reset_plugin = change_rate && ctrl.uses_plugins();
             let hint = if reset_plugin {
-                "Changing rate pauses playback and unloads plug-ins and effects. Unsaved edits will be lost."
+                "Changing rate pauses playback and reopens plug-ins with their current settings."
             } else if change_rate {
                 "Changing rate pauses playback at the current position and resets the piano."
             } else {
@@ -327,7 +327,7 @@ impl ControlWindowView {
                             pill_btn(
                                 "apply-audio",
                                 if reset_plugin {
-                                    "Apply & switch to Piano"
+                                    "Apply & reopen plug-ins"
                                 } else {
                                     "Apply"
                                 },

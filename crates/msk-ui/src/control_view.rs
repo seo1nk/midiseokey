@@ -15,6 +15,7 @@ mod song_parts;
 mod reassign;
 mod recording;
 mod sound;
+mod sound_files;
 mod transport;
 
 use crate::controller::SoundLevel;
@@ -127,7 +128,8 @@ pub struct ControlWindowView {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     effect_page: usize,
     capture_edit: Option<(CaptureField, String)>,
-    picking_midi: bool,
+    picking_file: bool,
+    renaming: Option<sound_files::Renaming>,
     audio_panel: Option<audio_panel::AudioPanel>,
     assignments: Option<inputs::Assignments>,
     _subscriptions: Vec<Subscription>,
@@ -184,7 +186,8 @@ impl ControlWindowView {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             effect_page: 0,
             capture_edit: None,
-            picking_midi: false,
+            picking_file: false,
+            renaming: None,
             audio_panel: None,
             assignments: None,
             _subscriptions: vec![sub, display, visibility, activation, blur],
@@ -192,30 +195,36 @@ impl ControlWindowView {
     }
 
     fn prompt_for_midi(&mut self, cx: &mut Context<Self>) {
-        if self.picking_midi {
+        self.prompt_for_file("Open MIDI", cx);
+    }
+
+    fn prompt_for_file(&mut self, title: &'static str, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.picking_file, true) {
             return;
         }
-        self.picking_midi = true;
         self.capture_edit = None;
         self.controller.update(cx, AppController::release_pc_keys);
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open MIDI".into()),
+            prompt: Some(title.into()),
         });
         cx.spawn(async move |this, cx| {
             let selection = match prompt.await {
                 Ok(Ok(None)) => None,
-                Ok(Ok(Some(paths))) => Some(midi_selection(&paths)),
+                Ok(Ok(Some(paths))) => Some(Ok(paths)),
                 Ok(Err(err)) => Some(Err(format!("Cannot open file picker — {err}"))),
-                Err(_) => Some(Err("MIDI file picker unavailable".into())),
+                Err(_) => Some(Err("File picker unavailable".into())),
             };
             let _ = this.update(cx, |view, cx| {
-                view.picking_midi = false;
-                if let Some(selection) = selection {
-                    view.controller
-                        .update(cx, |ctrl, cx| ctrl.open_midi_selection(selection, cx));
+                view.picking_file = false;
+                match selection {
+                    None => {}
+                    Some(Ok(paths)) => view.open_files(&paths, cx),
+                    Some(Err(problem)) => view
+                        .controller
+                        .update(cx, |ctrl, cx| ctrl.open_midi_selection(Err(problem), cx)),
                 }
             });
         })
@@ -241,6 +250,9 @@ impl ControlWindowView {
                 self.audio_panel = None;
                 cx.notify();
             }
+            return;
+        }
+        if self.effect_name_key(&key, window, cx) {
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -326,7 +338,7 @@ impl ControlWindowView {
         }
         let shift_down =
             event.modifiers.shift && self.capture_edit.is_none() && self.audio_panel.is_none()
-            && self.assignments.is_none() && !self.editing_hex();
+            && self.assignments.is_none() && !self.editing_hex() && self.renaming.is_none();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
     }
@@ -506,10 +518,10 @@ impl ControlWindowView {
                 );
             }
         }
-        if matches!(
-            self.current_instrument(cx),
-            Some(InstrumentSelection::Vst3 { .. })
-        ) {
+        if self
+            .current_instrument(cx)
+            .is_some_and(|i| *i != InstrumentSelection::BuiltInPiano)
+        {
             let part = self.instrument_part.clone();
             if let Some(open) = controller.editor_open(part.as_ref()) {
                 let ctrl = self.controller.clone();
@@ -524,7 +536,7 @@ impl ControlWindowView {
                         ctrl.update(cx, |ctrl, cx| ctrl.toggle_editor(part.clone(), 0, cx))
                     }),
                 );
-            } else {
+            } else if controller.instrument_problem_text(part.as_ref()).is_none() {
                 row = row.child(
                     div()
                         .text_xs()
@@ -584,9 +596,7 @@ impl Render for ControlWindowView {
                 }
             })
             .on_drop(cx.listener(|view, files: &ExternalPaths, _, cx| {
-                view.controller.update(cx, |ctrl, cx| {
-                    ctrl.open_midi_selection(midi_selection(files.paths()), cx);
-                });
+                view.open_files(files.paths(), cx);
             }))
             .size_full()
             .bg(rgb(BG_APP))

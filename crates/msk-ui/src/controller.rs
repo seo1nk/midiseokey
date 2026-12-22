@@ -61,8 +61,8 @@ use msk_midi::{
     recording::{RecordingUpdate, RecordingWorker},
 };
 use msk_plugin::{
-    BuiltInPianoProcessor, DEFAULT_SIMULATED_PDC_SAMPLES, MAX_PLUGIN_BLOCK_FRAMES, PluginCategory,
-    PluginDescriptor, RealtimeAudioProcessor, SimulatedHighPdcFxProcessor,
+    BuiltInPianoProcessor, DEFAULT_SIMULATED_PDC_SAMPLES, MAX_PLUGIN_BLOCK_FRAMES, PluginDescriptor,
+    RealtimeAudioProcessor, SimulatedHighPdcFxProcessor,
 };
 use msk_scene::{
     BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, ProjectableNote,
@@ -2092,7 +2092,7 @@ fn scan_au_instruments_metadata() -> Vec<PluginDescriptor> {
     {
         msk_plugin::scan_installed_audiounits()
             .into_iter()
-            .filter(|d| d.category == PluginCategory::Instrument)
+            .filter(|d| d.category == msk_plugin::PluginCategory::Instrument)
             .collect()
     }
     #[cfg(not(target_os = "macos"))]

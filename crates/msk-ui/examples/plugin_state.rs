@@ -6,6 +6,8 @@
 //!
 //! `cargo run --release -p msk-ui --example plugin_state -- Plugin.vst3 ["TITLE=VALUE" ...]`
 //! On macOS an AudioUnit works too, given as `aumu:dls :appl`.
+// VST 3 is the only plug-in format outside macOS, so these patterns always match there.
+#![cfg_attr(not(target_os = "macos"), allow(irrefutable_let_patterns))]
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn main() {

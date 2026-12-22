@@ -103,7 +103,7 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 
 ### Read light strings
 
-**Display → Light strings** is the default for both the control window and ViewOnly. A filled point marks the strike and a hollow point marks physical release. A thin core stays visible throughout the hold. The changing width and brightness show the visual envelope, including MIDI expression (CC11). The keyboard edge glows separately for up to three seconds after release. **Bars** restores the previous key-width view.
+**Display → Light strings** is the default for both the control window and ViewOnly. A filled point marks the strike and a hollow point marks physical release. A thin core stays visible throughout the hold. The changing width and brightness show the visual envelope, including MIDI expression (CC11). The keyboard edge glows separately for up to three seconds after release. **Bars** draws solid blocks instead. The harder the strike, the wider and brighter the bar. The hardest fills the key.
 
 - Choose **Color by → Part** to follow the order in **Parts**, **Track** for original track numbers, or **Channel** to distinguish channels within one track.
 - When parts play the same key, each string gets its own lane. Look at the keyboard edge to see who is still holding the key. A bright marker means a physical press. A fading patch of color without a marker is a released note. Sustain can prolong the glow without stretching the string.

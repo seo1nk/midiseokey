@@ -571,7 +571,7 @@ mod tests {
             classic
                 .note_bars
                 .iter()
-                .all(|b| b.trace.is_none() && b.rect == rect)
+                .all(|b| b.trace.is_none() && b.rect == classic.note_bars[0].rect)
         );
         Ok(())
     }

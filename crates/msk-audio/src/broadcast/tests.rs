@@ -30,7 +30,10 @@ impl RealtimeAudioProcessor for Instrument {
 }
 
 fn attach(feed: &Arc<Feed>) -> Result<Reader, AudioError> {
-    let (tx, rx) = channel(feed.clone(), Arc::new(Bus::new(100, false)));
+    let (tx, rx) = channel(
+        feed.clone(),
+        Arc::new(Bus::new(100, false, Default::default())),
+    );
     feed.replace(Some(tx))?;
     Ok(rx)
 }
@@ -258,7 +261,9 @@ fn silent_secondary_callback_and_route_guards() -> Result<(), AudioError> {
         .ok_or(AudioError::Offline)?
         .bus
         .clone();
+    assert!(local.master_output_latency_us().is_some_and(|n| n > 0));
     previous.fail();
+    assert_eq!(local.master_output_latency_us(), None);
     assert!(local.output_levels(OutputBus::Master).failed);
     local.begin_master_device(&settings.device_name)?;
     local.set_output_gain(OutputBus::Master, 35);
@@ -275,6 +280,7 @@ fn silent_secondary_callback_and_route_guards() -> Result<(), AudioError> {
     assert!(local.poll_master_device().is_none());
     assert_eq!(local.output_levels(OutputBus::Master).gain_percent, 35);
     local.set_master_device(None)?;
+    assert_eq!(local.master_output_latency_us(), None);
     assert_eq!(local.master_device(), None);
     drop(handle);
     assert!(local.stop().join().is_ok());
@@ -306,7 +312,7 @@ fn watchdog_silences_a_driver_that_stops_calling_back_until_explicit_retry()
     assert_eq!(r, [0.; 256]);
     let mut new = attach(&feed)?;
     // A delayed worker completion from before reconnect must never reach the new device.
-    feed.publish_for(before, &[1.; 512], &[1.; 512]);
+    feed.publish_for(before, 0, &[1.; 512], &[1.; 512]);
     assert_eq!(new.rx.slots(), 0);
     feed.publish(&[0.25; 512], &[0.125; 512]);
     new.fill(&mut l, &mut r, 48_000);
@@ -321,7 +327,10 @@ fn dead_candidate_does_not_disarm_a_working_send() -> Result<(), AudioError> {
     let feed = Arc::<Feed>::default();
     let mut current = attach(&feed)?;
     let stamp = feed.epoch();
-    let (next, reader) = channel(feed.clone(), Arc::new(Bus::new(100, false)));
+    let (next, reader) = channel(
+        feed.clone(),
+        Arc::new(Bus::new(100, false, Default::default())),
+    );
     reader.bus.fail();
     assert!(feed.replace(Some(next)).is_err());
     assert_eq!(stamp, feed.epoch());
@@ -332,5 +341,151 @@ fn dead_candidate_does_not_disarm_a_working_send() -> Result<(), AudioError> {
     current.fill(&mut l, &mut r, 48_000);
     assert_eq!(l, [0.5; 256]);
     assert_eq!(r, [0.25; 256]);
+    Ok(())
+}
+
+const RATE: u32 = 8_000;
+
+/// Run a Monitor and a Master device whose crystals differ, on simulated time.
+struct Pair {
+    feed: Arc<Feed>,
+    reader: Reader,
+    /// Real microseconds per block of each device.
+    periods: [f64; 2],
+    next: [f64; 2],
+    produced: u64,
+}
+
+const BLOCK: usize = 64;
+
+impl Pair {
+    fn new(ppm: f64) -> Result<Self, AudioError> {
+        let feed = Arc::<Feed>::default();
+        feed.begin_block(BLOCK);
+        let period = BLOCK as f64 * 1e6 / f64::from(RATE);
+        Ok(Self {
+            reader: attach(&feed)?,
+            feed,
+            periods: [period, period / (1. + ppm * 1e-6)],
+            next: [0., 1_300.],
+            produced: 0,
+        })
+    }
+
+    /// Advance until the given time. Yields the true delay of each Master block.
+    fn run(&mut self, until: f64, mut heard: impl FnMut(f64, f64, &[f32])) {
+        let driver = Duration::from_millis(5);
+        let (mut l, mut r) = ([0.; BLOCK], [0.; BLOCK]);
+        while self.next[0].min(self.next[1]) < until {
+            if self.next[0] <= self.next[1] {
+                // Every sample carries its own engine frame number, wrapped.
+                let pcm: [f32; BLOCK] =
+                    std::array::from_fn(|i| wave((self.produced + i as u64) as f64));
+                self.feed
+                    .set_clock(self.next[0] as u64, self.produced as i64, RATE);
+                self.feed
+                    .publish_for(self.feed.epoch(), self.produced, &pcm, &pcm);
+                self.produced += BLOCK as u64;
+                self.next[0] += self.periods[0];
+            } else {
+                let now = self.next[1];
+                let head = self.reader.fill(&mut l, &mut r, RATE);
+                self.reader
+                    .track(head, now as u64, BLOCK, RATE, Some(driver));
+                if let Some(head) = head {
+                    let created = head * self.periods[0] / BLOCK as f64;
+                    heard(now + 5_000. - created, head, &l);
+                }
+                self.next[1] += self.periods[1];
+            }
+        }
+    }
+
+    fn reported(&self) -> f64 {
+        f64::from(self.reader.bus.latency_us.load(Ordering::Relaxed))
+    }
+}
+
+fn wave(frame: f64) -> f32 {
+    (std::f64::consts::TAU * 440. * frame / f64::from(RATE)).sin() as f32
+}
+
+#[test]
+fn different_device_clocks_neither_drift_nor_drop_out() -> Result<(), AudioError> {
+    for ppm in [-300., 300.] {
+        let mut pair = Pair::new(ppm)?;
+        let mut settled = 0.;
+        pair.run(3e6, |delay, _, _| settled = delay);
+        // Ten minutes at 300 ppm would otherwise shift the sound by 180 ms.
+        for minute in 1..=10 {
+            let mut worst = 0f64;
+            let mut error = 0f32;
+            pair.run(f64::from(minute) * 60e6, |delay, head, pcm| {
+                worst = worst.max((delay - settled).abs());
+                // Neighbouring output frames are a hair more or less than one apart.
+                for (i, &v) in pcm.iter().enumerate() {
+                    error = error.max((v - wave(head + i as f64)).abs());
+                }
+            });
+            let mut actual = 0.;
+            let end = pair.next[1] + 1_000.;
+            pair.run(end, |delay, _, _| actual = delay);
+            assert!(worst < 5_000., "{ppm} ppm moved by {worst} us");
+            assert!((pair.reported() - actual).abs() < 1_000.);
+            // Building the cushion may briefly run short of look-ahead.
+            let limit = if minute == 1 { 0.1 } else { 0.02 };
+            assert!(error < limit, "{ppm} ppm distorted by {error}");
+        }
+        let levels = pair.reader.bus.levels();
+        assert_eq!((levels.errors, levels.underruns), (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_clocks_pass_master_through_unchanged() -> Result<(), AudioError> {
+    let mut pair = Pair::new(0.)?;
+    pair.run(60e6, |_, head, pcm| {
+        assert_eq!(head.fract(), 0.);
+        for (i, &v) in pcm.iter().enumerate() {
+            assert_eq!(v, wave(head + i as f64));
+        }
+    });
+    assert_eq!(pair.reader.step, 1.);
+    Ok(())
+}
+
+#[test]
+fn master_latency_covers_a_late_worker_and_recovers_after_a_gap() -> Result<(), AudioError> {
+    let feed = Arc::<Feed>::default();
+    feed.begin_block(256);
+    let mut reader = attach(&feed)?;
+    let delay = Some(Duration::from_millis(5));
+    let reported = |reader: &Reader| reader.bus.latency_us.load(Ordering::Relaxed);
+    let (mut l, mut r) = ([0.; 256], [0.; 256]);
+    // Nothing has played yet. Report the queue it is going to build up.
+    let head = reader.fill(&mut l, &mut r, 48_000);
+    assert_eq!(head, None);
+    reader.track(head, 0, 256, 48_000, delay);
+    assert_eq!(reported(&reader), 10_667 + 5_000);
+    // Frame 4800 belongs to the engine's 200 ms, but arrives and plays later.
+    feed.set_clock(200_000, 4_800, 48_000);
+    feed.publish_for(feed.epoch(), 4_800, &[0.; 512], &[0.; 512]);
+    let head = reader.fill(&mut l, &mut r, 48_000);
+    assert_eq!(head, Some(4_800.));
+    reader.track(head, 230_000, 256, 48_000, delay);
+    assert_eq!(reported(&reader), 35_000);
+    let head = reader.fill(&mut l, &mut r, 48_000);
+    reader.track(head, 235_333, 256, 48_000, delay);
+    assert!(reported(&reader).abs_diff(35_000) <= 1);
+    // An empty queue returns to the estimate, then to the new measured delay.
+    let head = reader.fill(&mut l, &mut r, 48_000);
+    reader.track(head, 240_667, 256, 48_000, delay);
+    assert_eq!(reported(&reader), 15_667);
+    feed.set_clock(300_000, 9_600, 48_000);
+    feed.publish_for(feed.epoch(), 9_600, &[0.; 512], &[0.; 512]);
+    let head = reader.fill(&mut l, &mut r, 48_000);
+    reader.track(head, 304_000, 256, 48_000, delay);
+    assert_eq!(reported(&reader), 9_000);
     Ok(())
 }

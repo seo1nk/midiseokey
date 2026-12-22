@@ -19,13 +19,13 @@ Connect independent keyboards and a separate USB pedal in **MIDI input → Set u
   - **Low-latency bypass** skips high-latency effects while leaving the instrument and built-in reverb active. Instrument latency still counts toward the displayed total.
   - Ships ready-to-play with a built-in sampled **Grand Piano** (`Slot 0`) and **Concert Reverb** (`Slot 1`), plus macOS AudioUnit v2 (`aumu` / `aufx`) hosting & out-of-process quarantine scanning.
 - **Asymmetric A/V Sync & Precision MIDI (`msk-core`, `msk-midi`, `msk-scene`)**
-  - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while `LiveVisualDelayQueue` aligns the visual keyboard & rising bars to `buffer + driver_out + effective_pdc - gpu + obs_offset`.
+  - **Live performance**: zero artificial audio delay (`sample_offset = 0`), while each window reads one shared performance history at its own presentation time. Control follows the Monitor delay. ViewOnly follows the Master delay plus the OBS offset.
   - **SMF playback**: sample-accurate Format 0 / Format 1 playback with variable tempo maps, CA-031 14-bit `CC88` velocity support, `0.25x–2.00x` speed, click-free Seek & A-B Loop via O(log N) **MIDI State Chase**, and a 128-bucket **Note Density Minimap**.
   - **Always-on retrospective MIDI capture with a two-minute save shortcut** (`4.0 MiB` fixed ring buffer) with 5-second silence take splitting and 1-click `960 PPQN` `.mid` export to `./recordings/`.
   - Hardware MIDI feeds audio, recording and drawing through independent SPSC rings. Audio and recording continue while the UI is busy.
   - A recording worker checkpoints a CRC32-protected WAL every second under the OS app data directory (`~/Library/Application Support/midiseokey/recovery/session_<unix_ms>_<pid>.wal` on macOS). On startup, choose **Recover .mid** to export to `./recordings/` or **Discard WAL** to delete that session. Recovery keeps the complete frames up to the first damaged or incomplete frame. Events since the last checkpoint may be missing. Unresolved sessions survive subsequent launches.
 - **Piano controls and separate OBS ViewOnly window in `gpui` 0.3 (`msk-ui`)**
-  - **Falling & Rising modes** for SMF playback. Live keys always produce rising bars, including when playing over a falling SMF. Pause and Stop hide the SMF layer. Both windows share a timeline and keep independent projection buffers.
+  - **Falling & Rising modes** for SMF playback. Live keys always produce rising bars, including when playing over a falling SMF. Pause and Stop hide the SMF layer. Both windows share the performance history and keep independent timing, pedal state and projection buffers.
   - **Anti-flicker Sustain Pedal Ambient** (`PedalSmoother`: `180 ms` attack / `520 ms` release):
     - `Dark` mode: subtle Oklch background gradient shift (`ΔL <= 0.035`).
     - `Transparent` mode: `Alpha = 0` upper playfield + `88 px` localized horizon glow above the 88 keys.
@@ -74,7 +74,7 @@ The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexan
 The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. These controls apply to the current session.
 
 - In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
-- In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response and audio/visual offset.
+- In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response. **Song offset** shifts file playback in both windows.
 - Use **−** and **+** beside **Speed** to step through playback rates. Click the rate to restore 1×. **Set A** and **Set B** mark a practice section. Setting B starts the loop.
 - **Record** starts a full MIDI take. **Stop recording** saves it to `./recordings/`.
 
@@ -282,7 +282,9 @@ Use a second audio output with a matching input that OBS can capture. This can b
 4. **Before going live**, click **Test** on each row. The Monitor tone should be audible locally only. The Master tone should register in OBS only. Both outputs have independent volume, mute and stereo meters. The Master test tone goes to the stream if you are live.
 5. Play a few notes and mute one side at a time. Make a short recording and check the result. Stop the separate send with **Disable Master**.
 
-Monitor and Master currently require distinct device names. The Master uses the first two channels of its device, or a mono downmix on a single-channel device. The separate output buffers audio independently. ViewOnly still shares the control window's timing, so verify sync on a recording before streaming.
+Monitor and Master currently require distinct device names. The Master uses the first two channels of its device, or a mono downmix on a single-channel device. The separate output buffers audio independently. ViewOnly follows the measured Master delay while the send is running, and the Monitor delay otherwise. Seeks, loops and speed changes reach each window with its own sound. If the two devices run at slightly different speeds, the app adjusts Master by up to 0.2% to prevent gaps. It never alters the Monitor.
+
+If the picture and sound still differ on a test recording, adjust **Broadcast → OBS offset** from −100 to +300 ms. Positive values delay the ViewOnly picture for both live playing and songs. Your control window does not move. A negative value cannot show a key before you press it, so delay the audio in OBS if the picture is still late. The offset is saved for your next session.
 
 ### Recover a Master output
 
@@ -297,7 +299,7 @@ MIDI recording and the retrospective buffer continue independently of the Master
 ### Capture the ViewOnly window
 
 1. In **Broadcast**, click **Open ViewOnly** and choose `1280×720`, `1920×1080`, or `1920×360`. For a custom size, click **W** or **H**, type a pixel count and press **Enter**. **Esc** cancels the edit.
-2. On macOS, drag the window or enter **X** and **Y** in logical points relative to the display's top-left corner. **Lock** prevents accidental dragging. The app restores the size, display, position and lock state from `~/Library/Application Support/midiseokey/view-only.json`.
+2. On macOS, drag the window or enter **X** and **Y** in logical points relative to the display's top-left corner. **Lock** prevents accidental dragging. The app restores the size, display, position, lock state and OBS offset from `~/Library/Application Support/midiseokey/view-only.json`.
 3. Choose **Transparent** for alpha or **Green** or **Blue** for keying. Select the **midiseokey — ViewOnly** window in OBS. Keep it on the active desktop. Other windows may cover it.
 4. Check the measured size and shadow status in Control, then verify the source in OBS. On a 2× Mac, an odd pixel dimension may leave one extra pixel at the right or bottom of the outer window. If the displayed `window` dimensions exceed the Metal content size, crop the padding or use even dimensions.
 

@@ -212,11 +212,8 @@ impl AppController {
                 batch.truncate(start);
                 lost = true;
                 input.held = HeldMidi::default();
-                self.delay_queue.discard_port(
-                    input.endpoint.device.port_id(),
-                    self.clock.now_us(),
-                    &mut self.live_tracker,
-                );
+                self.timeline
+                    .discard_port(input.endpoint.device.port_id(), self.clock.now_us());
                 self.status_message =
                     format!("Drawing overflow on {}", input.endpoint.device.port_name());
             } else {
@@ -282,14 +279,13 @@ impl AppController {
         let mut batch = Vec::new();
         let now = self.clock.now_us();
         if visual.drain(&mut batch) {
-            self.delay_queue
-                .discard_port(port, now, &mut self.live_tracker);
+            self.timeline.discard_port(port, now);
         } else {
             for event in batch {
                 held.apply(event);
                 self.draw_live_event(event);
             }
-            self.delay_queue.reset_cc88(port, &mut self.live_tracker);
+            self.timeline.reset_cc88(port);
             held.release(now, port, |event| self.draw_live_event(event));
         }
         self.recorder.disconnect_at(slot, now)?;

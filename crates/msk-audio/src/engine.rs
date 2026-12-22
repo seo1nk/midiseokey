@@ -19,7 +19,9 @@ use crate::scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };
 use crate::slicer::{SubBlockSlicer, is_release_cc};
-use crate::telemetry::{AudioClockDll, AudioTelemetry, AudioTelemetrySnapshot, BlockTelemetry};
+use crate::telemetry::{
+    AudioClockDll, AudioTelemetry, AudioTelemetrySnapshot, BlockTelemetry, Transport,
+};
 use crate::velocity_bridge::{
     VelocityCurveConsumer, VelocityCurvePublisher, create_velocity_curve_bridge,
 };
@@ -602,6 +604,45 @@ fn drain_hardware(
     }
 }
 
+/// Dates each change of the song's course so that displays with different
+/// delays can cross it when they hear it, however late they look.
+#[derive(Default)]
+struct TransportClock {
+    current: Transport,
+    source: Option<u64>,
+    song_us: f64,
+}
+
+impl TransportClock {
+    fn at_block(
+        &mut self,
+        source: u64,
+        playing: bool,
+        loop_range_us: Option<(u64, u64)>,
+        song_us: f64,
+        speed: f64,
+        anchor_us: u64,
+    ) -> Transport {
+        let changed = self.source.replace(source) != Some(source);
+        let previous = std::mem::replace(&mut self.song_us, song_us);
+        // Steady playback only moves backwards where B returns to A.
+        let since_wrap = loop_range_us
+            .filter(|_| playing && song_us < previous)
+            .map(|(a, _)| ((song_us - a as f64).max(0.) / speed).round() as u64);
+        if changed || since_wrap.is_some() {
+            self.current.revision = self.current.revision.wrapping_add(1);
+            self.current.start_us = if changed {
+                anchor_us
+            } else {
+                anchor_us.saturating_sub(since_wrap.unwrap_or(0))
+            };
+        }
+        self.current.playing = playing;
+        self.current.loop_range_us = loop_range_us;
+        self.current
+    }
+}
+
 /// Real-time audio thread processing kernel.
 ///
 /// Strictly lock-free and zero-allocation inside [`Self::process_stereo`] and
@@ -625,6 +666,7 @@ pub struct AudioEngineKernel {
     telemetry: Arc<AudioTelemetry>,
     clock_dll: AudioClockDll,
     total_frames_processed: u64,
+    transport: TransportClock,
     /// Pre-allocated per-block event buffer (never resized on RT thread).
     event_scratch: Vec<SampleAccurateEvent>,
     /// Pre-allocated deinterleaved stereo scratch for `cpal` interleaved callbacks.
@@ -739,6 +781,13 @@ impl AudioEngineKernel {
         let (song_start, transport_base) = self.scheduler.transport_start(
             self.sample_rate, self.total_frames_processed,
         );
+        // Read before advancing. The song may end or loop inside this block.
+        let source = self.scheduler.revision();
+        let playing = self.scheduler.is_playing();
+        let loop_range = self
+            .scheduler
+            .loop_range()
+            .map(|r| (r.start_us, r.end_us));
         self.scheduler.advance_smf_block(
             total_frames,
             self.sample_rate,
@@ -775,6 +824,16 @@ impl AudioEngineKernel {
         let anchor_us =
             self.clock_dll
                 .update(callback_monotonic_us, total_frames, self.sample_rate);
+        self.monitor
+            .set_clock(anchor_us, transport_base.continuous_time_samples, self.sample_rate);
+        let transport = self.transport.at_block(
+            source,
+            playing,
+            loop_range,
+            song_start,
+            self.scheduler.playback_speed(),
+            anchor_us,
+        );
         self.telemetry.publish_block(BlockTelemetry {
             processed_commands: self.processed_commands,
             panic_generation: self.applied_generation,
@@ -782,6 +841,7 @@ impl AudioEngineKernel {
             anchor_frame: transport_base.continuous_time_samples as u64,
             anchor_song_us: song_start.round() as u64,
             playback_speed: self.scheduler.playback_speed(),
+            transport,
             song_position_us: self.scheduler.song_position_us(),
             callback_anchor_us: anchor_us,
             buffer_frames: buffer_frames as u32,
@@ -1014,6 +1074,7 @@ pub fn create_audio_engine(
         telemetry,
         clock_dll: AudioClockDll::default(),
         total_frames_processed: 0,
+        transport: TransportClock::default(),
         event_scratch: Vec::with_capacity(BLOCK_EVENT_SCRATCH_CAPACITY),
         interleaved_left: vec![0.0_f32; INTERLEAVED_SCRATCH_CAPACITY],
         interleaved_right: vec![0.0_f32; INTERLEAVED_SCRATCH_CAPACITY],
@@ -1108,6 +1169,8 @@ impl CallbackSlot {
             kernel.total_frames_processed = 0;
         }
         kernel.clock_dll.reset();
+        // The song stood still between the two devices.
+        kernel.transport.source = None;
         kernel.telemetry.switch_output(
             config.sample_rate,
             config.buffer_frames,
@@ -1127,6 +1190,7 @@ pub struct CpalAudioStream {
     stream: Stream,
     slot: Arc<CallbackSlot>,
     config: AudioEngineConfig,
+    pub(crate) clock: MonotonicClock,
     telemetry: Arc<AudioTelemetry>,
     collector: thread::JoinHandle<()>,
     /// Actual device name opened.
@@ -1249,6 +1313,7 @@ impl CpalAudioStream {
             stream,
             slot,
             config,
+            clock,
             telemetry,
             collector,
             device_name,
@@ -2234,6 +2299,56 @@ mod tests {
         kernel.process_stereo(&mut z_l, &mut z_r, 200_000);
         assert!(handle.telemetry_snapshot().song_position_us >= 2_000_000);
         assert!(handle.collect_garbage() >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn transport_changes_are_dated_even_inside_a_block() -> Result<(), AudioError> {
+        use msk_midi::{load_smf_bytes, write_smf_960_from_events};
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let events = [
+            TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0),
+            TimestampedMidiEvent::note_off(100_000, 0, 60, 0, 0, 0),
+        ];
+        let smf = load_smf_bytes(&write_smf_960_from_events(&events, 960)?)?;
+        let duration = smf.duration_us;
+        handle.load_smf(Arc::new(smf))?;
+        let mut l = [0.; 480];
+        let mut r = [0.; 480];
+        let mut block = 0;
+        let mut run = |handle: &AudioEngineHandle| {
+            kernel.process_stereo(&mut l, &mut r, 1_000_000 + block * 10_000);
+            block += 1;
+            handle.telemetry_snapshot()
+        };
+        let idle = run(&handle);
+        handle.set_playing(true)?;
+        let started = run(&handle);
+        assert!(started.transport_playing);
+        assert_ne!(started.transport_revision, idle.transport_revision);
+        assert_eq!(started.transport_start_us, 1_010_000);
+        assert_eq!(run(&handle).transport_revision, started.transport_revision);
+        // Repeating the present state is not a change.
+        handle.set_playing(true)?;
+        handle.set_playback_speed(1.)?;
+        assert_eq!(run(&handle).transport_revision, started.transport_revision);
+        // Now at 30 ms. B at 34.5 ms falls inside this block, seen in the next.
+        handle.set_ab_loop(Some(AbLoopRange::new(10_000, 34_500, true)?))?;
+        let looped = run(&handle);
+        assert_eq!(looped.transport_start_us, 1_040_000);
+        assert_eq!(looped.loop_range_us, Some((10_000, 34_500)));
+        let wrapped = run(&handle);
+        assert_eq!(wrapped.transport_revision, looped.transport_revision + 1);
+        assert_eq!(wrapped.anchor_song_us, 15_500);
+        assert_eq!(wrapped.transport_start_us, 1_044_500);
+        handle.set_ab_loop(None)?;
+        handle.seek_us(duration - 5_000)?;
+        let ending = run(&handle);
+        assert!(ending.transport_playing && !ending.is_playing);
+        let ended = run(&handle);
+        assert!(!ended.transport_playing);
+        assert_eq!(ended.transport_revision, ending.transport_revision + 1);
+        assert_eq!(run(&handle).transport_revision, ended.transport_revision);
         Ok(())
     }
 }

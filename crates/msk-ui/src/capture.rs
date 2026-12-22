@@ -1,7 +1,7 @@
 //! Persistent ViewOnly geometry. Sizes are physical pixels, origins are logical
 //! coordinates relative to the display on macOS, as expected by GPUI.
 
-use crate::controller::ViewOnlyPreset;
+use crate::controller::{ViewOnlyPreset, clamp_obs_visual_offset_ms};
 use crate::macos_window::{obs_drawable_size, obs_window_position};
 use async_channel::Sender;
 use gpui::{App, AppContext as _, Pixels, Size, Window, px, size};
@@ -15,6 +15,9 @@ pub(crate) struct CaptureSettings {
     pub display: Option<String>,
     #[serde(default)]
     pub locked: bool,
+    /// Picture delay behind the captured sound. Depends on the OBS setup.
+    #[serde(default)]
+    pub offset_ms: f32,
 }
 
 impl Default for CaptureSettings {
@@ -24,6 +27,7 @@ impl Default for CaptureSettings {
             origin: [120.0, 120.0],
             display: None,
             locked: false,
+            offset_ms: 0.,
         }
     }
 }
@@ -31,7 +35,8 @@ impl Default for CaptureSettings {
 impl CaptureSettings {
     fn read(path: &Path) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        let settings: Self = serde_json::from_slice(&bytes)?;
+        let mut settings: Self = serde_json::from_slice(&bytes)?;
+        settings.offset_ms = clamp_obs_visual_offset_ms(settings.offset_ms);
         if !settings.preset.valid() || !settings.origin.iter().all(|v| v.is_finite()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -210,9 +215,19 @@ mod tests {
             origin: [-33.5, 10.0],
             display: Some("external".into()),
             locked: true,
+            offset_ms: 85.,
         };
         settings.save(&path)?;
         assert_eq!(CaptureSettings::read(&path)?, settings);
+        settings.offset_ms = 9_000.;
+        settings.save(&path)?;
+        assert_eq!(CaptureSettings::read(&path)?.offset_ms, 300.);
+        // Files from before the offset was saved.
+        std::fs::write(
+            &path,
+            r#"{"preset":"Hd720","origin":[1.0,2.0],"display":null}"#,
+        )?;
+        assert_eq!(CaptureSettings::read(&path)?.offset_ms, 0.);
         settings.preset = ViewOnlyPreset::Custom(0, 123);
         settings.save(&path)?;
         assert!(CaptureSettings::read(&path).is_err());

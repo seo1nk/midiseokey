@@ -10,7 +10,7 @@
 
 mod strings;
 
-use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO, VisualFrame};
+use crate::controller::{AppController, DEFAULT_KEYBOARD_HEIGHT_RATIO, DisplayTarget, VisualFrame};
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, ColorSpace, Corners, Edges, Entity, Hsla, IntoElement,
     Pixels, Rgba as GpuiRgba, Styled, Window, canvas, fill, linear_color_stop, linear_gradient,
@@ -100,6 +100,14 @@ pub(crate) fn studio_visualizer_element(
     controller: Entity<AppController>,
     show_keys: bool,
 ) -> impl IntoElement {
+    display_element(controller, DisplayTarget::Local, show_keys)
+}
+
+pub(crate) fn display_element(
+    controller: Entity<AppController>,
+    target: DisplayTarget,
+    show_keys: bool,
+) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let viewport = Viewport::new(
@@ -111,7 +119,7 @@ pub(crate) fn studio_visualizer_element(
             // GPUI keeps this entity with the element in this window across frames.
             let projection = window.use_state(cx, |_, _| None);
             let border = projection.update(cx, |slot, cx| {
-                let frame = controller.read(cx).visual_frame();
+                let frame = controller.read(cx).visual_frame(target);
                 let border = ColorTheme::from_id(frame.config.theme_id).key_border;
                 WindowProjection::update(slot, viewport, frame)
                     .ok()

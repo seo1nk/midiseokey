@@ -6,8 +6,7 @@
 //!   [`msk_plugin::BuiltInReverbProcessor`] in Slot 1)
 //! - Hardware MIDI input via [`msk_midi::HardwareMidiInput`] (`midir`) + PC keyboard piano & sustain input
 //! - Always-on [`msk_midi::RetrospectiveMidiBuffer`] + [`msk_midi::MidiWalWriter`] + startup crash recovery
-//! - Unified Falling / Rising [`msk_scene::VisualizerProjector`], [`msk_scene::LiveVisualDelayQueue`],
-//!   and anti-flicker [`msk_core::PedalSmoother`]
+//! - Shared note history with separate local and ViewOnly presentation times and pedals
 //! - Multi-window OBS [`crate::ViewOnlyWindowView`] management with macOS shadow & App Nap guards.
 
 use crate::capture::{CaptureSettings, CaptureSize};
@@ -32,6 +31,7 @@ mod appearance;
 mod broadcast;
 mod input_session;
 mod inputs;
+mod timeline;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
@@ -54,13 +54,14 @@ use msk_plugin::{
     PluginDescriptor, RealtimeAudioProcessor, SimulatedHighPdcFxProcessor,
 };
 use msk_scene::{
-    BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, LiveSyncTiming,
-    LiveVisualDelayQueue, ProjectableNote, VisualizerConfig, compute_smf_visual_time_us,
+    BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, ProjectableNote,
+    VisualizerConfig,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+pub(crate) use timeline::DisplayTarget;
 
 /// Relative directory where explicit recordings, retrospective takes, and crash recoveries are written.
 pub const RECORDINGS_DIR: &str = "recordings";
@@ -74,9 +75,9 @@ pub const PLAYBACK_SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2
 pub const MANUAL_AV_OFFSET_MIN_MS: f32 = -200.0;
 /// Maximum manual SMF playback A/V sync offset in milliseconds (`+300 ms`, PRD §4.3.2).
 pub const MANUAL_AV_OFFSET_MAX_MS: f32 = 300.0;
-/// Minimum live OBS visual pipeline sync offset in milliseconds (`-100 ms`, `docs/architecture.md` §5.2).
+/// Minimum ViewOnly live and playback sync offset in milliseconds (`-100 ms`, `docs/architecture.md` §5.2).
 pub const OBS_VISUAL_OFFSET_MIN_MS: f32 = -100.0;
-/// Maximum live OBS visual pipeline sync offset in milliseconds (`+300 ms`, `docs/architecture.md` §5.2).
+/// Maximum ViewOnly live and playback sync offset in milliseconds (`+300 ms`, `docs/architecture.md` §5.2).
 pub const OBS_VISUAL_OFFSET_MAX_MS: f32 = 300.0;
 
 /// Clamps a manual SMF playback A/V offset to `[-200.0, +300.0]` ms, mapping `NaN` to `0.0`.
@@ -103,7 +104,7 @@ pub fn step_manual_av_offset_ms(current_ms: f32, delta_ms: f32) -> f32 {
     }
 }
 
-/// Clamps a live OBS visual offset to `[-100.0, +300.0]` ms, mapping `NaN` to `0.0`.
+/// Clamps the ViewOnly offset to `[-100.0, +300.0]` ms, mapping `NaN` to `0.0`.
 #[inline]
 #[must_use]
 pub fn clamp_obs_visual_offset_ms(offset_ms: f32) -> f32 {
@@ -114,7 +115,7 @@ pub fn clamp_obs_visual_offset_ms(offset_ms: f32) -> f32 {
     if clamped == 0.0 { 0.0 } else { clamped }
 }
 
-/// Steps a live OBS visual offset by `delta_ms` within `[-100.0, +300.0]` ms,
+/// Steps the ViewOnly offset by `delta_ms` within `[-100.0, +300.0]` ms,
 /// ignoring non-finite deltas.
 #[inline]
 #[must_use]
@@ -425,9 +426,8 @@ pub struct AppController {
     ab_loop_enabled: bool,
     last_song_us: u64,
     manual_av_offset_ms: f32,
-    obs_visual_offset_ms: f32,
 
-    // Visualizer projection, live visual delay queue & pedal smoother
+    // Shared performance history and per-window sampling
     timeline_running: bool,
     control_interval: Option<Duration>,
     capture_interval: Option<Duration>,
@@ -435,14 +435,8 @@ pub struct AppController {
     visualizer_config: VisualizerConfig,
     audio_curve_preset: VelocityCurvePreset,
     visual_curve_preset: VelocityCurvePreset,
-    delay_queue: LiveVisualDelayQueue,
-    live_tracker: LiveNoteStateTracker,
-    pedal_smoother: PedalSmoother,
-    last_pedal_target: f32,
+    timeline: timeline::Timeline,
     hardware_scratch: Vec<TimestampedMidiEvent>,
-    ready_visual_scratch: Vec<msk_scene::ScheduledVisualEvent>,
-    visible_notes: Vec<ProjectableNote>,
-    last_frame_us: u64,
     cached_telemetry: AudioTelemetrySnapshot,
 
     // Instrument & FX rack state
@@ -540,7 +534,6 @@ impl AppController {
             ab_loop_enabled: false,
             last_song_us: 0,
             manual_av_offset_ms: 0.0,
-            obs_visual_offset_ms: 0.0,
             timeline_running: false,
             control_interval: None,
             capture_interval: None,
@@ -548,14 +541,8 @@ impl AppController {
             visualizer_config: VisualizerConfig::default(),
             audio_curve_preset: VelocityCurvePreset::Linear,
             visual_curve_preset: VelocityCurvePreset::Linear,
-            delay_queue: LiveVisualDelayQueue::default(),
-            live_tracker: LiveNoteStateTracker::new(),
-            pedal_smoother: PedalSmoother::default(),
-            last_pedal_target: 0.0,
+            timeline: timeline::Timeline::default(),
             hardware_scratch: Vec::with_capacity(256),
-            ready_visual_scratch: Vec::with_capacity(256),
-            visible_notes: Vec::with_capacity(512),
-            last_frame_us: now_us,
             cached_telemetry,
             available_au_instruments: Arc::from([]),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -671,15 +658,6 @@ impl AppController {
         self.control_scale = window.scale_factor();
     }
 
-    // Both windows read the same MIDI/CC64 state. Prioritize the capture
-    // display's expected presentation time while broadcasting.
-    fn presentation_lead_us(&self) -> u64 {
-        self.capture_interval
-            .or(self.control_interval)
-            .filter(|interval| !interval.is_zero())
-            .map_or(8_333, |interval| interval.as_micros() as u64)
-    }
-
     /// Requested state for the transport controls until the audio engine acknowledges it.
     #[must_use]
     pub fn playing_requested(&self) -> bool {
@@ -693,13 +671,11 @@ impl AppController {
         self.requested_playing.is_some()
             || self.monitor_status().is_some_and(|s| s.pending)
             || self.cached_telemetry.is_playing
-            || !self.delay_queue.is_empty()
-            || !self.live_tracker.spans().is_empty()
-            || (self.pedal_smoother.value() - self.last_pedal_target).abs() > 0.002
+            || self.timeline.active()
     }
 
     // The two display links may run at different refresh rates or stop independently.
-    // Sample one timeline at up to 240 Hz and let GPUI coalesce dirty views at VSync.
+    // Sample both read positions at up to 240 Hz. GPUI coalesces repaints at VSync.
     fn wake_timeline(&mut self, cx: &mut Context<Self>) {
         if self.timeline_running || !self.needs_animation() {
             return;
@@ -730,9 +706,6 @@ impl AppController {
 
     fn advance_timeline(&mut self) {
         let now_us = self.clock.now_us();
-        let dt_sec = ((now_us.saturating_sub(self.last_frame_us)) as f32 * 1e-6).clamp(0.0, 0.1);
-        self.last_frame_us = now_us;
-
         let telemetry = self.telemetry();
         if let Some((handle, _)) = &self.audio
             && handle.commands_applied(&telemetry)
@@ -742,76 +715,47 @@ impl AppController {
         self.cached_telemetry = telemetry;
         self.refresh_app_nap_guard();
 
-        // Drain live visual delay queue aligned with (buffer + driver + effective PDC - GPU + OBS).
-        self.ready_visual_scratch.clear();
-        self.delay_queue
-            .drain_ready(now_us, &mut self.ready_visual_scratch);
-        for ev in self.ready_visual_scratch.drain(..) {
-            self.live_tracker.apply_event(ev);
-        }
-
-        let span_us = (f64::from(self.visualizer_config.time_span_sec) * 1_000_000.0) as u64;
-        let tail_us = if self.visualizer_config.note_style == msk_scene::NoteStyle::LightStrings {
-            msk_scene::TAIL_US
-        } else {
-            0
-        };
-        let prune_cutoff = now_us.saturating_sub(span_us.max(tail_us).saturating_add(50_000));
-        self.live_tracker.prune_before(prune_cutoff);
-
-        let mut cc64 = self.live_tracker.visible_sustain(self.input_layout.visible_channels());
-        self.visible_notes.clear();
+        let local = timeline::Timing::local(&telemetry, self.control_interval);
+        let capture = timeline::Timing::capture(
+            &telemetry,
+            self.audio
+                .as_ref()
+                .and_then(|(_, stream)| stream.master_output_latency_us()),
+            self.monitor_status(),
+            self.capture_interval,
+            self.capture.offset_ms,
+        );
+        self.timeline
+            .follow(&telemetry, self.requested_playing.is_none());
+        self.timeline.advance(
+            &timeline::Tick {
+                now: now_us,
+                config: &self.visualizer_config,
+                channels: self.input_layout.visible_channels(),
+                song: self.song.as_ref(),
+                manual_ms: self.manual_av_offset_ms,
+            },
+            local,
+            capture,
+            self.opening_view_only || self.view_only_window.is_some(),
+        );
         if self.requested_playing.is_none() {
-            self.last_song_us = telemetry.song_position_us;
-            if telemetry.is_playing
-                && let Some(song) = &self.song
-            {
-                self.last_song_us = compute_smf_visual_time_us(
-                    telemetry.anchor_song_us,
-                    telemetry.callback_anchor_us,
-                    now_us.saturating_add(self.presentation_lead_us()),
-                    telemetry.playback_speed,
-                    telemetry.total_output_latency_us(),
-                    (f64::from(self.manual_av_offset_ms) * 1_000.0).round() as i64,
-                );
-                let t = self.last_song_us;
-                let (lo, hi) = match self.visualizer_config.flow_mode {
-                    FlowMode::Rising => (t.saturating_sub(span_us), t),
-                    FlowMode::Falling => (t, t.saturating_add(span_us)),
-                };
-                // The horizon light outlives the physical bar, including in falling mode.
-                let release_lo =
-                    t.saturating_sub((tail_us as f64 * telemetry.playback_speed) as u64);
-                song.project_notes(lo.min(release_lo), hi, &mut self.visible_notes);
-                cc64 = cc64.max(
-                    song.playback
-                        .chase_index
-                        .sustain_for_channels(t, song.visible_channels),
-                );
-            }
+            self.last_song_us = self
+                .timeline
+                .playhead()
+                .filter(|_| telemetry.is_playing)
+                .unwrap_or(telemetry.song_position_us);
         }
-        self.last_pedal_target = f32::from(cc64) / 127.0;
-        self.pedal_smoother.update_cc64(cc64, dt_sec);
     }
 
-    pub(crate) fn visual_frame(&self) -> VisualFrame<'_> {
-        VisualFrame {
-            config: &self.visualizer_config,
-            song_notes: &self.visible_notes,
-            song_time: (self.requested_playing.is_none() && self.cached_telemetry.is_playing)
-                .then_some(self.last_song_us),
-            visible_channels: self.input_layout.visible_channels(),
-            live_styles: &self.live_styles,
-            live_notes: self.live_tracker.spans(),
-            live_time: self.last_frame_us,
-            pedal: self.pedal_smoother.value(),
-            timing: msk_scene::StringTiming {
-                song: self.song.as_ref().map(|song| &song.controls),
-                live: Some(self.live_tracker.controls()),
-                computer: Some(self.live_tracker.computer_controls()),
-                speed: self.cached_telemetry.playback_speed,
-            },
-        }
+    pub(crate) fn visual_frame(&self, target: DisplayTarget) -> VisualFrame<'_> {
+        self.timeline.frame(
+            target,
+            &self.visualizer_config,
+            self.input_layout.visible_channels(),
+            &self.live_styles,
+            self.song.as_ref(),
+        )
     }
 
     /// Refreshes transport telemetry while the visual clock is asleep.
@@ -844,27 +788,7 @@ impl AppController {
     }
 
     fn draw_live_event(&mut self, event: TimestampedMidiEvent) {
-        let snap = self.telemetry();
-        // With no audio stream all latency terms are zero. Keep visual input and recording live.
-        let sr = snap.sample_rate.max(1);
-        if let Ok(timing) = LiveSyncTiming::new(
-            sr,
-            snap.buffer_frames,
-            snap.driver_out_latency_frames,
-            snap.effective_pdc_samples,
-            self.presentation_lead_us(),
-            self.obs_visual_offset_ms,
-        ) {
-            if self.delay_queue.push(event, &timing).is_err() {
-                let port = self.delay_queue.busiest_port().unwrap_or(event.port_id);
-                self.delay_queue
-                    .discard_port(port, self.clock.now_us(), &mut self.live_tracker);
-                if port != event.port_id {
-                    let _ = self.delay_queue.push(event, &timing);
-                }
-                self.status_message = format!("Live visual queue overflow on input {port}");
-            }
-        }
+        self.timeline.ingest(event);
     }
 
     // -------------------------------------------------------------------------
@@ -1017,7 +941,7 @@ impl AppController {
         }
         self.song = Some(song);
         self.song_generation = self.song_generation.wrapping_add(1);
-        self.visible_notes.clear();
+        self.timeline.clear_song();
         self.loaded_smf_name = name;
         self.ab_loop_a_us = None;
         self.ab_loop_b_us = None;
@@ -1079,11 +1003,8 @@ impl AppController {
         for input in &mut self.inputs {
             input.held = HeldMidi::default();
         }
-        self.live_tracker.clear();
-        self.delay_queue.clear();
+        self.timeline.clear();
         self.pc_held = HeldMidi::default();
-        self.pedal_smoother.reset();
-        self.last_pedal_target = 0.0;
         self.requested_playing = Some(false);
         self.refresh_app_nap_guard();
         self.status_message = String::from("All notes silenced");
@@ -1144,23 +1065,27 @@ impl AppController {
         self.set_manual_av_offset_ms(0.0, cx);
     }
 
-    /// Sets the live OBS visual pipeline sync offset (`-100.0..=+300.0` ms, `docs/architecture.md` §5.2).
+    /// Sets the ViewOnly live and playback sync offset (`-100.0..=+300.0` ms, `docs/architecture.md` §5.2).
     pub fn set_obs_visual_offset_ms(&mut self, offset_ms: f32, cx: &mut Context<Self>) {
-        self.obs_visual_offset_ms = clamp_obs_visual_offset_ms(offset_ms);
+        self.capture.offset_ms = clamp_obs_visual_offset_ms(offset_ms);
+        self.save_capture();
+        if self.view_only_window.is_some() {
+            self.advance_timeline();
+        }
         self.status_message = format!(
-            "OBS Visual Offset: {}",
-            format_offset_ms(self.obs_visual_offset_ms)
+            "ViewOnly · Live and playback {}",
+            format_offset_ms(self.capture.offset_ms)
         );
         cx.notify();
     }
 
-    /// Steps the live OBS visual pipeline sync offset by `delta_ms` (`-100.0..=+300.0` ms).
+    /// Steps the ViewOnly live and playback sync offset by `delta_ms` (`-100.0..=+300.0` ms).
     pub fn adjust_obs_visual_offset_ms(&mut self, delta_ms: f32, cx: &mut Context<Self>) {
-        let next = step_obs_visual_offset_ms(self.obs_visual_offset_ms, delta_ms);
+        let next = step_obs_visual_offset_ms(self.capture.offset_ms, delta_ms);
         self.set_obs_visual_offset_ms(next, cx);
     }
 
-    /// Resets the live OBS visual pipeline sync offset to `0.0` ms.
+    /// Resets the ViewOnly live and playback sync offset to `0.0` ms.
     pub fn reset_obs_visual_offset_ms(&mut self, cx: &mut Context<Self>) {
         self.set_obs_visual_offset_ms(0.0, cx);
     }
@@ -1521,10 +1446,7 @@ impl AppController {
             self.clear_vst3_editor();
             self.selected_instrument = InstrumentSelection::BuiltInPiano;
             self.requested_playing = Some(false);
-            self.delay_queue.clear();
-            self.live_tracker.clear();
-            self.pedal_smoother.reset();
-            self.last_pedal_target = 0.0;
+            self.timeline.clear();
         }
         self.audio_warning = warning;
         self.audio_device_name.clone_from(&settings.device_name);
@@ -2010,6 +1932,7 @@ impl AppController {
         }
 
         self.opening_view_only = true;
+        self.advance_timeline();
         let display = self.capture.display.as_deref().and_then(|id| {
             cx.displays()
                 .into_iter()
@@ -2067,6 +1990,7 @@ impl AppController {
                     }
                     Err(err) => this.status_message = format!("ViewOnly open failed: {err}"),
                 }
+                this.advance_timeline();
                 cx.notify();
             });
         })
@@ -2078,6 +2002,7 @@ impl AppController {
         self.view_only_window = None;
         self.capture_size = None;
         self.capture_interval = None;
+        self.timeline.capture = None;
         self.refresh_app_nap_guard();
         self.status_message = "ViewOnly closed".into();
         cx.notify();
@@ -2182,10 +2107,17 @@ impl AppController {
         self.manual_av_offset_ms
     }
 
-    /// Returns the live OBS visual pipeline sync offset in milliseconds (`-100.0..=+300.0`).
+    /// Audio reference for the ViewOnly picture. Disconnected outputs no longer supply timing.
+    pub(crate) fn capture_follows_master(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|(_, stream)| stream.master_output_latency_us().is_some())
+    }
+
+    /// Returns the ViewOnly live and playback sync offset in milliseconds (`-100.0..=+300.0`).
     #[must_use]
     pub const fn obs_visual_offset_ms(&self) -> f32 {
-        self.obs_visual_offset_ms
+        self.capture.offset_ms
     }
 
     /// Returns `true` if explicit MIDI recording is active.
@@ -2416,6 +2348,7 @@ fn piano_routes(
 #[cfg(test)]
 mod tests {
     use msk_audio::AudioEngineConfig;
+    use msk_scene::{LiveSyncTiming, LiveVisualDelayQueue, compute_smf_visual_time_us};
     use super::*;
 
     #[test]

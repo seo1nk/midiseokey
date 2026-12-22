@@ -246,7 +246,9 @@ fn publish(
         let value = channel.iter().fold(0f32, |v, s| v.max(s.abs()));
         peak.store(value.to_bits(), Ordering::Relaxed);
     }
-    state.feed.publish_for(output_epoch, left, right);
+    state
+        .feed
+        .publish_for(output_epoch, start_frame, left, right);
     if !state.tapped.load(Ordering::Acquire) {
         return;
     }
@@ -352,6 +354,11 @@ impl Monitor {
 
     pub fn begin_block(&self, frames: usize) {
         self.state.feed.begin_block(frames);
+    }
+
+    /// Engine time of stream frame zero, measured at the current block.
+    pub fn set_clock(&self, anchor_us: u64, frame: i64, rate: u32) {
+        self.state.feed.set_clock(anchor_us, frame, rate);
     }
 
     pub fn local(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) -> [f32; 2] {

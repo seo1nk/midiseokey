@@ -116,6 +116,7 @@ pub struct SampleAccurateScheduler {
     playback_speed: f64,
     song_pos_us: f64,
     event_cursor: usize,
+    revision: u64,
 
     live_cc88: Cc88StateMachine,
     accepted: AcceptedEvents,
@@ -138,6 +139,7 @@ impl SampleAccurateScheduler {
             playback_speed: 1.0,
             song_pos_us: 0.0,
             event_cursor: 0,
+            revision: 0,
             live_cc88: Cc88StateMachine::new(),
             accepted: AcceptedEvents {
                 live: ActiveVoiceBitset::new(),
@@ -166,6 +168,7 @@ impl SampleAccurateScheduler {
         let old_smf = self.playback.replace(playback);
         let old_ab = self.ab_loop.take();
         self.is_playing = false;
+        self.revision = self.revision.wrapping_add(1);
         self.song_pos_us = 0.0;
         self.event_cursor = 0;
         self.accepted.smf.clear();
@@ -178,12 +181,18 @@ impl SampleAccurateScheduler {
             // Release active SMF notes cleanly on pause without hard-cutting reverb tails.
             self.accepted.release_smf(0, out_events);
         }
+        if self.is_playing != playing {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.is_playing = playing;
     }
 
     /// Updates playback speed multiplier (`0.25..=2.0`).
     pub fn set_playback_speed(&mut self, speed: f64) -> Result<(), AudioError> {
         let validated = TempoMap::validate_speed(speed)?;
+        if self.playback_speed != validated {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.playback_speed = validated;
         Ok(())
     }
@@ -195,6 +204,7 @@ impl SampleAccurateScheduler {
     ) -> Option<Box<PreparedAbLoop>> {
         let prev = self.ab_loop.take();
         self.ab_loop = ab_loop;
+        self.revision = self.revision.wrapping_add(1);
         prev
     }
 
@@ -215,6 +225,7 @@ impl SampleAccurateScheduler {
         }
         self.song_pos_us = seek.target_us as f64;
         self.event_cursor = seek.event_cursor;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Resets voice bitsets and live CA-031 state (called on emergency Panic).
@@ -224,6 +235,13 @@ impl SampleAccurateScheduler {
         self.accepted.hardware.clear();
         self.accepted.smf.clear();
         self.is_playing = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Changes whenever the song stops following its previous straight line.
+    /// Loop wraps are visible from the position itself and are not counted.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn take_event_drops(&mut self) -> u64 {
@@ -238,7 +256,7 @@ impl SampleAccurateScheduler {
         self.loop_range().map_or(rounded, |r| rounded.min(r.end_us - 1))
     }
 
-    fn loop_range(&self) -> Option<AbLoopRange> {
+    pub(crate) fn loop_range(&self) -> Option<AbLoopRange> {
         self.ab_loop.as_ref().map(|ab| ab.range)
             .filter(|r| r.enabled && r.start_us < r.end_us)
     }
@@ -431,6 +449,7 @@ impl SampleAccurateScheduler {
                 self.accepted.release_smf((block_frames - 1) as u32, out_events);
                 self.song_pos_us = end_us;
                 self.is_playing = false;
+                self.revision = self.revision.wrapping_add(1);
             }
         }
         insertion_sort_by_offset(out_events);

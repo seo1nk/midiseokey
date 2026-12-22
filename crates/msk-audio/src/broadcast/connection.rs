@@ -23,13 +23,17 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    fn start(feed: Arc<Feed>, settings: OutputSettings) -> Result<Self, AudioError> {
+    fn start(
+        feed: Arc<Feed>,
+        settings: OutputSettings,
+        clock: msk_midi::MonotonicClock,
+    ) -> Result<Self, AudioError> {
         let (tx, result) = mpsc::channel();
         let target = settings.clone();
         thread::Builder::new()
             .name("msk-master-device".into())
             .spawn(move || {
-                let (candidate, _stream, lifetime) = match prepare(feed, &target) {
+                let (candidate, _stream, lifetime) = match prepare(feed, &target, clock) {
                     Ok(prepared) => prepared,
                     Err(err) => {
                         let _ = tx.send(Err(err));
@@ -73,10 +77,11 @@ impl Pending {
 fn prepare(
     feed: Arc<Feed>,
     settings: &OutputSettings,
+    clock: msk_midi::MonotonicClock,
 ) -> Result<(Candidate, cpal::Stream, mpsc::Receiver<()>), AudioError> {
     let (device, format) = crate::output::resolve(settings)?;
     let config = format.config();
-    let bus = Arc::new(Bus::new(100, false));
+    let bus = Arc::new(Bus::new(100, false, clock));
     let (sender, reader) = channel(feed, bus.clone());
     let stream = match format.sample_format() {
         cpal::SampleFormat::F32 => reader.open::<f32>(&device, &config),
@@ -111,6 +116,17 @@ fn prepare(
 }
 
 impl CpalAudioStream {
+    /// Time from an engine block to its sound on the Master device, in
+    /// microseconds, for display sync. Measured per output buffer from stream
+    /// positions, so it covers the render worker, queue and driver but excludes
+    /// plugin compensation. Before playback it estimates the initial queue.
+    pub fn master_output_latency_us(&self) -> Option<u64> {
+        let bus = &self.master.as_ref()?.bus;
+        bus.check_at(bus.clock.now_us());
+        (!bus.failed.load(Ordering::Acquire))
+            .then(|| u64::from(bus.latency_us.load(Ordering::Relaxed)))
+    }
+
     /// Active or disconnected destination. Its name remains available for explicit retry.
     pub fn master_device(&self) -> Option<&str> {
         self.master.as_ref().map(|d| d.name.as_str())
@@ -139,7 +155,7 @@ impl CpalAudioStream {
             sample_rate: self.sample_rate,
             buffer_frames: 0,
         };
-        self.master_pending = Some(Pending::start(self.feed.clone(), settings)?);
+        self.master_pending = Some(Pending::start(self.feed.clone(), settings, self.clock)?);
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次の実装はSYNC-01の手元とViewOnlyの表示時刻・演奏状態の分離。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はWAV-01のMaster録音。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -98,8 +98,8 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 
 設計書 [第5節](architecture.md#sec-5)・[第7節](architecture.md#sec-7)。OUT-01の出力時刻を用い、配信の確認にはOUT-02を使う。
 
-- [ ] **SYNC-01** 手元とViewOnlyの読取位置、表示予定時刻、押鍵・ペダル状態を独立させる。OBS補正の変更が手元へ影響せず、ライブとSMFの双方に反映される。
-- [ ] **SYNC-02** 別出力機器の時計差、動的なプラグイン遅延、シーク・速度変更・ループ・遮蔽からの復帰に追従する。長時間でずれが累積しないことを確認する。
+- [x] **SYNC-01** 手元とViewOnlyの読取位置、表示予定時刻、押鍵・ペダル状態を独立させる。OBS補正の変更が手元へ影響せず、ライブとSMFの双方に反映される。 [両画面の時刻・ペダル・補正・曲頭と曲末のテスト](../crates/msk-ui/src/controller/timeline/tests.rs)、[同じ履歴を異なる時刻で投影するテスト](../crates/msk-scene/src/strings.rs)、[Masterの遅延推定のテスト](../crates/msk-audio/src/broadcast/tests.rs)で確認。実機とOBS録画での確認はSYNC-03に残す。
+- [x] **SYNC-02** 別出力機器の時計差、動的なプラグイン遅延、シーク・速度変更・ループ・遮蔽からの復帰に追従する。長時間でずれが累積しないことを確認する。 [音声エンジンを動かして両画面を出音中のブロックと照合するテスト](../crates/msk-ui/src/controller/timeline/tests.rs)で、シーク・ループ・速度変更・停止中も差は2 ms未満。[時計差の模擬試験](../crates/msk-audio/src/broadcast/tests.rs)では±300 ppm・10分で音切れ0。OBS補正は[ViewOnlyの設定](../crates/msk-ui/src/capture.rs)として次回起動時に復元する。別々の実機2台とスリープ復帰の確認はSYNC-03に残す。
 - [ ] **SYNC-03** 実機検証。Masterに4096サンプルの遅延を与え、手元の遅延をLAT-03と比較する。OBS録画の冒頭・途中・末尾で出音と鍵盤が±1フレーム以内に収まり、操作UIやMonitor音が入らないことを確認する。
 - [ ] **SYNC-04** Mac／Windowsで透過・クロマキー、複数モニター、プラグイン画面を重ねた状態の連続キャプチャを確認し、環境ごとの制限を残す。
 

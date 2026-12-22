@@ -395,7 +395,7 @@ impl ControlWindowView {
                     )
                     .child(render_offset_stepper(
                         "av-offset",
-                        "Audio / visual offset",
+                        "Song offset · both views",
                         ctrl.manual_av_offset_ms(),
                         ACCENT_GOLD,
                         &self.controller,
@@ -575,7 +575,7 @@ impl ControlWindowView {
 
         let obs_offset_row = render_offset_stepper(
             "obs-offset",
-            "OBS offset",
+            "OBS offset · ViewOnly",
             ctrl_ref.obs_visual_offset_ms(),
             ACCENT_GREEN,
             &ctrl,
@@ -624,6 +624,15 @@ impl ControlWindowView {
                         .on_click(cx.listener(|v, _, _, cx| v.open_routing(cx))),
                     ),
             )
-            .children(geometry_help.map(caption))
+            .child(
+                row()
+                    .gap_4()
+                    .child(caption(if ctrl_ref.capture_follows_master() {
+                        "ViewOnly follows Master · + delays live and song video"
+                    } else {
+                        "ViewOnly follows Monitor · + delays live and song video"
+                    }))
+                    .children(geometry_help.map(|text| caption(text).truncate())),
+            )
     }
 }

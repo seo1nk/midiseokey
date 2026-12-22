@@ -10,7 +10,7 @@ use crate::OutputSettings;
 use crate::arena::{
     DEFAULT_PDC_WARNING_THRESHOLD_MS, MAX_SLOTS, PluginSlot, RoutingPlan, SlotArena,
 };
-use crate::command::{AudioCommand, AudioGarbage};
+use crate::command::{AudioCommand, AudioGarbage, RackEdit};
 use crate::denormal::ScopedDenormalGuard;
 use crate::error::AudioError;
 use crate::latency::{HardwareLatencyInfo, OutputDeviceLatency, query_output_device_latency};
@@ -33,8 +33,8 @@ use msk_core::{
 };
 use msk_midi::{AbLoopRange, HeldMidi, LoadedSmf, MonotonicClock};
 use msk_plugin::{
-    BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES, RealtimeAudioProcessor,
-    SampleAccurateEvent,
+    BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES, PluginCategory,
+    RealtimeAudioProcessor, SampleAccurateEvent,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -249,6 +249,30 @@ impl AudioEngineHandle {
         self.send_command(AudioCommand::SetPart(part))?;
         self.monitor.part_accepted(channel, stems);
         Ok(())
+    }
+
+    /// Change the instrument or the effects of a Part that has its own, without
+    /// reloading the rest of its rack. Slot 0 holds the instrument.
+    pub fn edit_part(&mut self, channel: u8, edit: RackEdit) -> Result<(), AudioError> {
+        if self.monitor.owners().get(usize::from(channel)).is_none_or(|id| *id == 0) {
+            return Err(AudioError::InvalidRoutingPlan(
+                "This Part has no instrument of its own".into(),
+            ));
+        }
+        let fits = match &edit {
+            RackEdit::Insert { slot_id, slot, .. } => {
+                let instrument = slot.processor.category() == PluginCategory::Instrument;
+                *slot_id < MAX_SLOTS && (*slot_id == 0) == instrument
+            }
+            RackEdit::Remove { slot_id } => (1..MAX_SLOTS).contains(slot_id),
+            _ => true,
+        };
+        if !fits {
+            return Err(AudioError::InvalidRoutingPlan(
+                "A Part keeps its instrument in slot 0 and effects in the others".into(),
+            ));
+        }
+        self.send_command(AudioCommand::EditPart(channel, edit))
     }
 
     /// Let Part instruments follow their Parts to new routed channels without
@@ -967,7 +991,9 @@ impl AudioEngineKernel {
                 }
                 AudioCommand::LoadSmf(_) => self.scheduler.load_retirements(),
                 AudioCommand::SetAbLoop(_) => self.scheduler.loop_retirements(),
-                AudioCommand::Seek(_) | AudioCommand::SetPart(_) => 1,
+                AudioCommand::Seek(_)
+                | AudioCommand::SetPart(_)
+                | AudioCommand::EditPart(_, RackEdit::Insert { .. } | RackEdit::Remove { .. }) => 1,
                 AudioCommand::InsertSlot { slot_id, .. }
                 | AudioCommand::RemoveSlot { slot_id, .. } => {
                     usize::from(*slot_id >= MAX_SLOTS || self.arena.is_slot_occupied(*slot_id))

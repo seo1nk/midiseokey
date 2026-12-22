@@ -8,6 +8,90 @@
 use crate::arena::{PluginSlot, RoutingPlan};
 use crate::scheduler::{PreparedAbLoop, PreparedSeek, PreparedSmfPlayback};
 
+/// A change to one rack's instrument or effects that leaves its other slots alone.
+pub enum RackEdit {
+    /// Adds or replaces a prepared processor and sets the new order.
+    Insert {
+        /// Target slot, 0 for the instrument.
+        slot_id: usize,
+        /// Prepared processor.
+        slot: Box<PluginSlot>,
+        /// Order of all slots afterwards. None keeps it and appends a new slot.
+        order: Option<RoutingPlan>,
+    },
+    /// Takes an effect out and frees it off the audio thread.
+    Remove {
+        /// Slot to empty.
+        slot_id: usize,
+    },
+    /// Changes the order of the slots.
+    Reorder(RoutingPlan),
+    /// Skips an effect or brings it back.
+    Bypass {
+        /// Target slot.
+        slot_id: usize,
+        /// `true` to skip it.
+        bypassed: bool,
+    },
+    /// Sets a normalized parameter of a built-in processor.
+    Parameter {
+        /// Target slot.
+        slot_id: usize,
+        /// Parameter of that processor.
+        param_id: u32,
+        /// Value in 0..1.
+        value: f64,
+    },
+}
+
+impl RackEdit {
+    /// Wraps a prepared processor for [`Self::Insert`].
+    #[must_use]
+    pub fn insert(
+        slot_id: usize,
+        processor: Box<dyn msk_plugin::RealtimeAudioProcessor>,
+        order: Option<RoutingPlan>,
+    ) -> Self {
+        Self::Insert {
+            slot_id,
+            slot: Box::new(PluginSlot::new(processor)),
+            order,
+        }
+    }
+}
+
+/// The same change, addressed to the shared rack.
+impl From<RackEdit> for AudioCommand {
+    fn from(edit: RackEdit) -> Self {
+        match edit {
+            RackEdit::Insert {
+                slot_id,
+                slot,
+                order,
+            } => Self::InsertSlot {
+                slot_id,
+                slot,
+                new_routing: order,
+            },
+            RackEdit::Remove { slot_id } => Self::RemoveSlot {
+                slot_id,
+                new_routing: None,
+            },
+            RackEdit::Reorder(plan) => Self::UpdateRouting(plan),
+            RackEdit::Bypass { slot_id, bypassed } => Self::SetSlotBypass { slot_id, bypassed },
+            RackEdit::Parameter {
+                slot_id,
+                param_id,
+                value,
+            } => Self::SetSlotParameter {
+                slot_id,
+                param_id,
+                normalized_value: value,
+            },
+        }
+    }
+}
+
 /// Control commands sent from UI / worker threads to the real-time audio thread via `rtrb`.
 pub enum AudioCommand {
     /// Prepared dry monitor and Master worker for a block-boundary switch.
@@ -19,6 +103,9 @@ pub enum AudioCommand {
     /// Gives one Part its own instrument, or returns it to the shared one.
     #[doc(hidden)]
     SetPart(Box<crate::monitor::NewPart>),
+    /// Changes the rack of the Part on this routed channel.
+    #[doc(hidden)]
+    EditPart(u8, RackEdit),
     /// New routed channel of each Part's instrument, indexed by the old one.
     #[doc(hidden)]
     MoveParts([u8; 16]),
@@ -61,11 +148,8 @@ pub enum AudioCommand {
     SetLiveBypassHighPdc(bool),
     /// Updates the high-PDC warning threshold in milliseconds (default `10.0`).
     SetPdcWarningThresholdMs(f32),
-    /// Refreshes a slot's cached `latency_samples` (e.g., after VST3 `kLatencyChanged`).
-    RefreshSlotLatency {
-        /// Target slot index.
-        slot_id: usize,
-    },
+    /// Refreshes the cached latencies of every rack (e.g., after VST3 `kLatencyChanged`).
+    RefreshLatencies,
     /// Sends a normalized parameter value directly to `slot_id`.
     SetSlotParameter {
         /// Target slot index.
@@ -120,12 +204,13 @@ impl AudioCommand {
             Self::InsertSlot { .. }
                 | Self::RemoveSlot { .. }
                 | Self::SetPart(_)
+                | Self::EditPart(..)
                 | Self::MoveParts(_)
                 | Self::UpdateRouting(_)
                 | Self::SetSlotBypass { .. }
                 | Self::SetLiveBypassHighPdc(_)
                 | Self::SetPdcWarningThresholdMs(_)
-                | Self::RefreshSlotLatency { .. }
+                | Self::RefreshLatencies
                 | Self::SetSlotParameter { .. }
         )
     }
@@ -155,7 +240,7 @@ impl crate::SlotArena {
             }
             AudioCommand::SetLiveBypassHighPdc(enabled) => self.set_live_bypass_high_pdc(enabled),
             AudioCommand::SetPdcWarningThresholdMs(ms) => self.set_pdc_warning_threshold_ms(ms),
-            AudioCommand::RefreshSlotLatency { slot_id } => self.refresh_slot_latency(slot_id),
+            AudioCommand::RefreshLatencies => self.refresh_latencies(),
             AudioCommand::SetSlotParameter {
                 slot_id,
                 param_id,

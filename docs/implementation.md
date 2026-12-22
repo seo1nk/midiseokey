@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はFX-02のVST3エフェクト。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01〜03、FX-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はFX-03の設定の保存と復元。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01〜03、FX-01・02を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -122,7 +122,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 設計書 [第4.2節](architecture.md#sec-4-2)・[第6節](architecture.md#sec-6)。Partと出力先を明示し、音源が1つのときの操作を残す。
 
 - [x] **FX-01** [Parts → Instrument](../README.md#give-each-part-its-own-instrument)でPartごとに内蔵音源、VST3、macOSのAU音源を選べるようにする。別Partの設定変更で既存音源を再ロードしない。Directでは実際の音源を奏者にそのまま返し、Masterだけ遅延をそろえる。Low latencyでは同じ音源をMaster側へ移し、手元は内蔵ピアノにする。[音源のテスト](../crates/msk-audio/tests/part_instruments.rs)で即時応答、整列、並び替え・切り替え時の再ロードなし、押鍵中の変更を確認。[実音源の負荷](latency-measurement.md#part-instruments)では、Analog Lab VとAU、内蔵ピアノの併用でDirectの締切超過0。Analog Lab V 3つはDirectでは間に合わず、Low latencyでは手元・Masterとも欠落0。過負荷は画面に表示する。音源の選択は起動中だけ保持し、保存はFX-03で扱う。UVI Workstationと物理鍵盤2台は未確認。
-- [ ] **FX-02** VST3エフェクトの識別・読み込み、挿入、並べ替え、バイパス、削除を実装する。ピアノ→EQ→リバーブの順で鳴らし、WAV-01とWAV-02に処理結果が残る。
+- [x] **FX-02** [Effects](../README.md#add-vst3-effects)で、共通の音源と専用音源を持つPartのそれぞれにVST3エフェクトを追加し、並べ替え、バイパス、削除できるようにする。音源は再ロードしない。[録音のテスト](../crates/msk-audio/tests/master_recording.rs)でピアノ→EQ→リバーブの結果がMasterとPart別のWAVに残ること、[Partのテスト](../crates/msk-audio/tests/part_instruments.rs)で両方のMonitorでの変更を確認。[FabFilter Pro-Q 4での確認](latency-measurement.md#vst3-effects)では、3つの処理モードでPart別WAVのEQ曲線が一致した。エフェクトの選択は起動中だけ保持し、保存はFX-03で扱う。Master全体へのエフェクトは対象外。Windowsと、Pro-Q 4以外の製品は未確認。
 - [ ] **FX-03** 純正エディタと状態保存・復元を整備する。MacのAU、VST3の各設定を曲とともに開き直し、プラグイン不在時も元の状態を保持する。
 - [ ] **FX-04** 実機検証。大容量音源と高遅延FXを使用し、遅延変更の追従、バイパス後の音源遅延、配信と録音の同時負荷を測る。
 

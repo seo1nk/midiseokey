@@ -1,13 +1,13 @@
 //! WAV-01 offline Master takes against the MIDI clock, the dry monitor and faults.
 use msk_audio::{
     AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, AudioError, MasterRecorder,
-    PluginSlot, SlotArena, WavFormat, WavRequest, WavResult, WavUpdate, create_audio_engine,
-    recover_wav, unfinished_wavs,
+    PluginSlot, RackEdit, RoutingPlan, SlotArena, WavFormat, WavRequest, WavResult, WavUpdate,
+    create_audio_engine, recover_wav, unfinished_wavs,
 };
 use msk_midi::{load_smf_file, recording::RecordingWorker, stamp_raw_midi_message};
 use msk_plugin::{
-    PluginCategory, PluginError, PluginEventKind, ProcessTransportContext, RealtimeAudioProcessor,
-    SampleAccurateEvent, SimulatedHighPdcFxProcessor as Delay,
+    BuiltInReverbProcessor, PluginCategory, PluginError, PluginEventKind, ProcessTransportContext,
+    RealtimeAudioProcessor, SampleAccurateEvent, SimulatedHighPdcFxProcessor as Delay,
 };
 use std::{
     path::Path,
@@ -514,6 +514,110 @@ fn parts_and_master_share_frames_whatever_their_latency_and_entrance() -> TestRe
     let files = [file(""), file("_shared"), file("_part6")];
     assert_eq!(rig.saved(5)?.saved, files);
     assert_eq!(rig.handle.monitor_status().dropped_blocks, 0);
+    Ok(())
+}
+
+/// Stands in for an equalizer that lowers everything by 6 dB.
+struct Eq;
+
+impl RealtimeAudioProcessor for Eq {
+    fn name(&self) -> &str {
+        "Eq"
+    }
+    fn category(&self) -> PluginCategory {
+        PluginCategory::Effect
+    }
+    fn prepare(&mut self, _: f64, _: usize) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn reset(&mut self) {}
+    fn process(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        _: &[SampleAccurateEvent],
+        _: &ProcessTransportContext,
+    ) {
+        l.iter_mut().chain(r).for_each(|s| *s *= 0.5);
+    }
+}
+
+#[test]
+fn an_eq_before_the_reverb_is_in_the_master_and_part_files() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut rig = Rig::new(None)?;
+    let mut keyboards = Vec::new();
+    for slot in 0..2 {
+        keyboards.push(rig.handle.connect_hardware_midi_at(slot)?);
+    }
+    rig.handle.set_part_instrument(1, Some(chain(48_000, 0)?))?;
+    let order = Some(RoutingPlan::from_order(&[0, 3, 2])?);
+    let reverb = || -> TestResult<Box<BuiltInReverbProcessor>> {
+        let mut reverb = Box::new(BuiltInReverbProcessor::new());
+        reverb.prepare(48_000., 512)?;
+        Ok(reverb)
+    };
+    rig.handle
+        .send_command(RackEdit::insert(2, reverb()?, None).into())?;
+    rig.handle
+        .send_command(RackEdit::insert(3, Box::new(Eq), order).into())?;
+    rig.handle
+        .edit_part(1, RackEdit::insert(2, reverb()?, None))?;
+    rig.handle
+        .edit_part(1, RackEdit::insert(3, Box::new(Eq), order))?;
+    let names = ["", "_shared", "_part2"];
+    for (id, split) in [(1, false), (3, true)] {
+        rig.handle.set_split_monitor(split, 1.)?;
+        let mut takes = Vec::new();
+        for (id, bypassed) in [(id, true), (id + 1, false)] {
+            let edit = || RackEdit::Bypass {
+                slot_id: 3,
+                bypassed,
+            };
+            rig.handle.send_command(edit().into())?;
+            rig.handle.edit_part(1, edit())?;
+            // End the fade and the previous tail.
+            let next = rig.frame + 4 * BLOCK;
+            rig.render(next);
+            rig.handle.panic()?;
+            let next = rig.frame + 1;
+            rig.render(next);
+            let start = rig.frame;
+            let request = WavRequest {
+                parts: Some(vec![(0, String::new()), (1, String::new())]),
+                ..request(id, dir.path(), WavFormat::Float32)
+            };
+            rig.wav.begin(&mut rig.handle, request, us(start))?;
+            for (slot, send) in keyboards.iter_mut().enumerate() {
+                let message = [0x90 | slot as u8, 60, 100];
+                let event = stamp_raw_midi_message(&message, us(start), slot as u16 + 1);
+                send(event.ok_or("invalid note")?);
+            }
+            rig.render(start + 8_192);
+            rig.end(start + 8_192)?;
+            rig.render(start + 12_288);
+            let files = names.map(|name| dir.path().join(format!("rec_{id}{name}_0.wav")));
+            assert_eq!(rig.saved(id)?.saved, files);
+            takes.push(files.map(|path| read(&path)));
+        }
+        let eq = takes.pop().ok_or("no take")?;
+        let flat = takes.pop().ok_or("no take")?;
+        for ((flat, eq), name) in flat.into_iter().zip(eq).zip(names) {
+            let (flat, eq) = (flat?, eq?);
+            assert_eq!((flat.len(), eq.len()), (8_192, 8_192));
+            assert!(flat[0][0] > 0.2, "{name} misses the note");
+            assert!(
+                flat[2_048..].iter().any(|s| s[0].abs() > 1e-4),
+                "{name} misses the reverb"
+            );
+            for (i, (flat, eq)) in flat.iter().zip(&eq).enumerate() {
+                let off = (flat[0] * 0.5 - eq[0])
+                    .abs()
+                    .max((flat[1] * 0.5 - eq[1]).abs());
+                assert!(off < 1e-6, "{name} split {split} frame {i}");
+            }
+        }
+    }
     Ok(())
 }
 

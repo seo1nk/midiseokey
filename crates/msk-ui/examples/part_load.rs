@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use msk_plugin::{
         AudioUnitProcessor, BuiltInPianoProcessor, PluginCategory, PluginError, PluginFormat,
         ProcessTransportContext, QuarantineScanOutcome, QuarantineScanner, RealtimeAudioProcessor,
-        SampleAccurateEvent, Vst3Instrument, service_vst3_instances, write_vst3_scan_result,
+        SampleAccurateEvent, Vst3Plugin, service_vst3_instances, write_vst3_scan_result,
     };
     use std::{
         path::PathBuf,
@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         logs.push(rx);
         Box::new(Timed { inner, log })
     };
-    let vst3 = || Vst3Instrument::open(&desc, RATE, 512);
+    let vst3 = || Vst3Plugin::open(&desc, RATE, 512);
     let mut piano = BuiltInPianoProcessor::new();
     piano.prepare(f64::from(RATE), 512)?;
     let mut au = AudioUnitProcessor::open_uid("aumu:dls :appl")?;

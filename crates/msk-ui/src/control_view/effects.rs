@@ -1,0 +1,256 @@
+//! The effects behind the shared instrument or behind a part's own one.
+use super::*;
+use crate::controller::{EffectChoice, EffectInfo};
+
+impl ControlWindowView {
+    pub(super) fn effects_panel(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let part = self.instrument_part.clone();
+        let back = if part.is_some() {
+            Tab::Mixer
+        } else {
+            Tab::Sound
+        };
+        let mut header = row().gap_3().child(
+            action("back")
+                .flex_none()
+                .child(if part.is_some() {
+                    "‹  Parts"
+                } else {
+                    "‹  Sound"
+                })
+                .on_click(cx.listener(move |v, _, _, cx| v.select_tab(back, cx))),
+        );
+        if let Some(name) = self.rack_part_name(cx) {
+            header = header.child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(name),
+            );
+        }
+        header = header.child(
+            pill_btn("to-instrument", "Instrument", false, ACCENT_GOLD)
+                .flex_none()
+                .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Instruments, cx))),
+        );
+        let Some(effects) = ctrl.effects(part.as_ref()) else {
+            return column().w_full().gap_2().child(header).child(caption(
+                "This part shares the instrument and effects in Sound. Choose its own instrument to add effects.",
+            ));
+        };
+        let split = ctrl.monitor_status().is_some_and(|s| s.split);
+        header = header.child(
+            caption(if split {
+                "In Low latency, only Master and WAV have these effects."
+            } else {
+                "You hear these effects. Master and WAV have them too."
+            })
+            .min_w_0()
+            .truncate(),
+        );
+        let instrument = self
+            .current_instrument(cx)
+            .map_or(String::new(), |i| match i {
+                InstrumentSelection::BuiltInPiano => "Grand Piano".into(),
+                InstrumentSelection::AudioUnit { name, .. }
+                | InstrumentSelection::Vst3 { name, .. } => name.clone(),
+            });
+        let mut chain = row().gap_2().flex_wrap().child(
+            div()
+                .text_xs()
+                .text_color(rgb(ACCENT_GOLD))
+                .child(instrument),
+        );
+        let count = effects.len();
+        let reverb = effects.iter().any(|e| e.mix.is_some());
+        for (index, effect) in effects.into_iter().enumerate() {
+            chain = chain
+                .child(caption("→"))
+                .child(self.effect_card(effect, index, count, cx));
+        }
+        column()
+            .w_full()
+            .gap_2()
+            .child(header)
+            .child(chain)
+            .child(self.effect_picker(!reverb, cx))
+    }
+
+    fn effect_card(
+        &self,
+        effect: EffectInfo,
+        index: usize,
+        count: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let slot = effect.slot;
+        let shared_reverb = self.instrument_part.is_none() && effect.mix.is_some();
+        let small = |what: &'static str, label: &'static str, tip: &'static str| {
+            div()
+                .id(format!("{what}-{slot}"))
+                .px(px(6.))
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(BG_BTN_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                .tooltip(hint(tip))
+                .child(label)
+        };
+        let part = self.instrument_part.clone();
+        let moved = |later: bool| {
+            let part = part.clone();
+            cx.listener(move |v: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                v.controller
+                    .update(cx, |c, cx| c.move_effect(part.as_ref(), slot, later, cx))
+            })
+        };
+        let mut card = row()
+            .flex_none()
+            .gap_1()
+            .h(px(32.))
+            .pl_2()
+            .pr_1()
+            .rounded_md()
+            .bg(rgb(BG_BAR))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(
+                div()
+                    .max_w(px(150.))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if effect.on { TEXT_PRIMARY } else { TEXT_MUTED }))
+                    .child(effect.name),
+            );
+        if effect.latency_ms > 0. {
+            let warn = effect.on && (effect.skipped || effect.latency_ms > 10.);
+            let delay = if effect.skipped {
+                "Skipped by low-latency bypass".into()
+            } else {
+                format!("+{:.1} ms", effect.latency_ms)
+            };
+            let color = if warn { ACCENT_AMBER } else { TEXT_MUTED };
+            card = card.child(caption(delay).text_color(rgb(color)));
+        }
+        if let Some(mix) = effect.mix {
+            let set = |percent: u8| {
+                let part = part.clone();
+                cx.listener(move |v: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.set_effect_mix(part.as_ref(), percent, cx))
+                })
+            };
+            card = card
+                .child(small("less", "−", "Less reverb").on_click(set(mix.saturating_sub(5))))
+                .child(caption(format!("{mix}%")).text_color(rgb(ACCENT_GOLD)))
+                .child(small("more", "+", "More reverb").on_click(set((mix + 5).min(100))));
+        }
+        let toggle_part = part.clone();
+        card = card.child(
+            pill_btn(
+                format!("on-{slot}"),
+                if effect.on { "On" } else { "Off" },
+                effect.on,
+                ACCENT_GREEN,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.controller
+                    .update(cx, |c, cx| c.toggle_effect(toggle_part.as_ref(), slot, cx))
+            })),
+        );
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(open) = effect.editor {
+            let part = part.clone();
+            card = card.child(
+                pill_btn(
+                    format!("edit-{slot}"),
+                    if open { "Close" } else { "Edit" },
+                    open,
+                    ACCENT_GOLD,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.toggle_editor(part.clone(), slot, cx))
+                })),
+            );
+        }
+        if index > 0 {
+            card = card.child(small("earlier", "‹", "Move earlier").on_click(moved(false)));
+        }
+        if index + 1 < count {
+            card = card.child(small("later", "›", "Move later").on_click(moved(true)));
+        }
+        if !shared_reverb {
+            card = card.child(small("remove", "×", "Remove").on_click(cx.listener(
+                move |v, _, _, cx| {
+                    v.controller
+                        .update(cx, |c, cx| c.remove_effect(part.as_ref(), slot, cx))
+                },
+            )));
+        }
+        card
+    }
+
+    fn add_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
+        choice: EffectChoice,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let part = self.instrument_part.clone();
+        pill_btn(id, label, false, ACCENT_CYAN).on_click(cx.listener(move |v, _, _, cx| {
+            v.controller
+                .update(cx, |c, cx| c.add_effect(part.as_ref(), &choice, cx))
+        }))
+    }
+
+    fn effect_picker(&self, offer_reverb: bool, cx: &Context<Self>) -> Div {
+        let mut add = row()
+            .gap_1()
+            .flex_wrap()
+            .child(caption("Add").mr_2())
+            .when(offer_reverb, |d| {
+                d.child(self.add_button("add-reverb", "Reverb", EffectChoice::Reverb, cx))
+            });
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            const PAGE_SIZE: usize = 5;
+            let catalog = self.controller.read(cx).vst3_catalog();
+            if !catalog.scanning {
+                let pages = catalog.effects.len().div_ceil(PAGE_SIZE);
+                let page = self.effect_page.min(pages.saturating_sub(1));
+                let shown = catalog.effects.iter().enumerate();
+                for (index, desc) in shown.skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+                    let name: String = desc.name.chars().take(24).collect();
+                    let choice = EffectChoice::Vst3(desc.clone());
+                    add = add.child(self.add_button(("add-vst3", index), name, choice, cx));
+                }
+                if pages > 1 {
+                    add = add.child(
+                        pill_btn(
+                            "next-effects",
+                            format!("Next {}/{pages}", page + 1),
+                            false,
+                            TEXT_MUTED,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.effect_page = (page + 1) % pages;
+                            cx.notify();
+                        })),
+                    );
+                }
+                add = add.children(self.vst3_scan_buttons(cx));
+            }
+            if let Some(status) = &catalog.status {
+                add = add.child(caption(status.clone()).ml_2());
+            }
+        }
+        add
+    }
+}

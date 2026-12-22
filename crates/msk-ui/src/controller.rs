@@ -29,6 +29,7 @@ use msk_audio::{
 };
 mod appearance;
 mod broadcast;
+mod effects;
 mod input_session;
 mod inputs;
 mod instruments;
@@ -37,6 +38,7 @@ mod timeline;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
+pub(crate) use effects::{EffectChoice, EffectInfo};
 pub(crate) use instruments::InstrumentChoice;
 use inputs::LiveInput;
 use msk_core::part::PartId;
@@ -448,6 +450,7 @@ pub struct AppController {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_catalog: Vst3Catalog,
     shared_editor: Option<instruments::Editor>,
+    shared_effects: effects::Chain,
     strain: instruments::Strain,
     selected_instrument: InstrumentSelection,
     piano_volume: u8,
@@ -551,6 +554,7 @@ impl AppController {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_catalog: Vst3Catalog::default(),
             shared_editor: None,
+            shared_effects: effects::Chain::shared(),
             strain: Default::default(),
             selected_instrument: InstrumentSelection::BuiltInPiano,
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
@@ -777,8 +781,7 @@ impl AppController {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if msk_plugin::service_vst3_instances()
             && let Some((handle, _)) = &mut self.audio
-            && let Err(err) =
-                handle.send_command(msk_audio::AudioCommand::RefreshSlotLatency { slot_id: 0 })
+            && let Err(err) = handle.send_command(msk_audio::AudioCommand::RefreshLatencies)
         {
             self.status_message = format!("Could not refresh VST3 latency. {err}");
         }
@@ -1365,9 +1368,11 @@ impl AppController {
         }
         if changed_rate {
             self.shared_editor = None;
+            let chain = effects::Chain::shared();
+            let lost = std::mem::replace(&mut self.shared_effects, chain).has_plugins();
             self.selected_instrument = InstrumentSelection::BuiltInPiano;
-            if self.restore_part_sounds() {
-                warning = Some("Output active. Choose plug-in instruments for parts again.".into());
+            if self.restore_part_sounds() | lost {
+                warning = Some("Output active. Add effects and part plug-ins again.".into());
             }
             self.requested_playing = Some(false);
             self.timeline.clear();
@@ -1396,7 +1401,7 @@ impl AppController {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn scan_vst3_instruments(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
+    pub(crate) fn scan_vst3_plugins(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
         if self.vst3_catalog.scanning {
             return;
         }

@@ -11,8 +11,8 @@ fn main() {
 #[cfg(any(target_os = "macos", windows))]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use msk_plugin::{
-        PluginFormat, QuarantineScanOutcome, QuarantineScanner, RealtimeAudioProcessor,
-        Vst3Instrument, service_vst3_instances, write_vst3_scan_result,
+        PluginFormat, QuarantineScanOutcome, QuarantineScanner, RealtimeAudioProcessor, Vst3Plugin,
+        service_vst3_instances, write_vst3_scan_result,
     };
     use std::path::PathBuf;
     let mut args = std::env::args_os().skip(1);
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let mut silent = false;
     for live in [true, false] {
-        let instrument = Vst3Instrument::open(&desc, 48_000, 512)?;
+        let instrument = Vst3Plugin::open(&desc, 48_000, 512)?;
         println!(
             "Opened {} · {} samples latency",
             instrument.name(),
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(any(target_os = "macos", windows))]
 fn render(
-    instrument: msk_plugin::Vst3Instrument,
+    instrument: msk_plugin::Vst3Plugin,
     live: bool,
     split: bool,
     parts: bool,

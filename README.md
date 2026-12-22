@@ -161,7 +161,7 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
 - The top panel shows the active output. **Estimated output** adds the measured buffer, driver latency and active instrument and effect delays. It shows **Unknown** until the first callback or if driver latency is unavailable. A bypassed FX delay is listed separately and excluded from the estimate.
 - **Late callbacks** counts blocks that took longer to render than the duration of their audio. **Dropped MIDI events** counts losses on the audio path. Check the change in these session counters while playing. See the [measurement procedure](docs/latency-measurement.md) for timing from MIDI input to analog output.
-- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Parts with their own plug-in need it chosen again. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
+- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Parts with their own plug-in need it chosen again, and added effects need to be added again. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
 - The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
 
 ### Open a MIDI file while the app is running
@@ -222,7 +222,7 @@ Open **Sound → Change instrument** to switch sounds. On macOS, choose **Scan A
 3. Choose **Open Editor** to browse presets and adjust the instrument in its own window. If the plug-in starts with an empty rack, load a sound there first. Use **Close Editor** or close the native window to keep playing with the same settings. Switching instruments or quitting discards the current instance.
 4. Return focus to the control window for computer keyboard shortcuts. Play a MIDI keyboard, use the computer keys, or press **Space** to play the current song. Choose **Built-in Grand Piano** to switch back. The FX chain stays in place.
 
-The host uses 32-bit floating-point audio, routes the first main output to stereo, and sends sample-offset notes and mapped MIDI controllers. The scanner’s editor check is advisory. Some editors only become available after the instrument is running. The picker currently supports one audio class per bundle. It does not yet host VST3 effects.
+The host uses 32-bit floating-point audio, routes the first main output to stereo, and sends sample-offset notes and mapped MIDI controllers. The scanner’s editor check is advisory. Some editors only become available after the instrument is running. The picker currently supports one audio class per bundle. VST3 effects are added in [Effects](#add-vst3-effects).
 
 #### Monitor the built-in piano
 
@@ -248,11 +248,33 @@ For example, play a VST3 electric piano on one keyboard and an Audio Unit synth 
 3. Choose **Built-in Grand Piano**, a VST3 or, on macOS, an Audio Unit. **Same as Sound** returns the part to the shared instrument.
 4. Choose what you hear in **Sound → Monitor**. **Direct** plays the real instruments. **Low latency** plays Grand Piano to you and sends the real instruments to Master.
 
+The part keeps its effects when you change its instrument. **Same as Sound** removes them.
+
 Changing one part, reordering parts or switching the monitor does not reload the other instruments. You can change a part’s instrument in either mode, but not while recording WAV. Switch between phrases, because held notes may be cut off. The choices last for this session. Each plug-in loads a separate copy, so large sample libraries use more memory.
 
-In **Direct** you hear each part as soon as its instrument answers, and only Master waits for the slowest one. Computer keys and song playback stay on the shared instrument even when their channels match a live part. A part with its own instrument bypasses the shared reverb.
+In **Direct** you hear each part as soon as its instrument answers, and only Master waits for the slowest one. Computer keys and song playback stay on the shared instrument even when their channels match a live part. A part with its own instrument bypasses the shared effects, including reverb. It has [effects of its own](#add-vst3-effects).
 
 If the latency difference exceeds 131,072 samples, the Master mix goes silent and the app displays a warning. Bypass high-latency effects or return to **Direct** to change the setup. Hardware output and video timing are separate from this plug-in correction.
+
+#### Add VST3 effects
+
+Put an equalizer or another effect between an instrument and its reverb.
+
+1. For the shared instrument, open **Sound → Effects**. For a part with its own instrument, open **Parts**, click the button under **Instrument** and choose **Effects**.
+2. Choose **Scan VST3** if the list is empty, then click an effect under **Add**. It goes before a closing reverb. A part can also add the built-in **Reverb**.
+3. Choose **Edit** to open the effect’s own window. **On** and **Off** compare the sound with and without it. **‹** and **›** change the order, and **×** removes it.
+
+The instrument and the other effects stay loaded through all of these changes. Each instrument can have up to 13 plug-in effects. They need a stereo input and output, and last for this session.
+
+You hear the effects in **Direct**. In **Low latency** you hear Grand Piano without them. Master and WAV files have them in both modes. An effect that delays the sound shows the delay in milliseconds. In **Direct** you hear that delay too, so look for a low-latency or zero-latency setting in the effect. Moving, adding or removing effects is not possible while recording WAV, nor is switching one that adds delay.
+
+To check a trusted effect without sending sound to speakers, run the following command. It plays the built-in piano through the effect and the reverb, then prints how the recorded WAV files differ from the dry sound. Add `"NAME=VALUE"` to set parameters, with values from 0 to 1.
+
+```bash
+cargo run --release -p msk-ui --example vst3_effect -- "/path/to/Effect.vst3"
+```
+
+#### Check an instrument without speakers
 
 To check a trusted instrument without sending sound to speakers, run the following command with its bundle path. The example measures the default preset's output separately for live MIDI and SMF playback, then restores the built-in piano. The `--parts` option adds a second keyboard playing the built-in piano and a 4,096-sample delay on the VST3 path.
 

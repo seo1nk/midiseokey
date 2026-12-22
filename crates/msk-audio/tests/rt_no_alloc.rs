@@ -10,7 +10,7 @@
 #![allow(unsafe_code)]
 
 use msk_audio::{
-    AudioEngineConfig, AudioError, RoutingPlan, create_default_audio_engine,
+    AudioEngineConfig, AudioError, RackEdit, RoutingPlan, create_default_audio_engine,
 };
 use msk_core::{TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset};
 use msk_midi::{AbLoopRange, generate_expressive_piano_demo};
@@ -369,6 +369,23 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
     assert_no_rt_alloc("add a part in direct", || {
         kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
     });
+    let mut reverb = Box::new(msk_plugin::BuiltInReverbProcessor::new());
+    reverb.prepare(48_000., 512)?;
+    let order = msk_audio::RoutingPlan::from_order(&[0, 1])?;
+    handle.edit_part(1, RackEdit::insert(1, reverb, Some(order)))?;
+    assert_no_rt_alloc("fade a part's effect in", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    let bypassed = true;
+    handle.edit_part(1, RackEdit::Bypass { slot_id: 1, bypassed })?;
+    handle.edit_part(1, RackEdit::Reorder(order))?;
+    assert_no_rt_alloc("fade a part's effect out", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    handle.edit_part(1, RackEdit::Remove { slot_id: 1 })?;
+    assert_no_rt_alloc("remove a part's effect", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
     let mut to: [u8; 16] = std::array::from_fn(|i| i as u8);
     to.swap(1, 2);
     handle.move_part_instruments(to)?;
@@ -402,7 +419,7 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
     assert_no_rt_alloc("remove a part in direct", || {
         kernel.process_stereo(&mut l, &mut r, now);
     });
-    // Two part changes and the retired monitor.
-    assert_eq!(handle.collect_garbage(), 3);
+    // Two part changes, a part's effect and the retired monitor.
+    assert_eq!(handle.collect_garbage(), 4);
     Ok(())
 }

@@ -29,7 +29,7 @@ pub use arena::{
     DEFAULT_PDC_WARNING_THRESHOLD_MS, MAX_SLOTS, PdcStatus, PluginSlot, RoutingPlan, SlotArena,
 };
 pub use broadcast::{OutputBus, OutputLevels};
-pub use command::{AudioCommand, AudioGarbage};
+pub use command::{AudioCommand, AudioGarbage, RackEdit};
 pub use denormal::ScopedDenormalGuard;
 pub use engine::{
     AudioEngineConfig, AudioEngineHandle, AudioEngineKernel,

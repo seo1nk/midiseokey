@@ -1,8 +1,8 @@
 //! FX-01 one instrument per Part. The player hears each at once, Master gets
 //! them aligned, and no change elsewhere reloads any of them.
 use msk_audio::{
-    AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, MasterOutput, PluginSlot, SlotArena,
-    create_audio_engine,
+    AudioEngineConfig, AudioEngineHandle, AudioEngineKernel, MasterOutput, PluginSlot, RackEdit,
+    RoutingPlan, SlotArena, create_audio_engine,
 };
 use msk_core::TimestampedMidiEvent;
 use msk_midi::stamp_raw_midi_message;
@@ -65,6 +65,40 @@ impl RealtimeAudioProcessor for Voice {
                 r[event.sample_offset as usize] += self.level;
             }
             let _ = self.seen.send(Seen::Event(self.name, event.kind));
+        }
+    }
+}
+
+/// Two effects whose order can be heard.
+enum Shape {
+    Half,
+    Clip,
+}
+
+impl RealtimeAudioProcessor for Shape {
+    fn name(&self) -> &str {
+        "Shape"
+    }
+    fn category(&self) -> PluginCategory {
+        PluginCategory::Effect
+    }
+    fn prepare(&mut self, _: f64, _: usize) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn reset(&mut self) {}
+    fn process(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        events: &[SampleAccurateEvent],
+        _: &ProcessTransportContext,
+    ) {
+        assert!(events.is_empty());
+        for sample in l.iter_mut().chain(r) {
+            *sample = match self {
+                Self::Half => *sample * 0.5,
+                Self::Clip => sample.min(0.3),
+            };
         }
     }
 }
@@ -355,6 +389,70 @@ fn more_parts_than_helper_threads_stay_aligned_in_both_monitors() -> TestResult 
             assert_eq!(rig.render(8)?[1], [(500, all)], "split {split}");
             assert_eq!(rig.played(), ["a", "b", "c", "d", "e", "f", "shared"]);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_part_changes_its_effects_around_its_instrument_in_both_monitors() -> TestResult {
+    for split in [false, true] {
+        let mut rig = Rig::new(0)?;
+        assert!(
+            rig.handle
+                .edit_part(1, RackEdit::Remove { slot_id: 1 })
+                .is_err()
+        );
+        let own = rig.rack("own", 0.5, 0)?;
+        rig.handle.set_part_instrument(1, Some(own))?;
+        rig.render(1)?;
+        if split {
+            rig.split(true)?;
+        }
+        let half = || Box::new(Shape::Half);
+        assert!(
+            rig.handle
+                .edit_part(1, RackEdit::insert(0, half(), None))
+                .is_err(),
+            "an effect cannot replace the instrument"
+        );
+        let order = |slots: &[u8]| RoutingPlan::from_order(slots);
+        let bypass = |bypassed| RackEdit::Bypass {
+            slot_id: 2,
+            bypassed,
+        };
+        for (edit, level) in [
+            (RackEdit::insert(2, half(), Some(order(&[0, 2])?)), 0.25),
+            (
+                RackEdit::insert(3, Box::new(Shape::Clip), Some(order(&[0, 2, 3])?)),
+                0.25,
+            ),
+            (RackEdit::Reorder(order(&[0, 3, 2])?), 0.15),
+            (bypass(true), 0.3),
+            (RackEdit::Remove { slot_id: 3 }, 0.5),
+            (bypass(false), 0.25),
+        ] {
+            rig.handle.edit_part(1, edit)?;
+            // Let the effect fade in or out.
+            rig.render(4)?;
+            rig.strike(0)?;
+            rig.strike(1)?;
+            let [heard, master] = rig.render(1)?;
+            assert_eq!(master, [(0, level + 0.125)], "split {split}");
+            assert_eq!(heard, if split { vec![] } else { master });
+            assert_eq!(rig.played(), ["own", "shared"]);
+        }
+        // A new instrument keeps the effects.
+        let next = Voice {
+            name: "next",
+            level: 0.25,
+            seen: rig.tx.clone(),
+        };
+        rig.handle
+            .edit_part(1, RackEdit::insert(0, Box::new(next), None))?;
+        rig.render(1)?;
+        assert_eq!(rig.seen(), [Seen::Dropped("own")]);
+        rig.strike(1)?;
+        assert_eq!(rig.render(1)?[1], [(0, 0.125)]);
     }
     Ok(())
 }

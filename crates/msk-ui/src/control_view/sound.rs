@@ -52,6 +52,26 @@ impl ControlWindowView {
                         v.controller.update(cx, AppController::toggle_reverb)
                     })),
             );
+            let count = ctrl.effects(None).map_or(0, |effects| effects.len());
+            header = header.child(
+                row()
+                    .id("effects")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(ACCENT_GOLD))
+                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                    .tooltip(hint("Add an equalizer or other effects"))
+                    .child(if count > 1 {
+                        format!("Effects ({count})  ›")
+                    } else {
+                        "Effects  ›".into()
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.instrument_part = None;
+                        v.select_tab(Tab::Effects, cx);
+                    })),
+            );
         }
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let track = bounds.clone();
@@ -190,7 +210,8 @@ impl ControlWindowView {
                             ACCENT_GOLD,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.controller.update(cx, |c, cx| c.toggle_editor(None, cx))
+                            v.controller
+                                .update(cx, |c, cx| c.toggle_editor(None, 0, cx))
                         })),
                     ),
                 );

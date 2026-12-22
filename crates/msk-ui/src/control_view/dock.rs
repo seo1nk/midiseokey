@@ -6,6 +6,7 @@ use super::*;
 pub(super) enum Tab {
     Sound,
     Instruments,
+    Effects,
     Input,
     Mixer,
     Display,
@@ -68,7 +69,7 @@ impl ControlWindowView {
             (Tab::Display, "Display", DISPLAY),
             (Tab::Broadcast, "Broadcast", BROADCAST),
         ] {
-            let picking = self.tab == Tab::Instruments
+            let picking = matches!(self.tab, Tab::Instruments | Tab::Effects)
                 && tab
                     == if self.instrument_part.is_some() {
                         Tab::Mixer
@@ -121,6 +122,7 @@ impl ControlWindowView {
             Tab::Display => self.display_panel(cx),
             Tab::Broadcast => self.broadcast_panel(cx),
             Tab::Instruments => self.instruments_panel(cx),
+            Tab::Effects => self.effects_panel(cx),
             Tab::Recording => self.recording_panel(cx),
         };
         let mut dock = column()
@@ -262,6 +264,14 @@ impl ControlWindowView {
         self.select_tab(Tab::Instruments, cx);
     }
 
+    /// Name of the part whose rack is on screen.
+    pub(super) fn rack_part_name(&self, cx: &Context<Self>) -> Option<String> {
+        let id = self.instrument_part.as_ref()?;
+        let parts = &self.controller.read(cx).input_layout.parts;
+        let part = parts.iter().find(|p| &p.id == id);
+        Some(part.map_or("Part removed".into(), |p| p.name.clone()))
+    }
+
     /// None while a part shares the instrument chosen in Sound.
     pub(super) fn current_instrument<'a>(
         &self,
@@ -283,13 +293,8 @@ impl ControlWindowView {
     fn instruments_panel(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let part = self.instrument_part.as_ref();
-        let name = part.map(|id| {
-            let parts = &ctrl.input_layout.parts;
-            parts
-                .iter()
-                .find(|p| &p.id == id)
-                .map_or("Part removed".into(), |p| p.name.clone())
-        });
+        let name = self.rack_part_name(cx);
+        let effects = ctrl.effects(part).map(|effects| effects.len());
         let back = if part.is_some() {
             Tab::Mixer
         } else {
@@ -342,6 +347,14 @@ impl ControlWindowView {
                     "Built-in Grand Piano",
                     InstrumentChoice::BuiltInPiano,
                 ))
+                .when_some(effects, |d, count| {
+                    let label = format!("Effects ({count})");
+                    d.child(
+                        pill_btn("to-effects", label, false, ACCENT_GOLD)
+                            .flex_none()
+                            .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Effects, cx))),
+                    )
+                })
                 .child(divider())
                 .child(caption("Optional plug-ins").flex_none())
                 .when_some(title, |d, title| {

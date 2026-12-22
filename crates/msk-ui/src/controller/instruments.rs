@@ -1,5 +1,6 @@
 //! Instruments of the shared rack and of single parts. A part keeps its loaded
 //! instrument across monitor switches, other parts' changes and reordering.
+use super::effects::Chain;
 use super::*;
 
 /// What the player picked, before it is loaded.
@@ -43,6 +44,17 @@ impl Drop for Editor {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Editor {
+    pub fn is_open(&self) -> bool {
+        self.poll.is_some()
+    }
+
+    pub fn latency_samples(&self) -> u32 {
+        self.handle.latency_samples()
+    }
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(super) struct Editor;
 
@@ -50,6 +62,8 @@ pub(super) struct PartSound {
     selection: InstrumentSelection,
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     editor: Option<Editor>,
+    /// They stay when the part changes its instrument.
+    pub(super) effects: Chain,
 }
 
 /// Whether the player's own sound breaks up, judged once per second.
@@ -128,12 +142,21 @@ impl AppController {
             .map(|(handle, _)| handle.monitor_status())
     }
 
+    /// Whether anything sounds that did not come with the app.
+    pub(crate) fn uses_plugins(&self) -> bool {
+        let plugin = |s: &InstrumentSelection| *s != InstrumentSelection::BuiltInPiano;
+        plugin(&self.selected_instrument)
+            || self.shared_effects.has_plugins()
+            || self
+                .part_sounds
+                .values()
+                .any(|s| plugin(&s.selection) || s.effects.has_plugins())
+    }
+
     /// Present if there is a choice between hearing the instruments and the dry
     /// built-in piano.
     pub(crate) fn monitor_status(&self) -> Option<msk_audio::MonitorStatus> {
-        let plugin = |s: &InstrumentSelection| *s != InstrumentSelection::BuiltInPiano;
-        let choice = plugin(&self.selected_instrument)
-            || self.part_sounds.values().any(|s| plugin(&s.selection));
+        let choice = self.uses_plugins();
         self.engine_monitor()
             .filter(|status| choice || status.split || status.pending)
     }
@@ -252,6 +275,16 @@ impl AppController {
             .filter(|_| parts.len() > 1)
             .ok_or("This part is no longer assigned.")?;
         let name = parts[index].name.clone();
+        if self.part_sounds.contains_key(id) && !matches!(choice, InstrumentChoice::Shared) {
+            let Loaded { processor, sound } = self.load(choice)?;
+            self.edit_rack(Some(id), msk_audio::RackEdit::insert(0, processor, None))?;
+            let title = sound.selection.display_name();
+            if let Some(current) = self.part_sounds.get_mut(id) {
+                current.selection = sound.selection;
+                current.editor = sound.editor;
+            }
+            return Ok(format!("{name} · {title}"));
+        }
         let loaded = match choice {
             InstrumentChoice::Shared => None,
             choice => Some(self.load(choice)?),
@@ -276,11 +309,17 @@ impl AppController {
         let title = sound
             .as_ref()
             .map_or("same as Sound".into(), |s| s.selection.display_name());
-        match sound {
+        let previous = match sound {
             Some(sound) => self.part_sounds.insert(id.clone(), sound),
             None => self.part_sounds.remove(id),
         };
-        Ok(format!("{name} · {title}"))
+        let lost = previous.is_some_and(|sound| !sound.effects.is_empty());
+        let note = if lost {
+            ". Its effects were removed."
+        } else {
+            ""
+        };
+        Ok(format!("{name} · {title}{note}"))
     }
 
     fn load(&self, choice: &InstrumentChoice) -> Result<Loaded, String> {
@@ -300,6 +339,7 @@ impl AppController {
                     sound: PartSound {
                         selection: InstrumentSelection::BuiltInPiano,
                         editor: None,
+                        effects: Chain::new(),
                     },
                 })
             }
@@ -318,6 +358,7 @@ impl AppController {
                             vendor: desc.vendor.clone(),
                         },
                         editor: None,
+                        effects: Chain::new(),
                     },
                 })
             }
@@ -327,21 +368,7 @@ impl AppController {
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             InstrumentChoice::Vst3(desc) => {
-                if self.vst3_catalog.scanning
-                    || !self.vst3_catalog.instruments.contains(desc)
-                    || !vst3_catalog::remains_verified(desc)
-                {
-                    return Err("VST3 verification changed. Scan VST3 again.".into());
-                }
-                let instrument = msk_plugin::Vst3Instrument::open(
-                    desc,
-                    self.sample_rate,
-                    MAX_PLUGIN_BLOCK_FRAMES,
-                )
-                .map_err(|err| format!("VST3 open failed ({}). {err}", desc.name))?;
-                let editor = instrument
-                    .editor_handle()
-                    .map(|handle| Editor { handle, poll: None });
+                let (instrument, editor) = self.open_vst3(desc)?;
                 Ok(Loaded {
                     processor: Box::new(instrument),
                     sound: PartSound {
@@ -351,10 +378,29 @@ impl AppController {
                             vendor: desc.vendor.clone(),
                         },
                         editor,
+                        effects: Chain::new(),
                     },
                 })
             }
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn open_vst3(
+        &self,
+        desc: &PluginDescriptor,
+    ) -> Result<(msk_plugin::Vst3Plugin, Option<Editor>), String> {
+        let catalog = &self.vst3_catalog;
+        let known = catalog.instruments.contains(desc) || catalog.effects.contains(desc);
+        if catalog.scanning || !known || !vst3_catalog::remains_verified(desc) {
+            return Err("VST3 verification changed. Scan VST3 again.".into());
+        }
+        let plugin = msk_plugin::Vst3Plugin::open(desc, self.sample_rate, MAX_PLUGIN_BLOCK_FRAMES)
+            .map_err(|err| format!("VST3 open failed ({}). {err}", desc.name))?;
+        let editor = plugin
+            .editor_handle()
+            .map(|handle| Editor { handle, poll: None });
+        Ok((plugin, editor))
     }
 
     /// Lets instruments follow their parts into `layout` without reloading.
@@ -383,7 +429,9 @@ impl AppController {
     pub(super) fn restore_part_sounds(&mut self) -> bool {
         let mut lost = false;
         for (id, sound) in std::mem::take(&mut self.part_sounds) {
-            lost |= sound.selection != InstrumentSelection::BuiltInPiano
+            let plugin = sound.selection != InstrumentSelection::BuiltInPiano;
+            lost |= plugin || !sound.effects.is_empty();
+            lost |= plugin
                 || self
                     .set_part_sound(&id, &InstrumentChoice::BuiltInPiano)
                     .is_err();
@@ -393,32 +441,40 @@ impl AppController {
 
     pub(super) fn close_editors(&mut self) {
         self.shared_editor = None;
-        for sound in self.part_sounds.values_mut() {
+        let parts = self.part_sounds.values_mut().map(|sound| {
             sound.editor = None;
+            &mut sound.effects
+        });
+        for chain in parts.chain([&mut self.shared_effects]) {
+            chain.editors().for_each(|editor| *editor = None);
         }
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl AppController {
-    fn editor_mut(&mut self, part: Option<&PartId>) -> Option<&mut Editor> {
+    /// The window of a plug-in in the part's rack. Slot 0 is the instrument.
+    fn editor_mut(&mut self, part: Option<&PartId>, slot: u8) -> Option<&mut Editor> {
+        if slot > 0 {
+            return self.chain_mut(part)?.find_mut(slot)?.editor.as_mut();
+        }
         match part {
             Some(id) => self.part_sounds.get_mut(id)?.editor.as_mut(),
             None => self.shared_editor.as_mut(),
         }
     }
 
-    /// Whether the plug-in window is open, or None if there is none to open.
+    /// Whether the instrument's window is open, or None if there is none to open.
     pub(crate) fn editor_open(&self, part: Option<&PartId>) -> Option<bool> {
         let editor = match part {
             Some(id) => self.part_sounds.get(id)?.editor.as_ref(),
             None => self.shared_editor.as_ref(),
         };
-        editor.map(|editor| editor.poll.is_some())
+        editor.map(Editor::is_open)
     }
 
-    pub(crate) fn toggle_editor(&mut self, part: Option<PartId>, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor_mut(part.as_ref()) else {
+    pub(crate) fn toggle_editor(&mut self, part: Option<PartId>, slot: u8, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor_mut(part.as_ref(), slot) else {
             return;
         };
         if editor.poll.take().is_some() {
@@ -441,7 +497,7 @@ impl AppController {
                     .timer(Duration::from_millis(33))
                     .await;
                 let visible = this.update(cx, |ctrl, cx| {
-                    let Some(editor) = ctrl.editor_mut(target.as_ref()) else {
+                    let Some(editor) = ctrl.editor_mut(target.as_ref(), slot) else {
                         return false;
                     };
                     if editor.handle.poll() {
@@ -456,7 +512,7 @@ impl AppController {
                 }
             }
         });
-        if let Some(editor) = self.editor_mut(part.as_ref()) {
+        if let Some(editor) = self.editor_mut(part.as_ref(), slot) {
             editor.poll = Some(poll);
         }
         cx.notify();

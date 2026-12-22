@@ -52,4 +52,4 @@ mod vst3_stream;
 #[cfg(any(target_os = "macos", windows))]
 mod vst3_host;
 #[cfg(any(target_os = "macos", windows))]
-pub use vst3_host::{Vst3EditorHandle, Vst3Instrument, service_vst3_instances};
+pub use vst3_host::{Vst3EditorHandle, Vst3Plugin, service_vst3_instances};

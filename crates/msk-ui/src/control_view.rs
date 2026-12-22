@@ -5,6 +5,7 @@
 
 mod audio_panel;
 mod dock;
+mod effects;
 mod icons;
 mod inputs;
 mod part_name;
@@ -117,12 +118,14 @@ pub struct ControlWindowView {
     show_song_parts: Option<bool>,
     part_style: Option<part_style::Editor>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
-    #[cfg(target_os = "macos")]
-    /// Whose instrument the Instruments tab changes. None is the shared one.
+    /// Whose rack the Instruments and Effects tabs change. None is the shared one.
     instrument_part: Option<msk_core::part::PartId>,
+    #[cfg(target_os = "macos")]
     au_page: usize,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_page: usize,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    effect_page: usize,
     capture_edit: Option<(CaptureField, String)>,
     picking_midi: bool,
     audio_panel: Option<audio_panel::AudioPanel>,
@@ -173,11 +176,13 @@ impl ControlWindowView {
             show_song_parts: None,
             part_style: None,
             dragging: None,
-            #[cfg(target_os = "macos")]
             instrument_part: None,
+            #[cfg(target_os = "macos")]
             au_page: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_page: 0,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            effect_page: 0,
             capture_edit: None,
             picking_midi: false,
             audio_panel: None,
@@ -437,6 +442,25 @@ impl ControlWindowView {
             )
     }
 
+    /// Scans for instruments and effects alike.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn vst3_scan_buttons(&self, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+        let button = |id: &'static str, label: &'static str, color, retry_failed| {
+            pill_btn(id, label, false, color).on_click(cx.listener(move |view, _, _, cx| {
+                view.vst3_page = 0;
+                view.effect_page = 0;
+                view.controller.update(cx, |controller, cx| {
+                    controller.scan_vst3_plugins(retry_failed, cx)
+                });
+            }))
+        };
+        let mut buttons = vec![button("scan-vst3", "Scan VST3", ACCENT_CYAN, false)];
+        if self.controller.read(cx).vst3_catalog().can_retry {
+            buttons.push(button("retry-vst3", "Retry failed VST3", TEXT_MUTED, true));
+        }
+        buttons
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn render_vst3_picker(&self, cx: &Context<Self>) -> Div {
         const PAGE_SIZE: usize = 3;
@@ -444,28 +468,7 @@ impl ControlWindowView {
         let catalog = controller.vst3_catalog();
         let mut row = div().flex().flex_wrap().items_center().gap_1();
         if !catalog.scanning {
-            row = row.child(
-                pill_btn("scan-vst3", "Scan VST3", false, ACCENT_CYAN).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        view.vst3_page = 0;
-                        view.controller.update(cx, |controller, cx| {
-                            controller.scan_vst3_instruments(false, cx)
-                        });
-                    },
-                )),
-            );
-            if catalog.can_retry {
-                row = row.child(
-                    pill_btn("retry-vst3", "Retry failed VST3", false, TEXT_MUTED).on_click(
-                        cx.listener(|view, _, _, cx| {
-                            view.vst3_page = 0;
-                            view.controller.update(cx, |controller, cx| {
-                                controller.scan_vst3_instruments(true, cx);
-                            });
-                        }),
-                    ),
-                );
-            }
+            row = row.children(self.vst3_scan_buttons(cx));
             let pages = catalog.instruments.len().div_ceil(PAGE_SIZE);
             let page = self.vst3_page.min(pages.saturating_sub(1));
             let start = page * PAGE_SIZE;
@@ -518,7 +521,7 @@ impl ControlWindowView {
                         ACCENT_GOLD,
                     )
                     .on_click(move |_, _, cx| {
-                        ctrl.update(cx, |ctrl, cx| ctrl.toggle_editor(part.clone(), cx))
+                        ctrl.update(cx, |ctrl, cx| ctrl.toggle_editor(part.clone(), 0, cx))
                     }),
                 );
             } else {

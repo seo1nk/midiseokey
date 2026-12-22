@@ -108,3 +108,24 @@ MacBook Airの内蔵スピーカーを48 kHzで無音で開き、3つのPartで�
 - Low latencyの処理時間はMaster側の値で、手元の音はこれを待たない。補助スレッドで同時に処理するため、実際に待つ時間は合計より短い。合計で最大16 msかかった回もあったが、Masterのキューで吸収した。Part別の音源を順に処理していた変更前は、同じ条件でMasterが1,326ブロック欠落した。
 
 UVI Workstationなどの大容量音源、USB鍵盤、描画とOBSの併用、長時間の演奏は、この測定の対象外。
+
+<a id="vst3-effects"></a>
+
+## 2026-12-22 VST3エフェクトの確認
+
+FabFilter Pro-Q 4（評価期間中）を音声出力なしで動かし、48 kHz・64フレームで録音したWAVをエフェクトなしの音と比べた。Pro-Q 4のバンド1を1 kHz、−30 dBに設定した。
+
+`cargo run --release -p msk-ui --example vst3_effect -- "/Library/Audio/Plug-Ins/VST3/FabFilter Pro-Q 4.vst3" "Band 1 Used=1" "Band 1 Gain=0"`
+
+| 処理モード | 申告遅延 | Part別WAVの1 kHz | 同500 Hz・2 kHz |
+|---|---:|---:|---:|
+| Zero Latency | 0フレーム | −30.0 dB | −14.5 dB |
+| Natural Phase | 320フレーム（6.7 ms） | −30.0 dB | −14.5 dB |
+| Linear Phase | 9,216フレーム（192 ms） | −30.0 dB | −14.5 dB |
+
+- 初期設定のPro-Q 4は、音を1サンプルも変えなかった。
+- ピアノ→EQ→リバーブのMaster WAVでも、1 kHzが約31 dB下がった。
+- 1ブロック（1.33 ms）の処理時間は、中央値が0.001〜0.004 ms。Linear Phaseでは1回だけ約1.6 msかかった。奏者が直接聴くならZero Latencyが適する。
+- 純正の画面はアプリから開けた。評価期間の案内が表示されたが、音の制限はなかった。
+
+実機のスピーカーでの聴き比べ、複数のエフェクトを重ねた負荷、Windowsは対象外。

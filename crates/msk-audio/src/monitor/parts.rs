@@ -3,7 +3,7 @@
 //! Part reloads them. All storage is prepared on the control thread.
 use super::{SHARED_STEM, State, Stem, Tap, TapSwitch, crew::Crew};
 use crate::{
-    AudioCommand, AudioError, AudioGarbage, SlotArena,
+    AudioCommand, AudioError, AudioGarbage, RackEdit, SlotArena,
     arena::PdcStatus,
     slicer::{hardware_channel, on_channel},
 };
@@ -241,6 +241,21 @@ impl Parts {
                 std::mem::swap(slot, &mut part.branch);
                 Some(AudioGarbage::Part(part))
             }
+            AudioCommand::EditPart(channel, edit) => {
+                match &mut self.branches[usize::from(channel & 15)] {
+                    Some(branch) => {
+                        let retired = branch.arena.apply_command(edit.into());
+                        // A new built-in piano too leaves its level to the Part.
+                        branch.arena.set_hardware_mix(&[[1.; 2]; 16]);
+                        retired.map(AudioGarbage::Slot)
+                    }
+                    // The Part gave up its instrument in the meantime.
+                    None => match edit {
+                        RackEdit::Insert { slot, .. } => Some(AudioGarbage::Slot(slot)),
+                        _ => None,
+                    },
+                }
+            }
             AudioCommand::MoveParts(to) => {
                 self.reorder(&to);
                 None
@@ -256,9 +271,7 @@ impl Parts {
                         AudioCommand::SetPdcWarningThresholdMs(ms) => {
                             part.arena.set_pdc_warning_threshold_ms(*ms)
                         }
-                        AudioCommand::RefreshSlotLatency { slot_id } => {
-                            part.arena.refresh_slot_latency(*slot_id)
-                        }
+                        AudioCommand::RefreshLatencies => part.arena.refresh_latencies(),
                         _ => {}
                     }
                 }

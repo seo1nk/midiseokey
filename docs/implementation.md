@@ -2,7 +2,7 @@
 
 2026-12-21 · [PRD](prd.md) · [詳細設計](architecture.md) · [操作ガイド](../README.md)
 
-**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はFXの音源と後段エフェクト。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01〜03を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
+**次はSYNC-03の実機でのOBS録画による同期検証。次の実装はFX-02のVST3エフェクト。** LAT-01・02、PART-01〜04、MIDI-01〜06、VIS-01・02、OUT-01〜04、SYNC-01・02、WAV-01〜03、FX-01を実装済み。MIDI-07のUSB鍵盤2台での確認は未実施。LAT-03・04は[事前確認と負荷テストの記録](latency-measurement.md)を基に、USB鍵盤と有線出力の実機検証を続ける。LAT-05はWindowsでの作業が残る。
 
 [独立した複数のキーボードを使う場合](prd.md#keyboards)は、次の順で動作確認する。
 
@@ -90,7 +90,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 - [x] **OUT-01** [Sound → Monitor](../crates/msk-ui/src/control_view/sound.rs)からDirectとLow latencyを切り替える。既定では全Partで1音源を共有する。通常時の1回描画、分離時のVST3相当の処理停止・復帰、4096サンプルの遅延、緊急消音を[自動テスト](../crates/msk-audio/tests/monitor.rs)で確認。[切替中の音声コールバック内のメモリ確保・解放ゼロ](../crates/msk-audio/tests/rt_no_alloc.rs)も確認。Macの[メモリ内検証](../crates/msk-ui/examples/vst3_render.rs)ではAnalog Lab Vと内蔵ピアノの分離でライブMIDI・SMFとも欠落0。USB鍵盤からアナログ出力までの実測はLAT-03で行う。
 - [x] **OUT-02** [Broadcast → Audio routing](../crates/msk-ui/src/control_view/audio_panel/routing.rs)で同一サンプルレートの別機器を選び、Masterだけを送る。出力別の音量・ミュート・メーター・試聴を実装。[自動テスト](../crates/msk-audio/src/broadcast/tests.rs)で両経路の分離、バッファ長の違い、消音とキュー不足を確認。Macでは同じ内蔵機器で2本の無音ストリームを検証。実際の別機器・Windowsでの確認と[OBS収録](../README.md#send-master-audio-to-obs)は未実施。
 - [x] **OUT-03** [配信機器の接続処理](../crates/msk-audio/src/broadcast/connection.rs)を音声・UIから分離。過負荷時は古い音声を破棄して自動復帰し、切断時は[Retry Master](../crates/msk-ui/src/control_view/audio_panel/routing.rs)で同じ機器に再接続する。[負荷試験](../crates/msk-audio/tests/monitor.rs)で分離時の内蔵音と基準音がサンプル単位で一致し、通常・直近のMIDIが全件残ることを確認。[出力停止・再接続・キャンセル試験](../crates/msk-audio/src/broadcast/tests.rs)ではMacの無音ストリームで障害を模擬。別機器の物理抜線とOBSでの復帰確認は未実施。
-- [x] **OUT-04** [Parts → Low latency Master](../README.md#align-live-parts-on-master)で共通VST3＋FXとPart専用の内蔵ピアノを併用し、[Master側](../crates/msk-audio/src/monitor/parts.rs)で遅延差を補正する。[2入力の回帰テスト](../crates/msk-audio/tests/master_pdc.rs)で720・144サンプルの同時打鍵、FXバイパス後の逆転、Monitorとの分離と緊急消音を確認。Macの[メモリ内検証](../crates/msk-ui/examples/vst3_render.rs)ではAnalog Lab Vの48サンプルと検証用FXの4,096サンプルを合わせ、48 kHzでMasterは86.33 ms、Monitorに追加した補正は0サンプル。ライブMIDI・SMFとも欠落0。実機の出音とOBS録画はSYNC-03、複数の異なる外部音源の割り当てはFX-01で扱う。
+- [x] **OUT-04** [Parts → Instrument](../README.md#give-each-part-its-own-instrument)で共通VST3＋FXとPart専用の内蔵ピアノを併用し、[Master側](../crates/msk-audio/src/monitor/parts.rs)で遅延差を補正する。[2入力の回帰テスト](../crates/msk-audio/tests/master_pdc.rs)で720・144サンプルの同時打鍵、FXバイパス後の逆転、Monitorとの分離と緊急消音を確認。Macの[メモリ内検証](../crates/msk-ui/examples/vst3_render.rs)ではAnalog Lab Vの48サンプルと検証用FXの4,096サンプルを合わせ、48 kHzでMasterは86.33 ms、Monitorに追加した補正は0サンプル。ライブMIDI・SMFとも欠落0。実機の出音とOBS録画はSYNC-03、複数の異なる外部音源の割り当てはFX-01で追加した。
 
 <a id="sync"></a>
 
@@ -112,7 +112,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 設計書 [第8.2節](architecture.md#sec-8-2)。まずOUT-01のMasterを録音し、OUT-04の補正を個別WAVに適用する。
 
 - [x] **WAV-01** MIDIのみ、WAVのみ、両方を選べるようにする。MasterのFX後を24 bit PCMまたは32 bit floatで保存し、Monitor専用音を含めない。[録音テスト](../crates/msk-audio/tests/master_recording.rs)でDirectとLow latencyの両方について、FXの遅延補正、MIDIと共通の起点、停止直前の音、内蔵ピアノの除外を確認。過負荷、出力停止、保存先の異常では完成ファイルを作らない。Macの内蔵出力で10秒の無音録音と、アプリからの録音・停止・録音中の終了を確認。外部音源と長時間録音は未確認。
-- [x] **WAV-02** Part別WAVの出力を追加する。個別FX後と全体ミックスを同じ起点・長さで保存し、遅れて入ったPartの無音と音源遅延を確認する。[3入力のテスト](../crates/msk-audio/tests/master_recording.rs)で703・61・0サンプルの経路の打鍵位置、遅れて入るPart、停止直前の同時打鍵、全ファイルの和とMasterの一致を確認。分離できるのはLow latencyで専用の内蔵ピアノを持つPart。VST3を共有するPart、PC鍵盤、再生曲は1つのファイルにまとまる。内蔵ピアノだけで演奏する構成とPartごとの外部音源はFX-01で対応する。
+- [x] **WAV-02** Part別WAVの出力を追加する。個別FX後と全体ミックスを同じ起点・長さで保存し、遅れて入ったPartの無音と音源遅延を確認する。[3入力のテスト](../crates/msk-audio/tests/master_recording.rs)で703・61・0サンプルの経路の打鍵位置、遅れて入るPart、停止直前の同時打鍵、全ファイルの和とMasterの一致を確認。分離できるのは専用の音源を持つPartで、DirectとLow latencyの両方に対応する。音源を共有するPart、PC鍵盤、再生曲は1つのファイルにまとまる。
 - [x] **WAV-03** バックグラウンド書き込み、ヘッダの定期更新、4 GiBを超える録音と復旧を実装する。ディスク満杯・強制終了・書き込み遅延でも不完全な出力を明示し、復旧可否を[障害ごとの表](architecture.md#wav-recovery)に記録する。[録音テスト](../crates/msk-audio/tests/master_recording.rs)で、録音中のプロセスを強制終了したファイルの復旧と打鍵位置、録音中のファイルを触らないこと、小さなディスクを満杯にしたときの保存を確認。4 GiB超は疎ファイルで確認し、同じヘッダのファイルを`afinfo`と`ffprobe`で読めた。アプリの起動時の復旧と通知も確認。実際の数時間の録音と電源断は未確認。
 
 <a id="fx"></a>
@@ -121,7 +121,7 @@ Macでの確認では一時設定を使い、同名の仮想鍵盤2台と別体�
 
 設計書 [第4.2節](architecture.md#sec-4-2)・[第6節](architecture.md#sec-6)。Partと出力先を明示し、音源が1つのときの操作を残す。
 
-- [ ] **FX-01** Partごとに内蔵音源、VST3、macOSのAU音源を選べるようにする。別Partの設定変更で既存音源を再ロードしない。
+- [x] **FX-01** [Parts → Instrument](../README.md#give-each-part-its-own-instrument)でPartごとに内蔵音源、VST3、macOSのAU音源を選べるようにする。別Partの設定変更で既存音源を再ロードしない。Directでは実際の音源を奏者にそのまま返し、Masterだけ遅延をそろえる。Low latencyでは同じ音源をMaster側へ移し、手元は内蔵ピアノにする。[音源のテスト](../crates/msk-audio/tests/part_instruments.rs)で即時応答、整列、並び替え・切り替え時の再ロードなし、押鍵中の変更を確認。[実音源の負荷](latency-measurement.md#part-instruments)では、Analog Lab VとAU、内蔵ピアノの併用でDirectの締切超過0。Analog Lab V 3つはDirectでは間に合わず、Low latencyでは手元・Masterとも欠落0。過負荷は画面に表示する。音源の選択は起動中だけ保持し、保存はFX-03で扱う。UVI Workstationと物理鍵盤2台は未確認。
 - [ ] **FX-02** VST3エフェクトの識別・読み込み、挿入、並べ替え、バイパス、削除を実装する。ピアノ→EQ→リバーブの順で鳴らし、WAV-01とWAV-02に処理結果が残る。
 - [ ] **FX-03** 純正エディタと状態保存・復元を整備する。MacのAU、VST3の各設定を曲とともに開き直し、プラグイン不在時も元の状態を保持する。
 - [ ] **FX-04** 実機検証。大容量音源と高遅延FXを使用し、遅延変更の追従、バイパス後の音源遅延、配信と録音の同時負荷を測る。

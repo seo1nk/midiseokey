@@ -38,7 +38,7 @@ use msk_plugin::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -222,37 +222,47 @@ impl AudioEngineHandle {
     /// Switch between the selected instrument and an independent dry piano
     /// monitor. The selected instrument and its FX always feed Master.
     pub fn set_split_monitor(&mut self, enabled: bool, piano_volume: f64) -> Result<(), AudioError> {
-        self.switch_monitor(enabled, piano_volume, Vec::new())
-    }
-
-    /// Start Low latency from Direct with dedicated Master instruments and effects.
-    /// Each prepared arena claims one zero-based routed hardware channel. The shared
-    /// chain keeps unassigned channels, computer keys and SMF. Returning to Direct
-    /// retires all dedicated chains. The largest active latency sets the mix time.
-    pub fn start_split_monitor_with_parts(
-        &mut self,
-        piano_volume: f64,
-        parts: Vec<(u8, SlotArena)>,
-    ) -> Result<(), AudioError> {
-        self.switch_monitor(true, piano_volume, parts)
-    }
-
-    fn switch_monitor(
-        &mut self,
-        enabled: bool,
-        piano_volume: f64,
-        parts: Vec<(u8, SlotArena)>,
-    ) -> Result<(), AudioError> {
         self.ensure_connected()?;
         let rate = self.telemetry_snapshot().sample_rate;
-        if let Some(split) =
-            self.monitor
-                .prepare(enabled, rate, piano_volume.clamp(0., 1.), parts)?
+        if let Some(split) = self
+            .monitor
+            .prepare(enabled, rate, piano_volume.clamp(0., 1.))?
             && let Err(err) = self.send_command(AudioCommand::StartMonitor(split))
         {
             self.monitor.cancel_start();
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Give the Part on a zero-based routed hardware channel its own prepared
+    /// instrument and effects, or `None` to return it to the shared rack. Other
+    /// Parts keep playing. Computer keys and SMF always use the shared rack.
+    pub fn set_part_instrument(
+        &mut self,
+        channel: u8,
+        rack: Option<SlotArena>,
+    ) -> Result<(), AudioError> {
+        self.ensure_connected()?;
+        let rate = self.telemetry_snapshot().sample_rate;
+        let (part, stems) = self.monitor.prepare_part(rate, channel, rack)?;
+        self.send_command(AudioCommand::SetPart(part))?;
+        self.monitor.part_accepted(channel, stems);
+        Ok(())
+    }
+
+    /// Let Part instruments follow their Parts to new routed channels without
+    /// reloading. `to` holds the new channel for each old one.
+    pub fn move_part_instruments(&mut self, to: [u8; 16]) -> Result<(), AudioError> {
+        let mut sorted = to;
+        sorted.sort_unstable();
+        if !sorted.iter().copied().eq(0..16) {
+            return Err(AudioError::InvalidRoutingPlan(
+                "Each Part needs its own routed channel in 0..16".into(),
+            ));
+        }
+        self.send_command(AudioCommand::MoveParts(to))?;
+        self.monitor.parts_moved(&to);
         Ok(())
     }
 
@@ -275,6 +285,11 @@ impl AudioEngineHandle {
     /// Claim that same reader for a recorder that only sometimes needs PCM.
     pub(crate) fn take_idle_master_output(&mut self) -> Option<crate::MasterOutput> {
         self.monitor.take_idle_output()
+    }
+
+    /// Reader of the instrument on each routed channel, or zero.
+    pub(crate) fn part_stems(&self) -> [u64; 16] {
+        self.monitor.owners()
     }
 
     pub(crate) fn take_stems(&mut self) -> Vec<crate::monitor::Stem> {
@@ -812,8 +827,7 @@ impl AudioEngineKernel {
             &self.event_scratch,
             |sub_start, sub_l, sub_r, sub_events| {
                 let sub_transport = self.scheduler.transport_at(song_start, transport_base, sub_start);
-                arena.process_subblock(sub_l, sub_r, sub_events, &sub_transport);
-                self.monitor.route(sub_l, sub_r, sub_events, sub_transport, &gains);
+                self.monitor.process(arena, sub_l, sub_r, sub_events, sub_transport, &gains);
             },
         );
 
@@ -856,7 +870,7 @@ impl AudioEngineKernel {
             buffer_frames: buffer_frames as u32,
             is_playing: self.scheduler.is_playing(),
             peaks,
-            pdc: self.arena.pdc_status(),
+            pdc: self.monitor.local_pdc(&self.arena),
         });
     }
 
@@ -953,7 +967,7 @@ impl AudioEngineKernel {
                 }
                 AudioCommand::LoadSmf(_) => self.scheduler.load_retirements(),
                 AudioCommand::SetAbLoop(_) => self.scheduler.loop_retirements(),
-                AudioCommand::Seek(_) => 1,
+                AudioCommand::Seek(_) | AudioCommand::SetPart(_) => 1,
                 AudioCommand::InsertSlot { slot_id, .. }
                 | AudioCommand::RemoveSlot { slot_id, .. } => {
                     usize::from(*slot_id >= MAX_SLOTS || self.arena.is_slot_occupied(*slot_id))
@@ -1014,7 +1028,7 @@ impl AudioEngineKernel {
                 }
                 // Intercepted by send_command before enqueue.
                 AudioCommand::Panic => {}
-                rack => retired[0] = self.arena.apply_command(rack).map(AudioGarbage::Slot),
+                rack => retired[0] = self.monitor.command(&mut self.arena, rack),
             }
             reservation.fill_from_iter(retired.into_iter().flatten());
         }
@@ -1122,6 +1136,8 @@ fn default_slot_arena(config: AudioEngineConfig) -> Result<SlotArena, AudioError
 struct CallbackSlot {
     kernel: AtomicCell<Option<Box<AudioEngineKernel>>>,
     ready: AtomicBool,
+    /// Largest silent callback so far, to see which buffer the device granted.
+    frames: AtomicUsize,
 }
 
 const _: () = assert!(AtomicCell::<Option<Box<AudioEngineKernel>>>::is_lock_free());
@@ -1140,6 +1156,31 @@ impl CallbackSlot {
         Ok(())
     }
 
+    fn take_kernel(&self) -> Result<Box<AudioEngineKernel>, AudioError> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(kernel) = self.kernel.take() {
+                return Ok(kernel);
+            }
+            if start.elapsed() >= Duration::from_millis(50) {
+                return Err(AudioError::Stream("Audio engine busy. Try again.".into()));
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// Whether this silent stream soon runs with at least `frames` per callback.
+    fn grants(&self, frames: u32) -> bool {
+        let start = std::time::Instant::now();
+        while self.frames.load(Ordering::Acquire) < frames as usize {
+            if start.elapsed() > Duration::from_millis(60) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     fn transfer_to(
         &self,
         next: &Self,
@@ -1147,16 +1188,7 @@ impl CallbackSlot {
         replacement: Option<SlotArena>,
         latency: u32,
     ) -> Result<(), AudioError> {
-        let start = std::time::Instant::now();
-        let mut kernel = loop {
-            if let Some(k) = self.kernel.take() {
-                break k;
-            }
-            if start.elapsed() >= Duration::from_millis(50) {
-                return Err(AudioError::Stream("Audio engine busy. Try again.".into()));
-            }
-            thread::yield_now();
-        };
+        let mut kernel = self.take_kernel()?;
         if let Some(arena) = replacement {
             if kernel.monitor.active() {
                 self.kernel.store(Some(kernel));
@@ -1170,6 +1202,7 @@ impl CallbackSlot {
                 ));
             }
             kernel.arena = arena;
+            kernel.monitor.drop_parts(&mut kernel.arena);
             kernel.sample_rate = config.sample_rate;
             kernel.scheduler.reset_panic();
             for input in &mut kernel.hardware {
@@ -1381,19 +1414,38 @@ impl CpalAudioStream {
         } else {
             None
         };
-        let next = Arc::new(CallbackSlot::default());
-        let stream = open_stream(
-            &device,
-            format.sample_format(),
-            &stream_cfg,
-            &next,
-            &self.telemetry,
-            clock,
-        )?;
+        let open = || {
+            let next = Arc::new(CallbackSlot::default());
+            open_stream(
+                &device,
+                format.sample_format(),
+                &stream_cfg,
+                &next,
+                &self.telemetry,
+                clock,
+            )
+            .map(|stream| (stream, next))
+        };
+        let (mut stream, mut next) = open()?;
+        next.wait_ready()?;
+        if config.buffer_frames > self.config.buffer_frames && !next.grants(config.buffer_frames) {
+            // CoreAudio keeps the old buffer while the callback cannot meet it.
+            // That is just when a longer one is needed. Rest the overloaded
+            // engine, whose sound is broken anyway, and ask again.
+            let kernel = self.slot.take_kernel()?;
+            drop(stream);
+            thread::sleep(Duration::from_millis(20));
+            let retry = open().and_then(|(stream, next)| {
+                next.wait_ready()?;
+                next.grants(config.buffer_frames);
+                Ok((stream, next))
+            });
+            self.slot.kernel.store(Some(kernel));
+            (stream, next) = retry?;
+        }
         let latency =
             resolve_device_latency(&device, &settings.device_name, false, config.sample_rate);
         let info = latency.as_ref().map(|d| d.info).unwrap_or_default();
-        next.wait_ready()?;
         self.slot
             .transfer_to(&next, config, replacement, info.total_driver_out_frames)?;
         self.stream = stream;
@@ -1527,6 +1579,7 @@ where
                 let started = std::time::Instant::now();
                 let Some(mut kernel) = slot.kernel.take() else {
                     data.fill(T::from_sample(0.0_f32));
+                    slot.frames.fetch_max(data.len() / channels, Ordering::Release);
                     slot.ready.store(true, Ordering::Release);
                     return;
                 };

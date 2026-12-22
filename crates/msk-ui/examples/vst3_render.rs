@@ -85,10 +85,9 @@ fn render(
             let fx = Box::new(msk_plugin::SimulatedHighPdcFxProcessor::new(4096));
             handle.insert_processor(2, fx, None)?;
             keyboard = Some(handle.connect_hardware_midi_at(1)?);
-            handle.start_split_monitor_with_parts(1., vec![(1, part)])?;
-        } else {
-            handle.set_split_monitor(true, 1.)?;
+            handle.set_part_instrument(1, Some(part))?;
         }
+        handle.set_split_monitor(true, 1.)?;
         Some(tap)
     } else {
         None
@@ -240,6 +239,18 @@ fn render(
         );
         if drops != 0 || monitor[1] < 1e-6 || monitor[1] <= monitor[0] {
             return Err("split render dropped blocks or piano did not respond".into());
+        }
+        if parts {
+            // The dry piano came along, and still answers its keys at once.
+            let master = handle.monitor_status().master_effective_ms;
+            if handle.telemetry_snapshot().effective_pdc_samples != 0
+                || (master - latency as f32 / 48.).abs() > 0.001
+            {
+                return Err("direct handoff lost the part instrument".into());
+            }
+            handle.set_part_instrument(1, None)?;
+            kernel.process_stereo(&mut left, &mut right, now);
+            now += 5333;
         }
         if handle.telemetry_snapshot().raw_pdc_samples != latency
             || !kernel.arena().is_slot_occupied(1)

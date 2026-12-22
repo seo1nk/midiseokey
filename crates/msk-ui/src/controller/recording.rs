@@ -308,15 +308,6 @@ impl AppController {
         writer.begin(handle, request, now)
     }
 
-    /// Parts whose Master sound is separate now, so that a file can hold it.
-    pub(crate) fn separate_part_count(&self) -> usize {
-        if self.monitor_status().is_some_and(|s| s.split) {
-            self.master_piano_count()
-        } else {
-            0
-        }
-    }
-
     fn stop_take(&mut self, take: &Take, now: u64) -> Result<String, String> {
         // Attempt both, so that neither failure keeps the other file open.
         let midi = if take.midi {

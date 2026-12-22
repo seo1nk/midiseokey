@@ -92,9 +92,10 @@ fn aligned_master_preserves_offsets_and_dry_monitor_across_irregular_blocks()
     baseline.load_smf(song.into())?;
     handle.set_playing(true)?;
     baseline.set_playing(true)?;
-    handle.start_split_monitor_with_parts(
+    handle.set_part_instrument(1, Some(part))?;
+    handle.set_split_monitor(
+        true,
         f64::from(msk_plugin::piano::DEFAULT_VOLUME_PERCENT) / 100.,
-        vec![(1, part)],
     )?;
 
     let mut layout = InputLayout::default();
@@ -208,14 +209,17 @@ fn piano(rate: u32) -> Result<SlotArena, msk_audio::AudioError> {
 #[test]
 fn invalid_part_routes_leave_direct_intact() -> Result<(), Box<dyn std::error::Error>> {
     let (mut handle, mut audio) = create_default_audio_engine(AudioEngineConfig::default())?;
-    for parts in [
-        vec![(0, piano(48_000)?), (0, piano(48_000)?)],
-        vec![(16, piano(48_000)?)],
-        vec![(0, piano(44_100)?)],
-        vec![(0, SlotArena::new(48_000, 10.))],
+    assert!(matches!(
+        handle.move_part_instruments([0; 16]),
+        Err(msk_audio::AudioError::InvalidRoutingPlan(_))
+    ));
+    for (channel, part) in [
+        (16, piano(48_000)?),
+        (0, piano(44_100)?),
+        (0, SlotArena::new(48_000, 10.)),
     ] {
         assert!(matches!(
-            handle.start_split_monitor_with_parts(1., parts),
+            handle.set_part_instrument(channel, Some(part)),
             Err(msk_audio::AudioError::InvalidRoutingPlan(_))
         ));
         audio.process_stereo(&mut [0.; 64], &mut [0.; 64], 0);
@@ -232,7 +236,8 @@ fn excessive_spread_mutes_only_master_and_recovers_on_bypass()
     let mut master = handle.take_master_output().ok_or("missing master")?;
     handle.insert_processor(2, Box::new(Delay::new(131_073)), None)?;
     let mut play = handle.connect_hardware_midi_at(0)?;
-    handle.start_split_monitor_with_parts(1., vec![(1, piano(48_000)?)])?;
+    handle.set_part_instrument(1, Some(piano(48_000)?))?;
+    handle.set_split_monitor(true, 1.)?;
     let mut render = |now: u64, pitch| -> Result<_, Box<dyn std::error::Error>> {
         play(stamp_raw_midi_message(&[0x91, pitch, 100], now, 1).ok_or("note")?);
         let mut local = [0.; 256];

@@ -320,11 +320,8 @@ impl AppController {
             return Err("Stop recording before changing MIDI assignments.".into());
         }
         layout.validate_saved()?;
-        if self.monitor_status().is_some_and(|s| s.pending || s.split)
-            && super::piano_routes(&layout, &self.master_pianos)
-                != super::piano_routes(&self.input_layout, &self.master_pianos)
-        {
-            return Err("Switch to Direct before changing Master piano assignments.".into());
+        if self.engine_monitor().is_some_and(|s| s.pending) && layout != self.input_layout {
+            return Err("Wait for the monitor switch before changing MIDI assignments.".into());
         }
         let wanted = devices(&layout);
         let device_count = wanted.len();
@@ -420,6 +417,7 @@ impl AppController {
             self.recorder
                 .set_input_layout(&layout, self.clock.now_us())
                 .map_err(|e| e.to_string())?;
+            self.move_part_sounds(&layout).map_err(|e| e.to_string())?;
         }
         if let Some((handle, _)) = &mut self.audio {
             handle.set_hardware_mix(layout.hardware_mix());
@@ -452,8 +450,6 @@ impl AppController {
             });
         }
         self.inputs.sort_unstable_by_key(|input| input.slot);
-        self.master_pianos
-            .retain(|id| layout.parts.iter().any(|p| &p.id == id));
         self.input_layout = layout;
         self.refresh_live_styles();
         let offline = device_count.saturating_sub(self.inputs.len());

@@ -50,7 +50,7 @@ impl Timing {
         // is the local device. Never add its buffer/driver to a Master send.
         let local = Self::local(t, None);
         let (route_us, pdc_us) = master_us.map_or((local.route_us, local.pdc_us), |route| {
-            let pdc = monitor.filter(|s| s.split).map_or(local.pdc_us, |s| {
+            let pdc = monitor.map_or(local.pdc_us, |s| {
                 (f64::from(s.master_effective_ms) * 1_000.).round() as u64
             });
             (route, pdc)

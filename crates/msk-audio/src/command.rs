@@ -16,6 +16,12 @@ pub enum AudioCommand {
     /// Volume of the dry piano, never forwarded to a selected plug-in.
     #[doc(hidden)]
     MonitorVolume(f64),
+    /// Gives one Part its own instrument, or returns it to the shared one.
+    #[doc(hidden)]
+    SetPart(Box<crate::monitor::NewPart>),
+    /// New routed channel of each Part's instrument, indexed by the old one.
+    #[doc(hidden)]
+    MoveParts([u8; 16]),
     /// Switches to the new hardware input at a block boundary.
     HardwareMidi(rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>),
     /// Replaces only the specified hardware input (0..16).
@@ -88,6 +94,8 @@ pub enum AudioCommand {
 pub enum AudioGarbage {
     /// Retired dry monitor and queue storage.
     Monitor(Box<crate::monitor::Split>),
+    /// A Part's retired instrument and effects.
+    Part(Box<crate::monitor::NewPart>),
     /// Retire the overflow flag together with its receiver off the audio thread.
     ManagedHardwareMidi(
         rtrb::Consumer<(u64, msk_core::TimestampedMidiEvent)>,
@@ -111,6 +119,8 @@ impl AudioCommand {
             self,
             Self::InsertSlot { .. }
                 | Self::RemoveSlot { .. }
+                | Self::SetPart(_)
+                | Self::MoveParts(_)
                 | Self::UpdateRouting(_)
                 | Self::SetSlotBypass { .. }
                 | Self::SetLiveBypassHighPdc(_)

@@ -123,6 +123,7 @@ impl ControlWindowView {
             InstrumentSelection::AudioUnit { name, .. } => ("Audio Unit", name.as_str(), SOUND),
         };
         let monitor = ctrl.monitor_status();
+        let own = ctrl.part_sound_count();
         let split = monitor.as_ref().is_some_and(|s| s.split);
         let pending = monitor.as_ref().is_some_and(|s| s.pending);
         let change = row()
@@ -133,7 +134,7 @@ impl ControlWindowView {
             .text_color(rgb(ACCENT_GOLD))
             .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
             .child("Change instrument  ›")
-            .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Instruments, cx)));
+            .on_click(cx.listener(|v, _, _, cx| v.open_instruments(None, cx)));
         let instrument = row()
             .gap_3()
             .w(px(224.))
@@ -164,10 +165,13 @@ impl ControlWindowView {
             .gap_4()
             .child(instrument)
             .child(divider().h(px(56.)));
-        if matches!(
-            ctrl.selected_instrument(),
-            InstrumentSelection::BuiltInPiano
-        ) {
+        // In Low latency the piano fader below sets what the player hears.
+        if !split
+            && matches!(
+                ctrl.selected_instrument(),
+                InstrumentSelection::BuiltInPiano
+            )
+        {
             body = body.child(self.fader(SoundLevel::Piano, false, cx));
         } else {
             let mut details = column()
@@ -176,7 +180,7 @@ impl ControlWindowView {
                 .gap_1()
                 .child(caption(ctrl.selected_instrument().display_name()).truncate());
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Some(open) = ctrl.vst3_editor_open() {
+            if let Some(open) = ctrl.editor_open(None) {
                 details = details.child(
                     row().child(
                         pill_btn(
@@ -186,7 +190,7 @@ impl ControlWindowView {
                             ACCENT_GOLD,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.controller.update(cx, AppController::toggle_vst3_editor)
+                            v.controller.update(cx, |c, cx| c.toggle_editor(None, cx))
                         })),
                     ),
                 );
@@ -226,10 +230,10 @@ impl ControlWindowView {
                     caption("Master muted · delay exceeds alignment limit")
                         .text_color(rgb(ACCENT_GOLD))
                 } else {
-                    match ctrl.master_piano_count() {
-                        0 => caption("Master · VST3 + FX"),
-                        1 => caption("Master · VST3 + FX and 1 dry piano"),
-                        n => caption(format!("Master · VST3 + FX and {n} dry pianos")),
+                    match own {
+                        0 => caption(format!("Master · {title} + FX")),
+                        1 => caption(format!("Master · {title} + FX and 1 part instrument")),
+                        n => caption(format!("Master · {title} + FX and {n} part instruments")),
                     }
                 });
             if status.dropped_blocks > 0 {
@@ -246,10 +250,17 @@ impl ControlWindowView {
             routing = routing.child(
                 column()
                     .gap_1()
-                    .child(caption("You hear the Master · VST3 + FX"))
-                    .child(caption(
-                        "Choose Low latency to hear Grand Piano without FX.",
-                    )),
+                    .child(if own == 0 {
+                        caption(format!("You hear the Master · {title} + FX"))
+                    } else {
+                        caption("You hear each part’s own instrument, and so does Master")
+                    })
+                    .child(if ctrl.sound_strained() {
+                        caption("Your sound is breaking up. Choose Low latency.")
+                            .text_color(rgb(ACCENT_AMBER))
+                    } else {
+                        caption("Low latency plays you Grand Piano, however heavy these are.")
+                    }),
             );
         }
         column().w_full().gap_2().child(body).child(routing)

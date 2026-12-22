@@ -79,7 +79,7 @@ The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume**
 - **Record** starts a full take. **Stop recording** saves it to `./recordings/`.
 - The label beside **Record** shows what is captured. Click it to choose **MIDI**, **WAV** or **MIDI + WAV**, and 24-bit PCM or 32-bit float. MIDI is the default and the choice is remembered.
 - WAV contains the Master mix after effects, including a playing song. Output faders, test tones and the piano heard through Low latency monitoring are left out. Files recorded together share a name and starting point.
-- **Files → Master + parts** also writes each separate Master sound to its own file: every part with its own **Grand Piano** in [Low latency Master](#align-live-parts-on-master), and one `_shared` file for everything on the shared VST3. All files start and end on the same sample and add up to the Master mix. In **Direct**, or with only the built-in piano, parts share one instrument and only Master is saved.
+- **Files → Master + parts** also writes each separate Master sound to its own file: every part with [its own instrument](#give-each-part-its-own-instrument), and one `_shared` file for everything on the instrument in **Sound**. All files start and end on the same sample and add up to the Master mix. If no part has its own instrument, only Master is saved.
 - If audio is lost or the disk fails, the WAV is kept as `*.incomplete.wav` with a message. MIDI recording continues.
 - After a crash or power cut, the next launch repairs the unfinished WAV and saves it as `*.recovered.wav`. Usually no more than the last few seconds are missing. If a file cannot be repaired, it stays as `*.wav.part` and the app says why.
 - Recordings over 4 GB, about 4 hours in 24-bit at 48 kHz, are saved as RF64 with the same `.wav` extension. Most audio software opens them, but some older players do not.
@@ -137,7 +137,7 @@ The app saves applied assignments and changes made in **Parts** to `midiseokey/m
 - For a replacement keyboard or pedal, go to **Offline devices**, choose **Move to** for an unused input and click **Apply**. All of the old device's parts move together. **Cancel** keeps the previous setup. **Remove** deletes the offline assignment when applied.
 - An unreadable or unsupported settings file stays intact. The app shows a warning and accepts temporary assignments. To start over, quit, move the file aside and reopen the app.
 
-The live input limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. By default, all parts share the selected instrument. With VST3, you can [assign a separate piano to a live part on Master](#align-live-parts-on-master). The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. New recovery files preserve part names and assignments even if you change inputs during a session. Older recovery files open as a single track. When different parts used the same channel at different times, export gives them separate channels if available. With all 16 channels in use, tracks can share a channel.
+The live input limit is 16 inputs and 16 parts. A single part without a separate pedal keeps the incoming channels. With multiple parts or a separate pedal, the part number becomes the channel for audio, visuals and MIDI recording. All input channels assigned to one part share its channel. By default, all parts share the selected instrument. You can also [give each part its own](#give-each-part-its-own-instrument). The built-in piano separates channels and keeps hardware keys, pedals and bends independent of computer keys and file playback. External instruments may merge them. Regular recordings, **Save last 2 min** and **Save last take** use the same track layout. New recovery files preserve part names and assignments even if you change inputs during a session. Older recovery files open as a single track. When different parts used the same channel at different times, export gives them separate channels if available. With all 16 channels in use, tracks can share a channel.
 
 ### Mix live parts during a take
 
@@ -146,12 +146,13 @@ Open **Parts → Live inputs** below the keyboard. Each row uses the same number
 | Control | What changes immediately |
 |---|---|
 | Monitor | **Mute** silences the part. **Solo** keeps one or more parts audible. Mute takes priority. |
-| Volume and Pan | Drag a slider to adjust the built-in piano. Click its value to restore 100% volume or center pan. |
+| Volume and Pan | Drag a slider to adjust the part. Click its value to restore 100% volume or center pan. |
+| Instrument | Shown with two or more parts. Click to [choose a sound for that part](#give-each-part-its-own-instrument). |
 | Style | Choose a note color and light string marker independently. |
 | Display | **Shown** or **Hidden** controls keys and bars in both the main window and ViewOnly. |
 | MIDI rec | **Armed** includes incoming notes and pedals in regular recording and the recent buffer. **Off** ends held notes and pedals in the recording. Previously captured events remain available. |
 
-The piano mix applies to hardware inputs before the shared reverb. Song playback and computer keys keep their own volume. With a VST3 instrument these controls are available in **Low latency** mode and affect only the piano you hear. Display and MIDI recording stay independent, so you can mute and hide a part while recording it.
+These levels apply to hardware inputs. Song playback and computer keys keep their own volume. In **Direct**, they work for parts on the built-in piano and for parts with their own instrument, and Master follows them. Parts that share a VST3 or Audio Unit cannot be mixed separately. In **Low latency**, they affect only the piano you hear. Display and MIDI recording stay independent, so you can mute and hide a part while recording it.
 
 ### Choose an audio output
 
@@ -160,7 +161,7 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 - Smaller buffers reduce latency. Increase the size if playback crackles, or choose **Auto** to let the driver decide. The measured callback size may differ from the requested size when the OS converts sample rates.
 - The top panel shows the active output. **Estimated output** adds the measured buffer, driver latency and active instrument and effect delays. It shows **Unknown** until the first callback or if driver latency is unavailable. A bypassed FX delay is listed separately and excluded from the estimate.
 - **Late callbacks** counts blocks that took longer to render than the duration of their audio. **Dropped MIDI events** counts losses on the audio path. Check the change in these session counters while playing. See the [measurement procedure](docs/latency-measurement.md) for timing from MIDI input to analog output.
-- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
+- Switching at the same rate keeps the instrument, editor, effects, MIDI connection and playback position. Disable the Master output and return to **Direct** before changing the sample rate. A rate change pauses the song and switches to the built-in piano. Parts with their own plug-in need it chosen again. Save any plug-in edits you need before choosing **Apply & switch to Piano**.
 - The app remembers applied output settings in `midiseokey/audio-output.json` under the OS configuration directory. If the saved output is unavailable at launch, the app tries the system default. Plug-in presets are not stored in this file.
 
 ### Open a MIDI file while the app is running
@@ -225,26 +226,31 @@ The host uses 32-bit floating-point audio, routes the first main output to stere
 
 #### Monitor the built-in piano
 
-After loading a VST3 instrument, open **Sound → Monitor**. The built-in piano remains the default when you launch the app.
+After loading a plug-in or giving a part its own instrument, open **Sound → Monitor**. The built-in piano remains the default when you launch the app.
 
 | Mode | You hear | Internal Master |
 |---|---|---|
-| **Direct** | Selected instrument and effects | Same audio, rendered once |
-| **Low latency** | Built-in Grand Piano without effects | VST3 and effects, plus any dedicated pianos on a separate worker |
+| **Direct** | The selected instrument, effects and each part’s own instrument | Same instruments, rendered once and aligned |
+| **Low latency** | Built-in Grand Piano without effects | The same instruments and effects, on separate threads |
 
 In **Low latency**, adjust **Monitor volume** for your headphones. **Master reverb** and the plug-in editor affect only the Master. The app reports dropped Master blocks if processing falls behind. Both live notes and song playback follow this routing.
 
-Choose a separate destination under **Broadcast → Audio routing**. Capturing the speaker output will capture the piano in Low latency mode. Switch between phrases because held notes may be cut off during the handoff. Return to **Direct** to hear your VST3 edits or change instruments.
+Choose a separate destination under **Broadcast → Audio routing**. Capturing the speaker output will capture the piano in Low latency mode. Switch between phrases because held notes may be cut off during the handoff. Return to **Direct** to hear your plug-in edits or change the shared instrument.
 
-#### Align live parts on Master
+In **Direct**, every instrument must finish within one audio buffer. If they cannot, the app shows **Your sound is breaking up**. Choose **Low latency**, or lighter instruments. A longer buffer helps only when the load is close to the limit.
 
-For example, you can stream an electric piano from one keyboard and a dry Grand Piano from another while hearing only Grand Piano in your headphones.
+#### Give each part its own instrument
 
-1. Assign at least two live parts. Load the VST3 instrument and keep **Sound → Monitor** on **Direct**.
-2. Open **Parts** and select **Live inputs** if a song is loaded. In **Low latency Master**, click **VST3 + FX** on the row you want to switch to **Grand Piano**. Click again to restore the shared instrument.
-3. Choose **Sound → Monitor → Low latency**. Check the combined sound and reported plug-in latency in **Broadcast → Audio routing**. Return to **Direct** between phrases to change the assignments. The choices last for this session.
+For example, play a VST3 electric piano on one keyboard and an Audio Unit synth on another.
 
-Master delays faster parts to match the longest reported instrument and effect chain. Computer keys and song playback stay on the shared VST3 even when their channels match a live part. Each dedicated piano uses its default volume and bypasses the shared reverb. Monitor faders, pan, mute and solo only affect your headphones in this mode. Multiple distinct VST3 instances are still planned.
+1. Assign at least two live parts in **MIDI input**.
+2. Open **Parts**, select **Live inputs** if a song is loaded, and click the button under **Instrument**.
+3. Choose **Built-in Grand Piano**, a VST3 or, on macOS, an Audio Unit. **Same as Sound** returns the part to the shared instrument.
+4. Choose what you hear in **Sound → Monitor**. **Direct** plays the real instruments. **Low latency** plays Grand Piano to you and sends the real instruments to Master.
+
+Changing one part, reordering parts or switching the monitor does not reload the other instruments. You can change a part’s instrument in either mode, but not while recording WAV. Switch between phrases, because held notes may be cut off. The choices last for this session. Each plug-in loads a separate copy, so large sample libraries use more memory.
+
+In **Direct** you hear each part as soon as its instrument answers, and only Master waits for the slowest one. Computer keys and song playback stay on the shared instrument even when their channels match a live part. A part with its own instrument bypasses the shared reverb.
 
 If the latency difference exceeds 131,072 samples, the Master mix goes silent and the app displays a warning. Bypass high-latency effects or return to **Direct** to change the setup. Hardware output and video timing are separate from this plug-in correction.
 

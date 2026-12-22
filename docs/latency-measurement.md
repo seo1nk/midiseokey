@@ -87,3 +87,24 @@ Low latencyでMasterとPart別の計4ファイルを録音した場合も、録�
 通常のテスト`recording_changes_no_sample_of_what_the_player_hears`は、両方式で手元に聞こえる音が録音の有無によらず全サンプル一致することを確認する。
 
 USB鍵盤からの入力、スピーカーまでの遅延、描画のフレーム間隔、重い外部音源との併用、極端に遅いディスクは、この測定の対象外。
+
+<a id="part-instruments"></a>
+
+## 2026-12-22 Partごとの音源の負荷
+
+MacBook Airの内蔵スピーカーを48 kHzで無音で開き、3つのPartで和音を弾き続けた。VST3はAnalog Lab V、AUはmacOS付属のDLSMusicDevice。VST3 3つは同じ製品を別々に3回読み込んだもの。同じ計測を2回行い、表には2回目を示す。処理時間は、同じ回に鳴らした全音源の処理時間の合計。
+
+`cargo run --release -p msk-ui --example part_load -- "/Library/Audio/Plug-Ins/VST3/Analog Lab V.vst3"`
+
+| Monitor | 音源 | 実測バッファ | 音源の処理時間　中央値／p99／最大 | 手元の締切超過 | Masterの欠落 |
+|---|---|---:|---:|---:|---:|
+| Direct | VST3 1つを共有 | 69フレーム（1.44 ms） | 0.44／0.91／0.93 ms | 0 | 0 |
+| Direct | VST3、AU、内蔵ピアノ | 70フレーム（1.46 ms） | 0.45／0.92／0.95 ms | 0 | 0 |
+| Direct | VST3 3つ | 69フレーム（1.44 ms） | 1.74／2.74／2.79 ms | 1014 | 0 |
+| Direct | VST3 3つ | 278フレーム（5.79 ms） | 7.78／8.42／8.61 ms | 499 | 0 |
+| Low latency | VST3 3つ | 70フレーム（1.46 ms） | 1.81／3.85／16.15 ms | 0 | 0 |
+
+- 重いVST3を3つ同時にDirectで弾くと間に合わない。バッファを4倍にしても処理時間がほぼ比例して増えるため、解消しなかった。この構成ではLow latencyを使う。
+- Low latencyの処理時間はMaster側の値で、手元の音はこれを待たない。補助スレッドで同時に処理するため、実際に待つ時間は合計より短い。合計で最大16 msかかった回もあったが、Masterのキューで吸収した。Part別の音源を順に処理していた変更前は、同じ条件でMasterが1,326ブロック欠落した。
+
+UVI Workstationなどの大容量音源、USB鍵盤、描画とOBSの併用、長時間の演奏は、この測定の対象外。

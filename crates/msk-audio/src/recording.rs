@@ -4,7 +4,7 @@ mod wav;
 
 use crate::{
     AudioEngineHandle, AudioError, AudioTelemetrySnapshot, MasterBlock, MasterOutput,
-    monitor::{Stem, TapGuard, TapSwitch},
+    monitor::{SHARED_STEM, Stem, TapGuard, TapSwitch},
 };
 use std::{
     io,
@@ -34,9 +34,9 @@ pub struct WavRequest {
     pub dir: PathBuf,
     /// Encoding of every file.
     pub format: WavFormat,
-    /// Also write each Master chain to its own file. Chains are separate only
-    /// where low latency monitoring gives a part its own instrument. The names
-    /// belong to zero-based routed channels.
+    /// Also write the sound of each part with its own instrument to its own
+    /// file, and everything else to one more. The names belong to zero-based
+    /// routed channels.
     pub parts: Option<Vec<(u8, String)>>,
 }
 
@@ -70,6 +70,7 @@ struct Begin {
     start: u64,
     expected: u64,
     stems: Vec<Stem>,
+    owners: [u64; 16],
     taps: Vec<TapGuard>,
 }
 
@@ -84,7 +85,7 @@ enum Command {
 pub struct MasterRecorder {
     commands: Sender<Command>,
     master: TapSwitch,
-    /// Shared by the chains of the current split Master.
+    /// Shared by the separate chains.
     chains: Option<TapSwitch>,
     thread: JoinHandle<()>,
     pdc: u64,
@@ -103,8 +104,7 @@ impl MasterRecorder {
         let master = output.switch();
         let (commands, rx) = mpsc::channel();
         let worker = Worker {
-            sources: vec![Source::new(0, Chain::Master, output)],
-            next_source: 1,
+            sources: vec![Source::new(MASTER, output)],
             commands: rx,
             report,
             takes: Vec::new(),
@@ -151,6 +151,7 @@ impl MasterRecorder {
             start: frame_at(&now, at_us) + self.pdc,
             expected: now.total_frames_processed + 2 * u64::from(now.buffer_frames),
             stems,
+            owners: handle.part_stems(),
             taps,
         })))?;
         if ready {
@@ -241,7 +242,9 @@ fn file_name(name: &str) -> String {
 
 /// One file of a take.
 struct Track {
-    source: u32,
+    source: u64,
+    /// Position among the files of the take.
+    order: usize,
     label: String,
     file: WavFile,
     next: u64,
@@ -261,7 +264,7 @@ struct Take {
     tracks: Vec<Track>,
     troubled: bool,
     /// With their sources. Files of one take can finish in any order.
-    saved: Vec<(u32, PathBuf)>,
+    saved: Vec<(usize, PathBuf)>,
     result: WavResult,
     _taps: Vec<TapGuard>,
 }
@@ -323,7 +326,7 @@ impl Take {
             match track.file.finish(frames, !closing) {
                 Ok(path) => {
                     self.result.clipped |= track.file.clipped();
-                    self.saved.push((track.source, path));
+                    self.saved.push((track.order, path));
                 }
                 Err(err) => {
                     let path = track.file.abandon(frames);
@@ -353,9 +356,11 @@ fn clock(at: Duration) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
+const MASTER: u64 = 0;
+
 struct Source {
-    id: u32,
-    chain: Chain,
+    /// [`MASTER`] or the identifier of its [`Stem`].
+    id: u64,
     output: MasterOutput,
     /// End of the latest block, to notice a restarted frame count.
     position: u64,
@@ -363,10 +368,9 @@ struct Source {
 }
 
 impl Source {
-    fn new(id: u32, chain: Chain, output: MasterOutput) -> Self {
+    fn new(id: u64, output: MasterOutput) -> Self {
         Self {
             id,
-            chain,
             output,
             position: 0,
             heard: Instant::now(),
@@ -376,7 +380,6 @@ impl Source {
 
 struct Worker<F> {
     sources: Vec<Source>,
-    next_source: u32,
     commands: Receiver<Command>,
     report: F,
     takes: Vec<Take>,
@@ -431,20 +434,17 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
     }
 
     fn begin(&mut self, begin: Begin) {
-        // Chains of an earlier split Master end with it.
+        // Chains of a replaced instrument end with it.
         let takes = &self.takes;
         self.sources.retain(|source| {
-            source.chain == Chain::Master
+            source.id == MASTER
                 || !source.output.is_abandoned()
                 || takes
                     .iter()
                     .any(|take| take.tracks.iter().any(|t| t.source == source.id))
         });
         for stem in begin.stems {
-            let chain = stem.channel.map_or(Chain::Shared, Chain::Part);
-            self.sources
-                .push(Source::new(self.next_source, chain, stem.output));
-            self.next_source += 1;
+            self.sources.push(Source::new(stem.id, stem.output));
         }
         if begin.rate == 0 {
             return;
@@ -472,15 +472,27 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
                 source.position = 0;
             }
             source.heard = Instant::now();
-            let unavailable = parts.is_none() || source.output.is_abandoned();
-            if source.chain != Chain::Master && unavailable {
-                continue;
+        }
+        let mut chains = vec![(MASTER, Chain::Master)];
+        if parts.is_some() {
+            let live = |id: u64| {
+                let mut sources = self.sources.iter();
+                id != 0 && sources.any(|s| s.id == id && !s.output.is_abandoned())
+            };
+            let own = (0u8..).zip(begin.owners).filter(|(_, id)| live(*id));
+            chains.extend(own.map(|(channel, id)| (id, Chain::Part(channel))));
+            // Alone, the shared chain is the Master mix again.
+            if chains.len() > 1 {
+                chains.insert(1, (SHARED_STEM, Chain::Shared));
             }
-            let (label, suffix) = source.chain.names(parts.as_deref().unwrap_or_default());
+        }
+        for (order, (source, chain)) in chains.into_iter().enumerate() {
+            let (label, suffix) = chain.names(parts.as_deref().unwrap_or_default());
             let name = format!("rec_{id}{suffix}");
             match WavFile::create(&dir, &name, format, begin.rate) {
                 Ok(file) => take.tracks.push(Track {
-                    source: source.id,
+                    source,
+                    order,
                     label,
                     file,
                     next: begin.start,
@@ -531,7 +543,7 @@ impl<F: FnMut(u64, WavUpdate)> Worker<F> {
         }
     }
 
-    fn write(&mut self, source: u32, block: &MasterBlock, restarted: bool) {
+    fn write(&mut self, source: u64, block: &MasterBlock, restarted: bool) {
         for mut take in std::mem::take(&mut self.takes) {
             let Some(index) = take.tracks.iter().position(|t| t.source == source) else {
                 self.takes.push(take);

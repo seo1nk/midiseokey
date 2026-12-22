@@ -31,11 +31,13 @@ mod appearance;
 mod broadcast;
 mod input_session;
 mod inputs;
+mod instruments;
 mod recording;
 mod timeline;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
+pub(crate) use instruments::InstrumentChoice;
 use inputs::LiveInput;
 use msk_core::part::PartId;
 use msk_core::routing::InputLayout;
@@ -398,7 +400,8 @@ pub struct AppController {
 
     // Hardware MIDI & PC keyboard test input
     pub(crate) input_layout: InputLayout,
-    master_pianos: std::collections::HashSet<PartId>,
+    /// Parts with an instrument of their own. The rest share the selected one.
+    part_sounds: std::collections::HashMap<PartId, instruments::PartSound>,
     live_styles: Vec<Appearance>,
     input_writer: Option<InputWriter>,
     pub(crate) input_warning: Option<String>,
@@ -444,10 +447,8 @@ pub struct AppController {
     available_au_instruments: Arc<[PluginDescriptor]>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_catalog: Vst3Catalog,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    vst3_editor: Option<msk_plugin::Vst3EditorHandle>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    editor_poll: Option<Task<()>>,
+    shared_editor: Option<instruments::Editor>,
+    strain: instruments::Strain,
     selected_instrument: InstrumentSelection,
     piano_volume: u8,
     monitor_volume: Option<u8>,
@@ -511,7 +512,7 @@ impl AppController {
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             input_layout,
-            master_pianos: Default::default(),
+            part_sounds: Default::default(),
             live_styles: Vec::new(),
             input_writer: None,
             input_warning: None,
@@ -549,10 +550,8 @@ impl AppController {
             available_au_instruments: Arc::from([]),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_catalog: Vst3Catalog::default(),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            vst3_editor: None,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            editor_poll: None,
+            shared_editor: None,
+            strain: Default::default(),
             selected_instrument: InstrumentSelection::BuiltInPiano,
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
@@ -611,8 +610,7 @@ impl AppController {
             let (done, wav, collector, settings) = owner.update(cx, |controller, cx| {
                 controller.inputs.clear();
                 controller.release_pc_keys(cx);
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                controller.clear_vst3_editor();
+                controller.close_editors();
                 let wav = controller.recording.close().map(|writer| {
                     cx.background_spawn(async move {
                         let _ = writer.join();
@@ -737,7 +735,7 @@ impl AppController {
             self.audio
                 .as_ref()
                 .and_then(|(_, stream)| stream.master_output_latency_us()),
-            self.monitor_status(),
+            self.engine_monitor(),
             self.capture_interval,
             self.capture.offset_ms,
         );
@@ -1257,7 +1255,7 @@ impl AppController {
 
     pub(crate) fn sound_level(&self, level: SoundLevel) -> u8 {
         match level {
-            SoundLevel::Piano if matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) => {
+            SoundLevel::Piano if self.engine_monitor().is_some_and(|s| s.split) => {
                 self.monitor_volume.unwrap_or(self.piano_volume)
             }
             SoundLevel::Piano => self.piano_volume,
@@ -1276,10 +1274,9 @@ impl AppController {
             return;
         }
         if level == SoundLevel::Piano
-            && let Some(status) = self.monitor_status()
+            && let Some(status) = self.engine_monitor().filter(|s| s.split || s.pending)
         {
-            if status.split
-                && !status.pending
+            if !status.pending
                 && self.send_audio(cx, |handle| {
                     handle.set_monitor_volume(f64::from(percent) / 100.0)
                 })
@@ -1299,90 +1296,6 @@ impl AppController {
             }
             cx.notify();
         }
-    }
-
-    pub(crate) fn monitor_status(&self) -> Option<msk_audio::MonitorStatus> {
-        if !matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) {
-            return None;
-        }
-        self.audio
-            .as_ref()
-            .map(|(handle, _)| handle.monitor_status())
-    }
-
-    pub(crate) fn master_piano(&self, id: &PartId) -> bool {
-        self.master_pianos.contains(id)
-    }
-
-    pub(crate) fn toggle_master_piano(&mut self, id: &PartId, cx: &mut Context<Self>) {
-        if !self
-            .monitor_status()
-            .is_some_and(|s| !s.pending && !s.split)
-            || self.input_layout.parts.len() < 2
-            || !self.input_layout.parts.iter().any(|p| &p.id == id)
-        {
-            return;
-        }
-        if !self.master_pianos.remove(id) {
-            self.master_pianos.insert(id.clone());
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn master_piano_count(&self) -> usize {
-        if self.input_layout.parts.len() < 2 {
-            return 0;
-        }
-        self.input_layout
-            .parts
-            .iter()
-            .filter(|p| self.master_piano(&p.id))
-            .count()
-    }
-
-    pub(crate) fn set_split_monitor(&mut self, split: bool, cx: &mut Context<Self>) {
-        let Some(status) = self.monitor_status() else {
-            return;
-        };
-        if status.pending || status.split == split {
-            return;
-        }
-        if self.is_recording_wav() {
-            // Both the latency and the source of the mix would change mid-file.
-            self.status_message = "Stop recording before switching the monitor.".into();
-            cx.notify();
-            return;
-        }
-        let volume = f64::from(self.sound_level(SoundLevel::Piano)) / 100.0;
-        let rate = self.sample_rate;
-        let routes = piano_routes(&self.input_layout, &self.master_pianos);
-        if self.send_audio(cx, |handle| {
-            if !split || routes.is_empty() {
-                return handle.set_split_monitor(split, volume);
-            }
-            let mut parts = Vec::with_capacity(routes.len());
-            for (channel, _) in routes {
-                let mut piano = Box::new(BuiltInPianoProcessor::new());
-                piano.prepare(f64::from(rate), MAX_PLUGIN_BLOCK_FRAMES)?;
-                let mut arena =
-                    msk_audio::SlotArena::new(rate, msk_audio::DEFAULT_PDC_WARNING_THRESHOLD_MS);
-                arena.insert_slot(0, Box::new(PluginSlot::new(piano)), None)?;
-                parts.push((channel, arena));
-            }
-            handle.start_split_monitor_with_parts(volume, parts)
-        }) {
-            self.wake_timeline(cx);
-            cx.notify();
-        }
-    }
-
-    fn instrument_change_blocked(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.monitor_status().is_some_and(|s| s.pending || s.split) {
-            self.status_message = "Wait for Direct monitoring before changing instruments.".into();
-            cx.notify();
-            return true;
-        }
-        false
     }
 
     pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
@@ -1451,9 +1364,11 @@ impl AppController {
             }
         }
         if changed_rate {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.clear_vst3_editor();
+            self.shared_editor = None;
             self.selected_instrument = InstrumentSelection::BuiltInPiano;
+            if self.restore_part_sounds() {
+                warning = Some("Output active. Choose plug-in instruments for parts again.".into());
+            }
             self.requested_playing = Some(false);
             self.timeline.clear();
         }
@@ -1498,188 +1413,6 @@ impl AppController {
             });
         })
         .detach();
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn select_vst3_instrument(
-        &mut self,
-        desc: &PluginDescriptor,
-        cx: &mut Context<Self>,
-    ) {
-        if self.instrument_change_blocked(cx) {
-            return;
-        }
-        // A double click must not create two copies of a large sample library.
-        if matches!(&self.selected_instrument, InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid)
-        {
-            return;
-        }
-        if self.vst3_catalog.scanning
-            || !self.vst3_catalog.instruments.contains(desc)
-            || !vst3_catalog::remains_verified(desc)
-        {
-            self.status_message = String::from("VST3 verification changed. Scan VST3 again.");
-            cx.notify();
-            return;
-        }
-        let Some((handle, _)) = &mut self.audio else {
-            self.status_message = AudioError::Offline.to_string();
-            cx.notify();
-            return;
-        };
-        match msk_plugin::Vst3Instrument::open(desc, self.sample_rate, MAX_PLUGIN_BLOCK_FRAMES) {
-            Ok(instrument) => {
-                let editor = instrument.editor_handle();
-                if let Err(err) = handle.insert_processor(0, Box::new(instrument), None) {
-                    self.status_message = format!("VST3 insert failed ({}). {err}", desc.name);
-                } else {
-                    self.clear_vst3_editor();
-                    self.vst3_editor = editor;
-                    self.selected_instrument = InstrumentSelection::Vst3 {
-                        uid: desc.uid.clone(),
-                        name: desc.name.clone(),
-                        vendor: desc.vendor.clone(),
-                    };
-                    self.status_message =
-                        format!("Slot 0 · VST3 {}", self.selected_instrument.display_name());
-                }
-            }
-            Err(err) => {
-                self.status_message = format!("VST3 open failed ({}). {err}", desc.name);
-            }
-        }
-        cx.notify();
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn clear_vst3_editor(&mut self) {
-        self.editor_poll = None;
-        if let Some(editor) = self.vst3_editor.take() {
-            editor.close();
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn vst3_editor_open(&self) -> Option<bool> {
-        self.vst3_editor
-            .as_ref()
-            .map(|_| self.editor_poll.is_some())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn toggle_vst3_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &self.vst3_editor else {
-            return;
-        };
-        if self.editor_poll.take().is_some() {
-            editor.close();
-            cx.notify();
-            return;
-        }
-        if let Err(err) = editor.open() {
-            self.status_message = err.to_string();
-            cx.notify();
-            return;
-        }
-        self.release_pc_keys(cx);
-        // Only poll while visible. The native window receives its own keyboard
-        // events and repaint requests, independent of the two GPUI windows.
-        self.editor_poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-                let visible = this.update(cx, |ctrl, cx| {
-                    if ctrl
-                        .vst3_editor
-                        .as_ref()
-                        .is_some_and(msk_plugin::Vst3EditorHandle::poll)
-                    {
-                        return true;
-                    }
-                    ctrl.editor_poll = None;
-                    cx.notify();
-                    false
-                });
-                if !matches!(visible, Ok(true)) {
-                    break;
-                }
-            }
-        }));
-        cx.notify();
-    }
-
-    /// Switches Slot 0 to the built-in zero-allocation grand piano.
-    pub fn select_builtin_piano(&mut self, cx: &mut Context<Self>) {
-        if self.instrument_change_blocked(cx) {
-            return;
-        }
-        let Some((handle, _)) = &mut self.audio else {
-            self.status_message = AudioError::Offline.to_string();
-            cx.notify();
-            return;
-        };
-        let mut piano = Box::new(BuiltInPianoProcessor::new());
-        if let Err(err) = piano.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES) {
-            self.status_message = format!("Built-in Piano prepare failed: {err}");
-            cx.notify();
-            return;
-        }
-        piano.set_parameter(
-            msk_plugin::piano::PIANO_PARAM_VOLUME,
-            f64::from(self.piano_volume) / 100.0,
-        );
-        if let Err(err) = handle.insert_processor(0, piano, None) {
-            self.status_message = format!("Instrument switch failed: {err}");
-        } else {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.clear_vst3_editor();
-            self.selected_instrument = InstrumentSelection::BuiltInPiano;
-            self.status_message = String::from("Built-in Grand Piano selected");
-        }
-        cx.notify();
-    }
-
-    /// Switches Slot 0 to the specified macOS AudioUnit v2 instrument (`aumu`).
-    pub fn select_au_instrument(&mut self, desc: &PluginDescriptor, cx: &mut Context<Self>) {
-        if self.instrument_change_blocked(cx) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let Some((handle, _)) = &mut self.audio else {
-                self.status_message = AudioError::Offline.to_string();
-                cx.notify();
-                return;
-            };
-            match msk_plugin::AudioUnitProcessor::open_uid(&desc.uid) {
-                Ok(mut au) => {
-                    if let Err(err) = au.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
-                    {
-                        self.status_message = format!("AU prepare failed ({}): {err}", desc.name);
-                    } else if let Err(err) = handle.insert_processor(0, Box::new(au), None) {
-                        self.status_message = format!("AU insert failed: {err}");
-                    } else {
-                        self.clear_vst3_editor();
-                        self.selected_instrument = InstrumentSelection::AudioUnit {
-                            uid: desc.uid.clone(),
-                            name: desc.name.clone(),
-                            vendor: desc.vendor.clone(),
-                        };
-                        self.status_message =
-                            format!("Slot 0: AUv2 {}: {}", desc.vendor, desc.name);
-                    }
-                }
-                Err(err) => {
-                    self.status_message = format!("AU open failed ({}): {err}", desc.name);
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.status_message = format!("AUv2 unavailable on this OS ({})", desc.name);
-        }
-        cx.notify();
     }
 
     /// Toggles the Built-in Reverb FX (Slot 1) ON/OFF without disturbing Slot 0.
@@ -2309,6 +2042,7 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();
                 controller.check_master_health(cx);
+                controller.check_strain(cx);
                 let drops = controller.monitor_status().map_or(0, |s| s.dropped_blocks);
                 if prev_playing != controller.cached_telemetry.is_playing || drops != last_drops {
                     last_drops = drops;
@@ -2330,47 +2064,11 @@ pub fn init_controller(
     AppController::new(initial_midi_path, cx)
 }
 
-// Only multi-Part layouts offer dedicated pianos. Multi-Part routing
-// assigns each Part its zero-based layout index.
-fn piano_routes(
-    layout: &InputLayout,
-    selected: &std::collections::HashSet<PartId>,
-) -> Vec<(u8, PartId)> {
-    if layout.parts.len() < 2 {
-        return Vec::new();
-    }
-    layout
-        .parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| selected.contains(&p.id))
-        .map(|(i, p)| (i as u8, p.id.clone()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use msk_audio::AudioEngineConfig;
     use msk_scene::{LiveSyncTiming, LiveVisualDelayQueue, compute_smf_visual_time_us};
     use super::*;
-
-    #[test]
-    fn master_pianos_follow_identity_across_layout_changes() {
-        let mut layout = InputLayout::default();
-        msk_core::part::ensure_keyboard(&mut layout.parts, "a", "A");
-        msk_core::part::ensure_keyboard(&mut layout.parts, "b", "B");
-        assert!(piano_routes(&layout, &Default::default()).is_empty());
-        let id = layout.parts[1].id.clone();
-        let selected = std::collections::HashSet::from([id.clone()]);
-        let active = piano_routes(&layout, &selected);
-        assert_eq!(active, vec![(1, id.clone())]);
-        layout.parts[1].input.device_id = "reconnected".into();
-        assert_eq!(active, piano_routes(&layout, &selected));
-        layout.parts.swap(0, 1);
-        assert_eq!(piano_routes(&layout, &selected), vec![(0, id)]);
-        layout.parts.pop();
-        assert!(piano_routes(&layout, &selected).is_empty());
-    }
 
     #[test]
     fn piano_volume_never_changes_a_plugin_parameter_but_reverb_still_works() {

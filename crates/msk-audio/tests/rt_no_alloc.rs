@@ -365,7 +365,17 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
     piano.prepare(48_000., 512)?;
     part.insert_slot(0, Box::new(msk_audio::PluginSlot::new(piano)), None)?;
     handle.insert_processor(2, Box::new(SimulatedHighPdcFxProcessor::new(4096)), None)?;
-    handle.start_split_monitor_with_parts(0.9, vec![(1, part)])?;
+    handle.set_part_instrument(1, Some(part))?;
+    assert_no_rt_alloc("add a part in direct", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    let mut to: [u8; 16] = std::array::from_fn(|i| i as u8);
+    to.swap(1, 2);
+    handle.move_part_instruments(to)?;
+    assert_no_rt_alloc("render a moved part in direct", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688 + 1);
+    });
+    handle.set_split_monitor(true, 0.9)?;
     handle.push_live_midi(TimestampedMidiEvent::note_on(5_480_000, 0, 60, 100, 0, 0))?;
     assert_no_rt_alloc("enter split and submit variable blocks", || {
         kernel.process_stereo(&mut l, &mut r, 5_480_000);
@@ -388,6 +398,11 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(!handle.monitor_status().split);
-    assert_eq!(handle.collect_garbage(), 1);
+    handle.set_part_instrument(2, None)?;
+    assert_no_rt_alloc("remove a part in direct", || {
+        kernel.process_stereo(&mut l, &mut r, now);
+    });
+    // Two part changes and the retired monitor.
+    assert_eq!(handle.collect_garbage(), 3);
     Ok(())
 }

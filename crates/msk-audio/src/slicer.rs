@@ -68,6 +68,21 @@ pub(crate) fn hardware_channel(event: &SampleAccurateEvent) -> Option<u8> {
     }
 }
 
+/// The same event as if it had arrived on another channel.
+pub(crate) fn on_channel(mut event: SampleAccurateEvent, to: u8) -> SampleAccurateEvent {
+    match &mut event.kind {
+        PluginEventKind::NoteOn { channel, .. }
+        | PluginEventKind::NoteOff { channel, .. }
+        | PluginEventKind::ControlChange { channel, .. }
+        | PluginEventKind::PitchBend { channel, .. }
+        | PluginEventKind::ProgramChange { channel, .. }
+        | PluginEventKind::PolyPressure { channel, .. }
+        | PluginEventKind::ChannelPressure { channel, .. } => *channel = to,
+        PluginEventKind::ParameterChange { .. } => {}
+    }
+    event
+}
+
 // Only scan a full block. Hardware Parts have distinct routed channels and
 // share this buffer with the PC keyboard and SMF. Leave those streams intact.
 fn recover_hardware_burst(events: &mut Vec<SampleAccurateEvent>, offset: u32) -> Option<Admission> {

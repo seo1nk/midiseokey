@@ -61,21 +61,21 @@ impl ControlWindowView {
             let settings = RecordingSettings { parts, ..now };
             files = files.child(self.recording_choice(label, settings, cx));
         }
-        let separate = ctrl.separate_part_count();
+        let separate = ctrl.part_sound_count();
         let note = if let Some(issue) = ctrl.wav_issue() {
             caption(issue.to_owned()).text_color(rgb(ACCENT_AMBER))
         } else if ctrl.is_recording() {
             caption("Stop recording to change these choices.")
         } else if now.target.wav() && now.parts && separate > 0 {
             caption(format!(
-                "Saves Master, {separate} part{} with their own Grand Piano, and one file for \
-                 everything on the shared VST3. All start and end together.",
+                "Saves Master, {separate} part{} with their own instrument, and one file for \
+                 everything else. All start and end together.",
                 if separate == 1 { "" } else { "s" }
             ))
         } else if now.target.wav() && now.parts {
             caption(
-                "Only Master can be saved now. To separate parts, load a VST3 instrument, choose \
-                 Grand Piano for a part in Parts, then Low latency in Sound.",
+                "Only Master can be saved now. To separate a part, give it its own instrument \
+                 in Parts.",
             )
             .text_color(rgb(ACCENT_AMBER))
         } else {

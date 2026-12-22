@@ -430,7 +430,7 @@ fn parts_and_master_share_frames_whatever_their_latency_and_entrance() -> TestRe
         Ok(())
     };
 
-    // Direct monitoring has one chain, so there is nothing to separate.
+    // One shared chain leaves nothing to separate.
     rig.render(1_024);
     rig.wav.begin(&mut rig.handle, request(1), us(1_024))?;
     rig.render(2_048);
@@ -438,12 +438,13 @@ fn parts_and_master_share_frames_whatever_their_latency_and_entrance() -> TestRe
     rig.render(3_072);
     assert_eq!(rig.saved(1)?.saved, [dir.path().join("rec_1_0.wav")]);
 
-    // Every switch builds new chains. The recorder must follow them.
-    for id in [2, 3] {
-        rig.handle.start_split_monitor_with_parts(
-            1.,
-            vec![(1, chain(48_000, 61)?), (2, chain(48_000, 0)?)],
-        )?;
+    // A new instrument brings a new chain. A monitor switch keeps them.
+    rig.handle.set_part_instrument(1, Some(chain(48_000, 7)?))?;
+    rig.handle.set_part_instrument(2, Some(chain(48_000, 0)?))?;
+    for (id, split) in [(2, false), (3, true), (4, false)] {
+        rig.handle
+            .set_part_instrument(1, Some(chain(48_000, 61)?))?;
+        rig.handle.set_split_monitor(split, 1.)?;
         let next = rig.frame + 1;
         rig.render(next);
         let start = rig.frame + 100;
@@ -497,6 +498,21 @@ fn parts_and_master_share_frames_whatever_their_latency_and_entrance() -> TestRe
             thread::sleep(Duration::from_millis(1));
         }
     }
+    // A file belongs to the part that plays the instrument now.
+    let mut to: [u8; 16] = std::array::from_fn(|i| i as u8);
+    to.swap(1, 5);
+    rig.handle.move_part_instruments(to)?;
+    rig.handle.set_part_instrument(2, None)?;
+    let next = rig.frame + 1;
+    rig.render(next);
+    let start = rig.frame;
+    rig.wav.begin(&mut rig.handle, request(5), us(start))?;
+    rig.render(start + 1_024);
+    rig.end(start + 1_024)?;
+    rig.render(start + 4_096);
+    let file = |suffix: &str| dir.path().join(format!("rec_5{suffix}_0.wav"));
+    let files = [file(""), file("_shared"), file("_part6")];
+    assert_eq!(rig.saved(5)?.saved, files);
     assert_eq!(rig.handle.monitor_status().dropped_blocks, 0);
     Ok(())
 }

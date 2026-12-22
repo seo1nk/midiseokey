@@ -20,7 +20,7 @@ use crate::controller::SoundLevel;
 use dock::Tab;
 
 use crate::controller::{
-    AppController, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_offset_ms,
+    AppController, InstrumentChoice, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_offset_ms,
     format_time_us, pc_key_to_midi_pitch,
 };
 use crate::visualizer::piano_visualizer_element;
@@ -118,6 +118,8 @@ pub struct ControlWindowView {
     part_style: Option<part_style::Editor>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
     #[cfg(target_os = "macos")]
+    /// Whose instrument the Instruments tab changes. None is the shared one.
+    instrument_part: Option<msk_core::part::PartId>,
     au_page: usize,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_page: usize,
@@ -172,6 +174,7 @@ impl ControlWindowView {
             part_style: None,
             dragging: None,
             #[cfg(target_os = "macos")]
+            instrument_part: None,
             au_page: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_page: 0,
@@ -473,25 +476,16 @@ impl ControlWindowView {
                 .skip(start)
                 .take(PAGE_SIZE)
             {
-                let active = matches!(
-                    controller.selected_instrument(),
-                    InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid
-                );
+                let choice = InstrumentChoice::Vst3(desc.clone());
                 let name: String = desc.name.chars().take(24).collect();
-                let controller = self.controller.clone();
-                let instruments = catalog.instruments.clone();
                 row = row.child(
                     pill_btn(
                         SharedString::from(format!("vst3-inst-{index}")),
                         format!("VST3 {name}"),
-                        active,
+                        choice.is(self.current_instrument(cx)),
                         ACCENT_CYAN,
                     )
-                    .on_click(move |_, _, cx| {
-                        controller.update(cx, |controller, cx| {
-                            controller.select_vst3_instrument(&instruments[index], cx);
-                        });
-                    }),
+                    .on_click(cx.listener(move |v, _, _, cx| v.choose_instrument(&choice, cx))),
                 );
             }
             if pages > 1 {
@@ -510,10 +504,11 @@ impl ControlWindowView {
             }
         }
         if matches!(
-            controller.selected_instrument(),
-            InstrumentSelection::Vst3 { .. }
+            self.current_instrument(cx),
+            Some(InstrumentSelection::Vst3 { .. })
         ) {
-            if let Some(open) = controller.vst3_editor_open() {
+            let part = self.instrument_part.clone();
+            if let Some(open) = controller.editor_open(part.as_ref()) {
                 let ctrl = self.controller.clone();
                 row = row.child(
                     pill_btn(
@@ -522,7 +517,9 @@ impl ControlWindowView {
                         open,
                         ACCENT_GOLD,
                     )
-                    .on_click(move |_, _, cx| ctrl.update(cx, AppController::toggle_vst3_editor)),
+                    .on_click(move |_, _, cx| {
+                        ctrl.update(cx, |ctrl, cx| ctrl.toggle_editor(part.clone(), cx))
+                    }),
                 );
             } else {
                 row = row.child(

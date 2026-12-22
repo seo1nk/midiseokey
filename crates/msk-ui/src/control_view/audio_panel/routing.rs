@@ -98,10 +98,16 @@ impl ControlWindowView {
             .on_click(cx.listener(|v, _, _, cx| v.open_audio(cx)));
         if let Some(monitor) = ctrl.audio_settings() {
             let selected = ctrl.selected_instrument().display_name();
+            let own = ctrl.part_sound_count();
+            let mix = match own {
+                0 => format!("{selected} + FX"),
+                1 => format!("{selected} + FX and 1 part instrument"),
+                n => format!("{selected} + FX and {n} part instruments"),
+            };
             let source = if ctrl.monitor_status().is_some_and(|s| s.split) {
                 "Grand Piano (dry)".to_owned()
             } else {
-                format!("{selected} + FX")
+                mix.clone()
             };
             card = card.child(
                 group()
@@ -121,13 +127,6 @@ impl ControlWindowView {
                 .filter(|_| failed)
                 .or_else(|| ctrl.master_error_device());
             let (status, warning) = Self::master_status(ctrl);
-            let split = ctrl.monitor_status().filter(|s| s.split);
-            let pianos = ctrl.master_piano_count();
-            let mix = if split.is_some() && pianos > 0 {
-                format!("{selected} + FX and Grand Piano")
-            } else {
-                format!("{selected} + FX")
-            };
             let mut master = group()
                 .child(
                     row()
@@ -147,9 +146,9 @@ impl ControlWindowView {
                     active.unwrap_or("No output"),
                     monitor.sample_rate
                 )));
-            if let Some(status) = split.filter(|_| pianos > 0) {
+            if let Some(status) = ctrl.monitor_status().filter(|_| own > 0) {
                 master = master.child(if status.master_alignment_limited {
-                    caption("Delay too large. Bypass high-latency FX or switch to Direct.")
+                    caption("Master is silent. The parts’ delays differ too much. Bypass high-latency FX.")
                         .text_color(rgb(ACCENT_AMBER))
                 } else {
                     caption(format!(

@@ -53,15 +53,14 @@ fn keyboards(handle: &mut AudioEngineHandle) -> TestResult<Vec<Keyboard>> {
 
 /// The shared instrument and two parts with their own piano.
 fn split(handle: &mut AudioEngineHandle, volume: f64) -> TestResult {
-    let mut parts = Vec::new();
     for channel in 0..2 {
         let mut piano = BuiltInPianoProcessor::new();
         piano.prepare(f64::from(RATE), 512)?;
         let mut arena = SlotArena::new(RATE, 10.);
         arena.insert_slot(0, Box::new(PluginSlot::new(Box::new(piano))), None)?;
-        parts.push((channel, arena));
+        handle.set_part_instrument(channel, Some(arena))?;
     }
-    Ok(handle.start_split_monitor_with_parts(volume, parts)?)
+    Ok(handle.set_split_monitor(true, volume)?)
 }
 
 /// Strikes the next key and releases an old one, each on its own keyboard.

@@ -385,8 +385,6 @@ pub struct VisualizerScene {
     pub contacts: Vec<PartContact>,
     lanes: Vec<Lane>,
     strokes: Strokes,
-    /// Name of the chord that the visible notes form.
-    pub chord: Option<Chord>,
     /// All 88 projected piano keys (`A0`..=`C8`).
     pub keys: Vec<ProjectedKey>,
     /// Whether ChromaKey spill suppression was active for this frame.
@@ -409,12 +407,19 @@ impl VisualizerScene {
             contacts: Vec::with_capacity(PIANO_KEY_COUNT),
             lanes: Vec::with_capacity(bar_capacity),
             strokes: Strokes::default(),
-            chord: None,
             keys: Vec::with_capacity(PIANO_KEY_COUNT),
             spill_suppressed: false,
         }
     }
+
+    /// The chord that the visible parts play. Only read when it is shown.
+    pub fn chord(&mut self) -> Option<Chord> {
+        self.strokes.chord()
+    }
 }
+
+/// General MIDI plays drums on channel 10. Their numbers are no pitches.
+const DRUMS: u8 = 9;
 
 /// Computes the exact SMF playback visual timestamp `t_vis` per `docs/architecture.md` §5.3:
 ///
@@ -681,14 +686,25 @@ impl VisualizerProjector {
             };
 
             let speed = if is_live { 1. } else { timing.speed };
-            out.strokes.add(
-                note.pitch,
-                note.start_us,
-                note.end_us,
-                visual_time_us,
-                speed,
-                is_live,
-            );
+            let controls = if !is_live {
+                timing.song
+            } else if note.computer {
+                timing.computer.or(timing.live)
+            } else {
+                timing.live
+            };
+            // The channel of live notes is the number of their part.
+            if is_live || note.channel != DRUMS {
+                let rings = |end| controls.map_or(end, |c| c.rings_until(note.channel, end));
+                out.strokes.add(
+                    note.pitch,
+                    note.start_us,
+                    note.end_us.map(|end| (end, rings(end))),
+                    visual_time_us,
+                    speed,
+                    is_live,
+                );
+            }
 
             let start_f = note.start_us as f64;
             let effective_end_us = note.end_us.unwrap_or(visual_time_us.max(note.start_us));
@@ -730,13 +746,7 @@ impl VisualizerProjector {
                 Envelope::new(
                     note,
                     self.config.responses[usize::from(note.channel & 15)],
-                    if !is_live {
-                        timing.song
-                    } else if note.computer {
-                        timing.computer.or(timing.live)
-                    } else {
-                        timing.live
-                    },
+                    controls,
                     speed,
                     pedal,
                     visual_vel,
@@ -917,8 +927,6 @@ impl VisualizerProjector {
                 white_count += 1;
             }
         }
-
-        out.chord = out.strokes.chord();
 
         // Populate all 88 keyboard keys.
         out.keys.clear();

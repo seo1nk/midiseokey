@@ -16,7 +16,7 @@ pub mod strings;
 
 pub use strings::{NoteStyle, Response, StringControls, StringTiming, StringTrace, TAIL_US};
 
-pub use chord::{CHORD_FUTURE_US, CHORD_PAST_US, Chord, NoteName};
+pub use chord::{CHORD_FUTURE_US, CHORD_PAST_US, CHORD_RING_US, Chord, NoteName};
 pub use delay_queue::{
     DEFAULT_DELAY_QUEUE_CAPACITY, LiveNoteSpan, LiveNoteStateTracker, LiveSyncTiming,
     LiveVisualDelayQueue, ScheduledVisualEvent,

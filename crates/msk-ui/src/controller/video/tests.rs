@@ -270,7 +270,7 @@ fn a_video_names_each_chord_from_its_first_picture() -> Result<(), UiError> {
             let mut video = video(chords(&[&[48, 53, 56, 63, 67], &[47, 51, 54, 57]])?, config);
             let mut name = |frame| -> Result<_, UiError> {
                 video.picture(frame)?;
-                let chord = video.projection.as_ref().and_then(|p| p.scene.chord);
+                let chord = video.projection.as_mut().and_then(|p| p.scene.chord());
                 Ok(chord.map(|chord| chord.to_string()))
             };
             // Between two chords the last name stays.
@@ -278,12 +278,88 @@ fn a_video_names_each_chord_from_its_first_picture() -> Result<(), UiError> {
                 (0, Some("Fm9/C")),
                 (59, Some("Fm9/C")),
                 (60, Some("B7")),
-                (137, Some("B7")),
-                (139, None),
+                (143, Some("B7")),
+                (145, None),
             ] {
                 assert_eq!(name(frame)?.as_deref(), expected, "{frame}");
             }
         }
+    }
+    Ok(())
+}
+
+/// The left hand of the demo plays broken chords and keeps them with the pedal.
+#[test]
+fn the_demo_names_every_chord_with_its_bass() -> Result<(), UiError> {
+    let song = demo()?;
+    let frames = song.playback.smf.duration_us * VIDEO_FPS as u64 / 1_000_000;
+    let mut video = video(song, VisualizerConfig::default());
+    let mut names = Vec::new();
+    for frame in 0..frames {
+        video.picture(frame)?;
+        let chord = video.projection.as_mut().and_then(|p| p.scene.chord());
+        let name = chord.map_or_else(|| "-".into(), |chord| chord.to_string());
+        if names.last().is_none_or(|(_, last)| *last != name) {
+            names.push((frame, name));
+        }
+    }
+    // The first picture at or after the lowest note of each harmony.
+    let expected = [
+        (0, "Fadd9"),
+        (190, "Dm9"),
+        (379, "B♭maj7"),
+        (559, "C13"),
+        (739, "Am7"),
+        (824, "Dmadd9"),
+        (909, "B♭maj13"),
+        (1_078, "Dm/G"),
+        (1_171, "C9"),
+        (1_263, "Fmaj9"),
+    ];
+    assert_eq!(names, expected.map(|(at, name)| (at, name.to_owned())));
+    Ok(())
+}
+
+/// Notes as `(channel, pitch, on, off)` in eighths of a second.
+fn band(notes: &[(u8, u8, u64, u64)]) -> Result<IndexedSong, UiError> {
+    let mut events = Vec::new();
+    for &(channel, pitch, on, off) in notes {
+        for (at, event) in [
+            (
+                on,
+                TimestampedMidiEvent::note_on(0, channel, pitch, 90, 0, 0),
+            ),
+            (
+                off,
+                TimestampedMidiEvent::note_off(0, channel, pitch, 0, 0, 0),
+            ),
+        ] {
+            events.push(SmfWriteEvent {
+                tick: at * 240,
+                event,
+            });
+        }
+    }
+    let bytes = write_smf_960_multitrack(&[events], &[None], &[])?;
+    IndexedSong::new(load_smf_bytes(&bytes)?)
+}
+
+#[test]
+fn a_held_bass_keeps_its_name_and_drums_have_no_pitch() -> Result<(), UiError> {
+    let mut notes = vec![(1, 36, 0, 16)];
+    for (at, pitch) in (0..).zip([60, 64, 67, 64, 60, 64, 67, 64]) {
+        notes.push((0, pitch, at, at + 1));
+        notes.push((9, [36, 42, 38, 46][at as usize % 4], at, at + 1));
+    }
+    let mut video = video(band(&notes)?, VisualizerConfig::default());
+    for frame in 0..119 {
+        video.picture(frame)?;
+        let chord = video.projection.as_mut().and_then(|p| p.scene.chord());
+        assert_eq!(
+            chord.map(|c| c.to_string()).as_deref(),
+            Some("C"),
+            "{frame}"
+        );
     }
     Ok(())
 }

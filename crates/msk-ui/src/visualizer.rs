@@ -140,7 +140,7 @@ pub(crate) fn display_element(
                         return;
                     };
                     paint_visualizer_scene(bounds, &surface.scene, key_border, window);
-                    paint_names(bounds, &surface.scene, names, window);
+                    paint_names(bounds, &mut surface.scene, names, window);
                     if show_keys {
                         paint_shortcuts(bounds, &surface.scene, window, cx);
                     }

@@ -279,7 +279,7 @@ impl Display {
 }
 
 /// Notes in view at `time`, those whose light is still fading, and those that
-/// decide the name of the chord.
+/// decide the name of the chord, which the pedal can keep for long.
 pub(super) fn notes_around(
     song: &IndexedSong,
     config: &VisualizerConfig,
@@ -295,7 +295,7 @@ pub(super) fn notes_around(
     let ago = |us: u64| time.saturating_sub((us as f64 * speed) as u64);
     let ahead = time.saturating_add((msk_scene::CHORD_FUTURE_US as f64 * speed) as u64);
     song.project_notes(
-        lo.min(ago(tail_us(config).max(msk_scene::CHORD_PAST_US))),
+        lo.min(ago(msk_scene::CHORD_RING_US + msk_scene::CHORD_PAST_US)),
         hi.max(ahead),
         out,
     );
@@ -411,7 +411,9 @@ impl Timeline {
         }
         let oldest = oldest.unwrap_or(0).saturating_sub(READBACK_US);
         self.transport.prune(oldest);
-        let keep = span_us(tick.config).max(tail_us(tick.config));
+        let keep = span_us(tick.config)
+            .max(tail_us(tick.config))
+            .max(msk_scene::CHORD_PAST_US);
         self.history.prune_before(oldest.saturating_sub(keep));
         self.awake = self.active() || self.local.song_time.is_some();
     }

@@ -6,6 +6,7 @@
 //!   `t_emit = t_midi_in + max(0, L_audio_live - L_gpu + delta_obs)`
 //!   where `L_audio_live = (buffer_frames + driver_out_frames + pdc_frames) / sample_rate`.
 
+use crate::chord::CHORD_RING_US;
 use crate::error::SceneError;
 use msk_core::{
     CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_RESET_CONTROLLERS, CC_SUSTAIN, Cc88StateMachine,
@@ -486,12 +487,23 @@ impl LiveNoteStateTracker {
         }
     }
 
-    /// Prunes released spans that have completely scrolled off the rising window (`end_us < cutoff_us`).
+    /// Prunes released spans that have completely scrolled off the rising window
+    /// (`end_us < cutoff_us`), except those that the pedal keeps for the chord.
     pub fn prune_before(&mut self, cutoff_us: u64) {
         self.controls.prune(cutoff_us);
         self.computer_controls.prune(cutoff_us);
-        self.spans
-            .retain(|s| s.end_us.is_none_or(|end| end >= cutoff_us));
+        self.spans.retain(|s| {
+            let controls = if s.port_id == 0 {
+                &self.computer_controls
+            } else {
+                &self.controls
+            };
+            s.end_us.is_none_or(|end| {
+                end >= cutoff_us
+                    || (end.saturating_add(CHORD_RING_US) >= cutoff_us
+                        && controls.rings_until(s.channel, end) >= cutoff_us)
+            })
+        });
     }
 
     /// Returns all currently active and recently released live spans.
@@ -587,6 +599,33 @@ impl LiveNoteSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pedal_keeps_released_notes_for_the_chord() {
+        let mut tracker = LiveNoteStateTracker::new();
+        let pedal = |us, depth| TimestampedMidiEvent::control_change(us, 0, 64, depth, 1, 0);
+        tracker.apply_event(pedal(0, 127));
+        tracker.apply_event(TimestampedMidiEvent::note_on(10, 0, 60, 90, 1, 0));
+        tracker.apply_event(TimestampedMidiEvent::note_off(20, 0, 60, 0, 1, 0));
+        // The computer keyboard has a pedal of its own.
+        tracker.apply_event(TimestampedMidiEvent::note_on(10, 0, 64, 90, 0, 0));
+        tracker.apply_event(TimestampedMidiEvent::note_off(20, 0, 64, 0, 0, 0));
+        tracker.prune_before(5_000_000);
+        let pitches =
+            |t: &LiveNoteStateTracker| t.spans().iter().map(|s| s.pitch).collect::<Vec<_>>();
+        assert_eq!(pitches(&tracker), [60]);
+        tracker.apply_event(pedal(6_000_000, 0));
+        tracker.prune_before(5_900_000);
+        assert_eq!(pitches(&tracker), [60]);
+        tracker.prune_before(6_100_000);
+        assert!(tracker.spans().is_empty());
+
+        tracker.apply_event(pedal(7_000_000, 127));
+        tracker.apply_event(TimestampedMidiEvent::note_on(7_000_010, 0, 60, 90, 1, 0));
+        tracker.apply_event(TimestampedMidiEvent::note_off(7_000_020, 0, 60, 0, 1, 0));
+        tracker.prune_before(7_000_020 + CHORD_RING_US + 1);
+        assert!(tracker.spans().is_empty());
+    }
 
     #[test]
     fn computer_and_routed_pedals_have_independent_histories() {

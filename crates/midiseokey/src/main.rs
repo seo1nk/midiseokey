@@ -6,6 +6,9 @@
 //! - `midiseokey --self-test-headless` — end-to-end headless smoke test covering SMF demo, offline
 //!   `AudioEngineKernel`, high-PDC + Live Bypass, Falling/Rising projection, and retrospective MIDI export
 
+// Without this, Windows opens a console next to the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use anyhow::{Context as _, Result, bail};
 use msk_audio::{AudioEngineConfig, create_default_audio_engine};
 use msk_core::{

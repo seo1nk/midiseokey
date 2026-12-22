@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "midiseokey"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "msk-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-foundation-sys",
  "coreaudio-sys",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "msk-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "msk-midi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "dirs",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "msk-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "core-foundation",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "msk-scene"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "msk-core",
  "serde",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "msk-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -6368,7 +6368,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "resvg",
  "serde_json",

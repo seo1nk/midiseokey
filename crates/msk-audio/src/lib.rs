@@ -16,9 +16,11 @@ pub mod command;
 pub mod denormal;
 pub mod engine;
 pub mod error;
+mod export;
 pub mod latency;
 mod monitor;
 mod output;
+mod recording;
 pub mod scheduler;
 pub mod slicer;
 pub mod telemetry;
@@ -28,7 +30,7 @@ pub use arena::{
     DEFAULT_PDC_WARNING_THRESHOLD_MS, MAX_SLOTS, PdcStatus, PluginSlot, RoutingPlan, SlotArena,
 };
 pub use broadcast::{OutputBus, OutputLevels};
-pub use command::{AudioCommand, AudioGarbage};
+pub use command::{AudioCommand, AudioGarbage, RackEdit};
 pub use denormal::ScopedDenormalGuard;
 pub use engine::{
     AudioEngineConfig, AudioEngineHandle, AudioEngineKernel,
@@ -36,12 +38,20 @@ pub use engine::{
     DEFAULT_LIVE_MIDI_QUEUE_CAPACITY, create_audio_engine, create_default_audio_engine,
 };
 pub use error::AudioError;
+pub use export::{
+    Export, ExportOutput, ExportRequest, ExportResult, ExportUpdate, ExportWriter, OpenWriter,
+    Written, unfinished_export,
+};
 pub use latency::{
     HardwareLatencyInfo, OutputDeviceCandidate, OutputDeviceLatency, query_default_output_latency,
     query_output_device_latency, select_output_device,
 };
 pub use monitor::{MasterBlock, MasterOutput, MonitorStatus};
 pub use output::{AudioOutputDeviceInfo, OutputMode, OutputSettings, list_output_devices};
+pub use recording::{
+    MasterRecorder, WavFormat, WavRequest, WavResult, WavUpdate, open_exclusive, pcm24, recover_wav,
+    unfinished_wavs,
+};
 pub use scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };

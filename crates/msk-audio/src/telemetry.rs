@@ -22,6 +22,16 @@ pub struct AudioTelemetrySnapshot {
     pub anchor_song_us: u64,
     /// Playback speed applied to this generation.
     pub playback_speed: f64,
+    /// Changes at every play, pause, seek, speed change, loop wrap or song load.
+    pub transport_revision: u64,
+    /// Monotonic time at which this revision took effect, on the same clock as
+    /// callback_anchor_us. A loop wrap inside a block keeps its exact instant.
+    pub transport_start_us: u64,
+    /// Transport state at the start of the block. Unlike is_playing it stays
+    /// true for the block in which the song ends.
+    pub transport_playing: bool,
+    /// Enabled A-B loop applied to this block.
+    pub loop_range_us: Option<(u64, u64)>,
     /// SMF position at the end of the block in microseconds.
     pub song_position_us: u64,
     /// DLL-filtered monotonic timestamp (microseconds) corresponding to the latest audio block anchor.
@@ -102,6 +112,14 @@ impl AudioTelemetrySnapshot {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Transport {
+    pub revision: u64,
+    pub start_us: u64,
+    pub playing: bool,
+    pub loop_range_us: Option<(u64, u64)>,
+}
+
 pub(crate) struct BlockTelemetry {
     pub processed_commands: u64,
     pub panic_generation: u64,
@@ -109,6 +127,7 @@ pub(crate) struct BlockTelemetry {
     pub anchor_frame: u64,
     pub anchor_song_us: u64,
     pub playback_speed: f64,
+    pub transport: Transport,
     pub song_position_us: u64,
     pub callback_anchor_us: u64,
     pub buffer_frames: u32,
@@ -129,6 +148,11 @@ pub struct AudioTelemetry {
     anchor_frame: AtomicU64,
     anchor_song_us: AtomicU64,
     speed_bits: AtomicU64,
+    transport_revision: AtomicU64,
+    transport_start_us: AtomicU64,
+    transport_playing: AtomicBool,
+    // Equal bounds mean no loop.
+    loop_range_us: [AtomicU64; 2],
     total_frames_processed: AtomicU64,
     song_position_us: AtomicU64,
     callback_anchor_us: AtomicU64,
@@ -160,6 +184,10 @@ impl AudioTelemetry {
             anchor_frame: AtomicU64::new(0),
             anchor_song_us: AtomicU64::new(0),
             speed_bits: AtomicU64::new(1.0_f64.to_bits()),
+            transport_revision: AtomicU64::new(0),
+            transport_start_us: AtomicU64::new(0),
+            transport_playing: AtomicBool::new(false),
+            loop_range_us: [AtomicU64::new(0), AtomicU64::new(0)],
             total_frames_processed: AtomicU64::new(0),
             song_position_us: AtomicU64::new(0),
             callback_anchor_us: AtomicU64::new(0),
@@ -196,6 +224,16 @@ impl AudioTelemetry {
                 anchor_frame: self.anchor_frame.load(Ordering::SeqCst),
                 anchor_song_us: self.anchor_song_us.load(Ordering::SeqCst),
                 playback_speed: f64::from_bits(self.speed_bits.load(Ordering::SeqCst)),
+                transport_revision: self.transport_revision.load(Ordering::SeqCst),
+                transport_start_us: self.transport_start_us.load(Ordering::SeqCst),
+                transport_playing: self.transport_playing.load(Ordering::SeqCst),
+                loop_range_us: {
+                    let [a, b] = self
+                        .loop_range_us
+                        .each_ref()
+                        .map(|v| v.load(Ordering::SeqCst));
+                    (a < b).then_some((a, b))
+                },
                 total_frames_processed: self.total_frames_processed.load(Ordering::SeqCst),
                 song_position_us: self.song_position_us.load(Ordering::SeqCst),
                 callback_anchor_us: self.callback_anchor_us.load(Ordering::SeqCst),
@@ -226,6 +264,7 @@ impl AudioTelemetry {
             self.anchor_frame.store(0, Ordering::SeqCst);
             self.callback_anchor_us.store(0, Ordering::SeqCst);
             self.is_playing.store(false, Ordering::SeqCst);
+            self.transport_playing.store(false, Ordering::SeqCst);
             self.peak_left_bits.store(0, Ordering::SeqCst);
             self.peak_right_bits.store(0, Ordering::SeqCst);
             self.publish_pdc(pdc);
@@ -257,6 +296,15 @@ impl AudioTelemetry {
             .store(block.anchor_song_us, Ordering::SeqCst);
         self.speed_bits
             .store(block.playback_speed.to_bits(), Ordering::SeqCst);
+        self.transport_revision
+            .store(block.transport.revision, Ordering::SeqCst);
+        self.transport_start_us
+            .store(block.transport.start_us, Ordering::SeqCst);
+        self.transport_playing
+            .store(block.transport.playing, Ordering::SeqCst);
+        let (a, b) = block.transport.loop_range_us.unwrap_or_default();
+        self.loop_range_us[0].store(a, Ordering::SeqCst);
+        self.loop_range_us[1].store(b, Ordering::SeqCst);
         self.song_position_us
             .store(block.song_position_us, Ordering::SeqCst);
         self.callback_anchor_us
@@ -410,6 +458,7 @@ mod tests {
                         anchor_frame: 0,
                         anchor_song_us: u64::from(n),
                         playback_speed: 1.0,
+                        transport: Transport::default(),
                         song_position_us: u64::from(n) * 2,
                         callback_anchor_us: u64::from(n) * 3,
                         buffer_frames: n,
@@ -463,6 +512,7 @@ mod tests {
             anchor_frame: 9472,
             anchor_song_us: 197_333,
             playback_speed: 1.0,
+            transport: Transport::default(),
             song_position_us: 200_000,
             callback_anchor_us: 1_500_000,
             buffer_frames: 128,

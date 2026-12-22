@@ -8,6 +8,7 @@
 //!   with horizon glow band `[y_key - 88px, y_key]`), and `ChromaKey` (spill-suppressed opaque
 //!   bars with outer glow disabled to eliminate OBS green/blue fringing)
 
+use crate::chord::{Chord, Strokes};
 use crate::delay_queue::LiveNoteSpan;
 use crate::error::SceneError;
 use crate::keyboard::{KeyGeometry, KeyboardLayout, Rect};
@@ -383,6 +384,9 @@ pub struct VisualizerScene {
     /// Individual active strings and release lights at the keyboard edge.
     pub contacts: Vec<PartContact>,
     lanes: Vec<Lane>,
+    strokes: Strokes,
+    /// Name of the chord that the visible notes form.
+    pub chord: Option<Chord>,
     /// All 88 projected piano keys (`A0`..=`C8`).
     pub keys: Vec<ProjectedKey>,
     /// Whether ChromaKey spill suppression was active for this frame.
@@ -404,6 +408,8 @@ impl VisualizerScene {
             note_bars: Vec::with_capacity(bar_capacity),
             contacts: Vec::with_capacity(PIANO_KEY_COUNT),
             lanes: Vec::with_capacity(bar_capacity),
+            strokes: Strokes::default(),
+            chord: None,
             keys: Vec::with_capacity(PIANO_KEY_COUNT),
             spill_suppressed: false,
         }
@@ -639,6 +645,7 @@ impl VisualizerProjector {
         out.note_bars.clear();
         out.contacts.clear();
         out.lanes.clear();
+        out.strokes.clear();
 
         // Track active physical key presses: (pressed, peak_visual_vel, highlight_color).
         let mut key_states: [(bool, f32, Rgba); PIANO_KEY_COUNT] =
@@ -673,6 +680,16 @@ impl VisualizerProjector {
                 continue;
             };
 
+            let speed = if is_live { 1. } else { timing.speed };
+            out.strokes.add(
+                note.pitch,
+                note.start_us,
+                note.end_us,
+                visual_time_us,
+                speed,
+                is_live,
+            );
+
             let start_f = note.start_us as f64;
             let effective_end_us = note.end_us.unwrap_or(visual_time_us.max(note.start_us));
             let end_f = effective_end_us.max(note.start_us) as f64;
@@ -697,7 +714,6 @@ impl VisualizerProjector {
                 }
             };
 
-            let speed = if is_live { 1. } else { timing.speed };
             let tail = strings
                 && note.end_us.is_some_and(|end| {
                     end <= visual_time_us && visual_time_us - end < (TAIL_US as f64 * speed) as u64
@@ -853,6 +869,14 @@ impl VisualizerProjector {
             if bar_height <= 0. {
                 continue;
             }
+            // Brightness alone hardly tells medium strikes apart. Strings show
+            // the strike with their markers and need the full lane.
+            let (bar_x, bar_w) = if strings {
+                (bar_x, bar_w)
+            } else {
+                let struck = bar_w * bar_width_ratio(visual_vel);
+                (bar_x + (bar_w - struck) * 0.5, struck)
+            };
             let corner_radius_px = (bar_w * 0.22).min(bar_height * 0.5).min(5.0);
 
             out.note_bars.push(ProjectedNoteBar {
@@ -893,6 +917,8 @@ impl VisualizerProjector {
                 white_count += 1;
             }
         }
+
+        out.chord = out.strokes.chord();
 
         // Populate all 88 keyboard keys.
         out.keys.clear();
@@ -967,9 +993,57 @@ impl VisualizerProjector {
     }
 }
 
+/// Share of the key width that a bar takes, from the softest strike to the hardest.
+/// The curve spreads medium and loud strikes, where most playing happens.
+fn bar_width_ratio(visual_velocity: f32) -> f32 {
+    0.25 + 0.75 * visual_velocity.clamp(0.0, 1.0).powf(1.8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harder_strikes_draw_wider_bars_centered_on_the_key() -> Result<(), SceneError> {
+        let viewport = Viewport::new(1920.0, 1000.0, 0.2)?;
+        for background_mode in [
+            BackgroundMode::Dark,
+            BackgroundMode::ChromaKey {
+                key_rgb: [0, 255, 0],
+            },
+        ] {
+            let config = VisualizerConfig {
+                note_style: NoteStyle::Bars,
+                background_mode,
+                ..VisualizerConfig::default()
+            };
+            let projector = VisualizerProjector::new(viewport, config)?;
+            // A white and a black key.
+            for pitch in [60, 61] {
+                let bar = |velocity_norm| {
+                    let note = SmfNoteSpan {
+                        start_us: 0,
+                        end_us: 500_000,
+                        track_index: 0,
+                        channel: 0,
+                        pitch,
+                        velocity_norm,
+                    };
+                    projector.project_smf(&[note], 400_000, 0.0).note_bars[0].rect
+                };
+                let [soft, medium, hard] = [0.1, 0.5, 1.0].map(bar);
+                let key = projector.layout().keys()[usize::from(pitch - PIANO_MIN_PITCH)].rect;
+                assert!(soft.width < medium.width * 0.7 && medium.width < hard.width * 0.7);
+                assert!(hard.width <= key.width && hard.width > key.width * 0.85);
+                for rect in [soft, medium, hard] {
+                    let center = rect.x + rect.width * 0.5;
+                    assert!((center - (key.x + key.width * 0.5)).abs() < 1e-3);
+                    assert_eq!((rect.y, rect.height), (hard.y, hard.height));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn falling_and_rising_modes_project_exact_physical_coordinates() -> Result<(), SceneError> {

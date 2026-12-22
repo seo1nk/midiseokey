@@ -72,6 +72,10 @@ pub enum PluginError {
         status: i32,
     },
 
+    /// An AudioUnit's window could not be shown.
+    #[error("AudioUnit window: {0}")]
+    AudioUnitEditor(String),
+
     /// Four-character code (FourCC) string was not exactly 4 ASCII bytes.
     #[error("invalid FourCC `{value}` (expected 4 ASCII bytes)")]
     InvalidFourCc {

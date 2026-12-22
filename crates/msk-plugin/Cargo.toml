@@ -7,6 +7,7 @@ license.workspace = true
 description = "Plugin host abstraction, quarantine scanner/cache, VST3 lock-free parameter bridge, built-in grand piano & reverb, SoundFont (rustysynth), and macOS AudioUnit v2 FFI host."
 
 [dependencies]
+base64.workspace = true
 msk-core.workspace = true
 rtrb.workspace = true
 rustysynth.workspace = true

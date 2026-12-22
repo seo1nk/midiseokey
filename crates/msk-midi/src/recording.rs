@@ -103,7 +103,8 @@ enum Command {
     Attach(usize, Option<Box<Source>>, u64),
     Pc(TimestampedMidiEvent),
     Channels(u16, u64, Option<Assignment>),
-    Start(Option<u64>),
+    /// Origin, and the file stamp shared with other recordings of the take.
+    Start(Option<u64>, Option<u64>),
     Stop(Option<u64>),
     Retrospective(Option<u64>),
     Resolve(PathBuf, bool),
@@ -251,16 +252,22 @@ impl RecordingWorker {
     /// Start or stop on the same monotonic clock used by MIDI callbacks.
     pub fn set_recording_at(&self, enabled: bool, now: u64) -> Result<(), MidiError> {
         self.send(if enabled {
-            Command::Start(Some(now))
+            Command::Start(Some(now), None)
         } else {
             Command::Stop(Some(now))
         })
     }
 
+    /// Starts a take whose file is named after `unix_ms` instead of the time
+    /// it is saved, to match audio recorded with it.
+    pub fn start_take(&self, now: u64, unix_ms: u64) -> Result<(), MidiError> {
+        self.send(Command::Start(Some(now), Some(unix_ms)))
+    }
+
     /// Starts an explicit recording or stops and exports it.
     pub fn set_recording(&self, enabled: bool) -> Result<(), MidiError> {
         self.send(if enabled {
-            Command::Start(None)
+            Command::Start(None, None)
         } else {
             Command::Stop(None)
         })
@@ -562,9 +569,9 @@ impl Recorder {
                     self.tracks.apply(assignment, &self.retrospective);
                 }
             }
-            Command::Start(origin) => {
+            Command::Start(origin, stamp) => {
                 self.explicit
-                    .get_or_insert_with(|| Take::new(self.tracks.current(), origin));
+                    .get_or_insert_with(|| Take::new(self.tracks.current(), origin, stamp));
             }
             Command::Stop(now) => self.stop(now)?,
             Command::Retrospective(now) => self

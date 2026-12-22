@@ -29,7 +29,13 @@ pub struct PluginSlot {
     pub bypassed: bool,
     /// Cached algorithmic latency in samples (`processor.latency_samples()`).
     pub latency_samples: u32,
+    /// Share of the effect in its output. It fades when the effect joins or
+    /// leaves the chain, unless a latency jumps at the same time anyway.
+    wet: f32,
 }
+
+/// Frames in which an effect without latency fades in or out, about 5 ms.
+const FADE_FRAMES: f32 = 256.;
 
 impl PluginSlot {
     /// Wraps a prepared [`RealtimeAudioProcessor`] into a [`PluginSlot`].
@@ -40,6 +46,7 @@ impl PluginSlot {
             processor,
             bypassed: false,
             latency_samples,
+            wet: 0.,
         }
     }
 
@@ -152,6 +159,9 @@ pub struct SlotArena {
     /// Pre-allocated stereo work buffers (`MAX_PLUGIN_BLOCK_FRAMES`) for zero-alloc processing.
     work_left: [f32; MAX_PLUGIN_BLOCK_FRAMES],
     work_right: [f32; MAX_PLUGIN_BLOCK_FRAMES],
+    dry: [[f32; MAX_PLUGIN_BLOCK_FRAMES]; 2],
+    /// Nothing has sounded before the first block, so nothing needs a fade.
+    started: bool,
 }
 
 impl SlotArena {
@@ -176,6 +186,8 @@ impl SlotArena {
             },
             work_left: [0.0; MAX_PLUGIN_BLOCK_FRAMES],
             work_right: [0.0; MAX_PLUGIN_BLOCK_FRAMES],
+            dry: [[0.; MAX_PLUGIN_BLOCK_FRAMES]; 2],
+            started: false,
         }
     }
 
@@ -286,13 +298,12 @@ impl SlotArena {
         self.recompute_pdc();
     }
 
-    /// Refreshes cached `latency_samples` for `slot_id` (e.g., after VST3 `kLatencyChanged`).
-    #[inline]
-    pub fn refresh_slot_latency(&mut self, slot_id: usize) {
-        if let Some(Some(slot)) = self.slots.get_mut(slot_id) {
-            let _ = slot.refresh_latency();
-            self.recompute_pdc();
+    /// Refreshes every cached `latency_samples` (e.g., after VST3 `kLatencyChanged`).
+    pub fn refresh_latencies(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.refresh_latency();
         }
+        self.recompute_pdc();
     }
 
     /// Directly sends a normalized parameter edit to a specific slot (zero allocation).
@@ -375,13 +386,17 @@ impl SlotArena {
             let Some(slot) = self.slots.get_mut(slot_id).and_then(Option::as_mut) else {
                 continue;
             };
-            if slot.bypassed {
-                continue;
-            }
             let category = slot.processor.category();
-            if live_bypass && category == PluginCategory::Effect && slot.latency_samples > 0 {
-                // High-PDC FX temporarily bypassed for ultra-low-latency live performance.
-                continue;
+            let effect = category == PluginCategory::Effect;
+            // High-PDC FX may be bypassed for ultra-low-latency live performance.
+            let on = !slot.bypassed && !(live_bypass && effect && slot.latency_samples > 0);
+            let target = if on { 1. } else { 0. };
+            let fading = self.started && effect && slot.latency_samples == 0 && slot.wet != target;
+            if !fading {
+                slot.wet = target;
+                if !on {
+                    continue;
+                }
             }
 
             // Instruments receive full MIDI + parameter events; effects receive empty slice unless
@@ -400,9 +415,29 @@ impl SlotArena {
                 }
             };
 
+            if fading {
+                self.dry[0][..frames].copy_from_slice(wl);
+                self.dry[1][..frames].copy_from_slice(wr);
+            }
             slot.processor.process(wl, wr, slot_events, transport);
+            if fading {
+                let step = (target - slot.wet).signum() / FADE_FRAMES;
+                let from = slot.wet;
+                for (dry, sound) in self.dry.iter().zip([&mut *wl, &mut *wr]) {
+                    slot.wet = from;
+                    for (dry, sample) in dry.iter().zip(sound) {
+                        slot.wet = (slot.wet + step).clamp(0., 1.);
+                        *sample = dry + (*sample - dry) * slot.wet;
+                    }
+                }
+                if slot.wet == 0. {
+                    // Nothing old may sound when the effect returns.
+                    slot.processor.reset();
+                }
+            }
         }
 
+        self.started = true;
         left[..frames].copy_from_slice(wl);
         right[..frames].copy_from_slice(wr);
     }
@@ -438,13 +473,18 @@ impl SlotArena {
         }
 
         // Clear delay lines once when an effect leaves the signal path. This
-        // covers manual bypass, live bypass, latency changes and re-routing.
+        // covers manual bypass, live bypass, latency changes and re-routing. An
+        // effect that still fades out is cleared after the fade.
         let suspended = self.active_effects & !active_effects;
         for (id, slot) in self.slots.iter_mut().enumerate() {
             if suspended & (1 << id) != 0 && let Some(slot) = slot
                 && slot.processor.category() == PluginCategory::Effect
             {
-                slot.processor.reset();
+                let routed = self.routing.slots().contains(&(id as u8));
+                if slot.latency_samples > 0 || !routed || slot.wet == 0. {
+                    slot.wet = 0.;
+                    slot.processor.reset();
+                }
             }
         }
         self.active_effects = active_effects;
@@ -492,6 +532,57 @@ mod tests {
             }
             arena.process_subblock(&mut left, &mut right, &[], &ctx);
             assert!(left.iter().chain(&right).all(|&s| s == 0.0));
+        }
+        Ok(())
+    }
+
+    /// A steady sound or an effect that turns it down.
+    struct Level(PluginCategory);
+
+    impl RealtimeAudioProcessor for Level {
+        fn name(&self) -> &str {
+            "Level"
+        }
+        fn category(&self) -> PluginCategory {
+            self.0
+        }
+        fn prepare(&mut self, _: f64, _: usize) -> Result<(), msk_plugin::PluginError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+        fn process(
+            &mut self,
+            l: &mut [f32],
+            r: &mut [f32],
+            _: &[SampleAccurateEvent],
+            _: &ProcessTransportContext,
+        ) {
+            for sample in l.iter_mut().chain(r) {
+                *sample = if self.0 == PluginCategory::Effect { *sample * 0.25 } else { 1. };
+            }
+        }
+    }
+
+    #[test]
+    fn an_effect_without_latency_joins_and_leaves_without_a_click() -> Result<(), AudioError> {
+        let mut arena = SlotArena::new(48_000, 10.);
+        let slot = |category| Box::new(PluginSlot::new(Box::new(Level(category))));
+        arena.insert_slot(0, slot(PluginCategory::Instrument), None)?;
+        arena.insert_slot(1, slot(PluginCategory::Effect), None)?;
+        let ctx = ProcessTransportContext::new(48_000.);
+        let mut last = 0.25f32;
+        for (bypassed, end) in [(false, 0.25), (true, 1.), (false, 0.25)] {
+            arena.set_slot_bypass(1, bypassed);
+            for _ in 0..3 {
+                let (mut l, mut r) = ([0f32; 100], [0f32; 100]);
+                arena.process_subblock(&mut l, &mut r, &[], &ctx);
+                assert_eq!(l, r);
+                for sample in l {
+                    assert!((sample - last).abs() < 0.01, "{last} to {sample}");
+                    last = sample;
+                }
+            }
+            assert_eq!(last, end);
         }
         Ok(())
     }

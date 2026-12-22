@@ -1,6 +1,7 @@
 //! Scan an installed instrument in a child process, then render to memory
 //! on a dedicated audio thread. No hardware MIDI or audio device required.
 //! Append --split after the bundle path to check the piano monitor and VST3 master.
+//! Also checks that a reset stops keys that were never released.
 //! --parts also routes a second keyboard to a dry piano and delays VST3 by 4096 frames.
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -11,8 +12,8 @@ fn main() {
 #[cfg(any(target_os = "macos", windows))]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use msk_plugin::{
-        PluginFormat, QuarantineScanOutcome, QuarantineScanner, RealtimeAudioProcessor,
-        Vst3Instrument, service_vst3_instances, write_vst3_scan_result,
+        PluginFormat, QuarantineScanOutcome, QuarantineScanner, RealtimeAudioProcessor, Vst3Plugin,
+        service_vst3_instances, write_vst3_scan_result,
     };
     use std::path::PathBuf;
     let mut args = std::env::args_os().skip(1);
@@ -35,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let mut silent = false;
     for live in [true, false] {
-        let instrument = Vst3Instrument::open(&desc, 48_000, 512)?;
+        let instrument = Vst3Plugin::open(&desc, None, 48_000, 512)?;
         println!(
             "Opened {} · {} samples latency",
             instrument.name(),
@@ -50,15 +51,50 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         silent |= peak < 1e-6 || peak <= baseline;
     }
+    let mut instrument = Vst3Plugin::open(&desc, None, 48_000, 512)?;
+    let result = std::thread::spawn(move || after_reset(&mut instrument)).join();
+    service_vst3_instances();
+    let (held, left) = result.map_err(|_| "render thread failed")?;
+    println!("Reset · held {held:.6} · five seconds later {left:.6}");
+    if left > 1e-3 && left > held / 100. {
+        return Err("keys go on sounding after a reset".into());
+    }
     if silent {
         return Err("no measurable response from the default preset on one or both passes".into());
     }
     Ok(())
 }
 
+/// Peak while keys and pedal are down, and long after a reset without releases.
+#[cfg(any(target_os = "macos", windows))]
+fn after_reset(instrument: &mut msk_plugin::Vst3Plugin) -> (f32, f32) {
+    use msk_plugin::{ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent};
+    let transport = ProcessTransportContext::new(48_000.);
+    let second = |instrument: &mut msk_plugin::Vst3Plugin, events: &[SampleAccurateEvent]| {
+        (0..188).fold(0f32, |peak, block| {
+            let (mut left, mut right) = ([0.; 256], [0.; 256]);
+            let events = if block == 0 { events } else { &[] };
+            instrument.process(&mut left, &mut right, events, &transport);
+            left.iter().chain(&right).fold(peak, |p, s| p.max(s.abs()))
+        })
+    };
+    second(instrument, &[]);
+    let held = second(
+        instrument,
+        &[
+            SampleAccurateEvent::control_change(0, 0, 64, 127),
+            SampleAccurateEvent::note_on(0, 0, 40, 0.8),
+            SampleAccurateEvent::note_on(0, 0, 60, 0.8),
+        ],
+    );
+    instrument.reset();
+    let left = (0..6).fold(0., |_, _| second(instrument, &[]));
+    (held, left)
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn render(
-    instrument: msk_plugin::Vst3Instrument,
+    instrument: msk_plugin::Vst3Plugin,
     live: bool,
     split: bool,
     parts: bool,
@@ -85,10 +121,9 @@ fn render(
             let fx = Box::new(msk_plugin::SimulatedHighPdcFxProcessor::new(4096));
             handle.insert_processor(2, fx, None)?;
             keyboard = Some(handle.connect_hardware_midi_at(1)?);
-            handle.start_split_monitor_with_parts(1., vec![(1, part)])?;
-        } else {
-            handle.set_split_monitor(true, 1.)?;
+            handle.set_part_instrument(1, Some(part))?;
         }
+        handle.set_split_monitor(true, 1.)?;
         Some(tap)
     } else {
         None
@@ -240,6 +275,18 @@ fn render(
         );
         if drops != 0 || monitor[1] < 1e-6 || monitor[1] <= monitor[0] {
             return Err("split render dropped blocks or piano did not respond".into());
+        }
+        if parts {
+            // The dry piano came along, and still answers its keys at once.
+            let master = handle.monitor_status().master_effective_ms;
+            if handle.telemetry_snapshot().effective_pdc_samples != 0
+                || (master - latency as f32 / 48.).abs() > 0.001
+            {
+                return Err("direct handoff lost the part instrument".into());
+            }
+            handle.set_part_instrument(1, None)?;
+            kernel.process_stereo(&mut left, &mut right, now);
+            now += 5333;
         }
         if handle.telemetry_snapshot().raw_pdc_samples != latency
             || !kernel.arena().is_slot_occupied(1)

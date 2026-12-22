@@ -8,15 +8,26 @@
 #![allow(unsafe_code)]
 
 use crate::error::PluginError;
+use crate::state::PluginState;
 use crate::processor::{
     MAX_PLUGIN_BLOCK_FRAMES, PluginCategory, PluginEventKind, PluginFormat,
     ProcessTransportContext, RealtimeAudioProcessor, SampleAccurateEvent, validate_prepare_params,
 };
 use crate::scan::{AuComponentDesc, PluginDescriptor, fourcc_to_string};
-use core::cell::UnsafeCell;
+use crate::au_editor::AuEditor;
+use core::cell::{RefCell, UnsafeCell};
 use core::ffi::{c_char, c_void};
 use core::mem::{size_of, zeroed};
 use core::ptr;
+use core_foundation::base::TCFType;
+use core_foundation::data::CFData;
+use core_foundation::propertylist::{
+    self, kCFPropertyListBinaryFormat_v1_0, kCFPropertyListImmutable,
+};
+use core_foundation::url::CFURL;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use msk_core::{CC_ALL_NOTES_OFF, CC_ALL_SOUND_OFF, CC_HIGH_RES_VELOCITY, CC_SUSTAIN};
 
 /// FourCC for AudioUnit MusicDevice instruments (`'aumu'`).
@@ -32,6 +43,7 @@ const AU_SCOPE_GLOBAL: u32 = 0;
 const AU_SCOPE_INPUT: u32 = 1;
 const AU_SCOPE_OUTPUT: u32 = 2;
 
+const AU_PROP_CLASS_INFO: u32 = 0;
 const AU_PROP_STREAM_FORMAT: u32 = 8;
 const AU_PROP_LATENCY: u32 = 12;
 const AU_PROP_MAX_FRAMES_PER_SLICE: u32 = 14;
@@ -44,7 +56,7 @@ const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 type OsStatus = i32;
 type AudioComponent = *mut c_void;
 type AudioComponentInstance = *mut c_void;
-type AudioUnit = AudioComponentInstance;
+pub(crate) type AudioUnit = AudioComponentInstance;
 type CfStringRef = *const c_void;
 
 #[repr(C)]
@@ -177,6 +189,14 @@ unsafe extern "C" {
         in_element: u32,
         in_data: *const c_void,
         in_data_size: u32,
+    ) -> OsStatus;
+    #[cfg(test)]
+    fn AudioUnitGetParameter(
+        in_unit: AudioUnit,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        out_value: *mut f32,
     ) -> OsStatus;
     fn AudioUnitSetParameter(
         in_unit: AudioUnit,
@@ -456,16 +476,225 @@ unsafe extern "C" fn au_effect_input_callback(
     0
 }
 
+/// The native instance. It outlives both the audio side and the window.
+struct Unit {
+    raw: AudioUnit,
+    /// Reported delay in samples at the prepared rate.
+    latency: AtomicU32,
+}
+
+// SAFETY: The AudioUnit API allows property calls on the main thread while
+// another thread renders. Rendering itself needs `&mut AudioUnitProcessor`.
+unsafe impl Send for Unit {}
+// SAFETY: See above.
+unsafe impl Sync for Unit {}
+
+impl Drop for Unit {
+    fn drop(&mut self) {
+        // SAFETY: `raw` came from `AudioComponentInstanceNew`. No owner is left.
+        unsafe {
+            let _ = AudioComponentInstanceDispose(self.raw);
+        }
+    }
+}
+
+impl Unit {
+    /// Reads the delay again. Returns whether it changed.
+    fn refresh_latency(&self, sample_rate: f64) -> bool {
+        let mut seconds = 0.0_f64;
+        let mut size = size_of::<f64>() as u32;
+        // SAFETY: The unit is live, and `seconds` matches the property's `f64`.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                self.raw,
+                AU_PROP_LATENCY,
+                AU_SCOPE_GLOBAL,
+                0,
+                (&mut seconds as *mut f64).cast::<c_void>(),
+                &mut size,
+            )
+        };
+        let samples = if status == 0 && seconds.is_finite() && seconds >= 0.0 {
+            (seconds * sample_rate).round() as u32
+        } else {
+            0
+        };
+        self.latency.swap(samples, Ordering::AcqRel) != samples
+    }
+
+    fn state(&self) -> Result<PluginState, PluginError> {
+        let mut list: *const c_void = ptr::null();
+        let mut size = size_of::<*const c_void>() as u32;
+        // SAFETY: The unit is live. The property hands over a retained property
+        // list, which is released after it has been copied into bytes.
+        unsafe {
+            let status = AudioUnitGetProperty(
+                self.raw,
+                AU_PROP_CLASS_INFO,
+                AU_SCOPE_GLOBAL,
+                0,
+                (&mut list as *mut *const c_void).cast::<c_void>(),
+                &mut size,
+            );
+            check_os_status("AudioUnitGetProperty(ClassInfo)", status)?;
+            if list.is_null() {
+                return Ok(PluginState::default());
+            }
+            let data = propertylist::create_data(list, kCFPropertyListBinaryFormat_v1_0);
+            CFRelease(list);
+            let data = data.map_err(|err| PluginError::InvalidState(err.to_string()))?;
+            Ok(PluginState {
+                component: data.bytes().to_vec(),
+                controller: Vec::new(),
+            })
+        }
+    }
+
+    fn restore(&self, state: &PluginState) -> Result<(), PluginError> {
+        if state.component.is_empty() {
+            return Ok(());
+        }
+        let data = CFData::from_buffer(&state.component);
+        let (list, _) = propertylist::create_with_data(data, kCFPropertyListImmutable)
+            .map_err(|err| PluginError::InvalidState(err.to_string()))?;
+        // SAFETY: The unit is live and copies or retains the list during the call.
+        let status = unsafe {
+            let status = AudioUnitSetProperty(
+                self.raw,
+                AU_PROP_CLASS_INFO,
+                AU_SCOPE_GLOBAL,
+                0,
+                (&list as *const *const c_void).cast::<c_void>(),
+                size_of::<*const c_void>() as u32,
+            );
+            CFRelease(list);
+            status
+        };
+        check_os_status("AudioUnitSetProperty(ClassInfo)", status)
+    }
+}
+
+/// Bundle path and class name of the unit's view factory.
+///
+/// # Safety
+///
+/// `unit` must be live.
+pub(crate) unsafe fn cocoa_view_class(unit: AudioUnit) -> Option<(PathBuf, String)> {
+    let mut size = 0;
+    let mut writable = 0;
+    // SAFETY: The unit is live. The property is one URL and at least one class
+    // name, all retained for the caller. The buffer holds the reported size.
+    unsafe {
+        let status = AudioUnitGetPropertyInfo(
+            unit,
+            AU_PROP_COCOA_UI,
+            AU_SCOPE_GLOBAL,
+            0,
+            &mut size,
+            &mut writable,
+        );
+        let words = size as usize / size_of::<*const c_void>();
+        if status != 0 || size as usize != words * size_of::<*const c_void>() {
+            return None;
+        }
+        if !(2..=64).contains(&words) {
+            return None;
+        }
+        let mut values = vec![ptr::null::<c_void>(); words];
+        let status = AudioUnitGetProperty(
+            unit,
+            AU_PROP_COCOA_UI,
+            AU_SCOPE_GLOBAL,
+            0,
+            values.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+        );
+        if status != 0 {
+            return None;
+        }
+        for extra in &values[2..] {
+            if !extra.is_null() {
+                CFRelease(*extra);
+            }
+        }
+        let url = (!values[0].is_null())
+            .then(|| CFURL::wrap_under_create_rule(values[0].cast()));
+        let class = (!values[1].is_null()).then(|| cf_string_to_rust_and_release(values[1]));
+        Some((url?.to_path()?, class?)).filter(|(_, class)| !class.is_empty())
+    }
+}
+
+/// Main-thread controls of one loaded AudioUnit.
+pub struct AudioUnitHandle {
+    // Closed before the unit goes away.
+    editor: RefCell<Option<AuEditor>>,
+    unit: Arc<Unit>,
+    title: String,
+    sample_rate: f64,
+}
+
+impl AudioUnitHandle {
+    /// Every unit has at least the system's list of parameters.
+    #[must_use]
+    pub fn has_editor(&self) -> bool {
+        true
+    }
+
+    /// Shows the unit's own view, or the system's list of its parameters.
+    pub fn open(&self) -> Result<(), PluginError> {
+        if self.poll() {
+            return Ok(());
+        }
+        // SAFETY: This handle owns the unit and drops the editor first.
+        let editor = unsafe { AuEditor::open(self.unit.raw, &self.title) }?;
+        self.editor.replace(Some(editor));
+        Ok(())
+    }
+
+    /// Follows the open window. Returns false once it is closed.
+    pub fn poll(&self) -> bool {
+        // Never hold the borrow across AppKit calls, which could re-enter the host.
+        let Some(mut editor) = self.editor.take() else {
+            return false;
+        };
+        let open = editor.poll();
+        if open {
+            self.editor.replace(Some(editor));
+        }
+        open
+    }
+
+    /// Closes the window. The sound goes on.
+    pub fn close(&self) {
+        drop(self.editor.take());
+    }
+
+    /// Delay in samples that the unit last reported.
+    #[must_use]
+    pub fn latency_samples(&self) -> u32 {
+        self.unit.latency.load(Ordering::Acquire)
+    }
+
+    /// Asks for the delay again. Returns whether it changed.
+    pub fn refresh_latency(&self) -> bool {
+        self.unit.refresh_latency(self.sample_rate)
+    }
+
+    /// Copies the current settings while the unit keeps playing.
+    pub fn state(&self) -> Result<PluginState, PluginError> {
+        self.unit.state()
+    }
+}
+
 /// Sample-accurate macOS AudioUnit v2 (`aumu` / `aufx`) processor wrapping `AudioToolbox`.
 pub struct AudioUnitProcessor {
     name: String,
     component_desc: AuComponentDesc,
     category: PluginCategory,
-    unit: AudioUnit,
+    unit: Arc<Unit>,
     initialized: bool,
     sample_rate: f64,
     max_block_frames: usize,
-    latency_samples: u32,
     sample_time_cursor: f64,
     /// Per `docs/architecture.md` §6.4: emit `CC88` prefix before `NoteOn` for 14-bit AU instruments.
     send_au_cc88: bool,
@@ -519,12 +748,16 @@ impl AudioUnitProcessor {
             PluginCategory::Effect
         };
 
+        let unit = Arc::new(Unit {
+            raw: unit,
+            latency: AtomicU32::new(0),
+        });
         let mut cocoa_size: u32 = 0;
         let mut writable: u8 = 0;
         // SAFETY: Querying `kAudioUnitProperty_CocoaUI` property info on a valid `AudioUnit`.
         let has_cocoa_ui = unsafe {
             AudioUnitGetPropertyInfo(
-                unit,
+                unit.raw,
                 AU_PROP_COCOA_UI,
                 AU_SCOPE_GLOBAL,
                 0,
@@ -542,7 +775,6 @@ impl AudioUnitProcessor {
             initialized: false,
             sample_rate: 48_000.0,
             max_block_frames: MAX_PLUGIN_BLOCK_FRAMES,
-            latency_samples: 0,
             sample_time_cursor: 0.0,
             send_au_cc88: true,
             has_cocoa_ui,
@@ -577,27 +809,21 @@ impl AudioUnitProcessor {
         self.send_au_cc88 = enabled;
     }
 
-    /// Queries `kAudioUnitProperty_Latency` from the AudioUnit and refreshes cached PDC samples.
-    pub fn refresh_latency_samples(&mut self) -> u32 {
-        let mut latency_sec: f64 = 0.0;
-        let mut data_size = size_of::<f64>() as u32;
-        // SAFETY: `self.unit` is a live `AudioUnit`, and `latency_sec` matches `f64` size.
-        let status = unsafe {
-            AudioUnitGetProperty(
-                self.unit,
-                AU_PROP_LATENCY,
-                AU_SCOPE_GLOBAL,
-                0,
-                (&mut latency_sec as *mut f64).cast::<c_void>(),
-                &mut data_size,
-            )
-        };
-        if status == 0 && latency_sec.is_finite() && latency_sec >= 0.0 {
-            self.latency_samples = (latency_sec * self.sample_rate).round().max(0.0) as u32;
-        } else {
-            self.latency_samples = 0;
+    /// Applies settings that [`AudioUnitHandle::state`] copied before. Call it
+    /// before `prepare`.
+    pub fn restore(&mut self, state: &PluginState) -> Result<(), PluginError> {
+        self.unit.restore(state)
+    }
+
+    /// Main-thread controls. Take them after `prepare` has set the sample rate.
+    #[must_use]
+    pub fn handle(&self) -> AudioUnitHandle {
+        AudioUnitHandle {
+            editor: RefCell::new(None),
+            unit: Arc::clone(&self.unit),
+            title: format!("{} — midiseokey", self.name),
+            sample_rate: self.sample_rate,
         }
-        self.latency_samples
     }
 
     #[inline]
@@ -609,7 +835,7 @@ impl AudioUnitProcessor {
         // are bounded MIDI bytes + within-block frame offset.
         unsafe {
             let _ = MusicDeviceMIDIEvent(
-                self.unit,
+                self.unit.raw,
                 u32::from(status),
                 u32::from(data1 & 0x7F),
                 u32::from(data2 & 0x7F),
@@ -677,7 +903,7 @@ impl AudioUnitProcessor {
                 // SAFETY: `self.unit` is a live `AudioUnit`; `AudioUnitSetParameter` is RT-safe.
                 unsafe {
                     let _ = AudioUnitSetParameter(
-                        self.unit,
+                        self.unit.raw,
                         param_id,
                         AU_SCOPE_GLOBAL,
                         0,
@@ -692,16 +918,12 @@ impl AudioUnitProcessor {
 
 impl Drop for AudioUnitProcessor {
     fn drop(&mut self) {
-        if !self.unit.is_null() {
-            // SAFETY: `self.unit` was created by `AudioComponentInstanceNew` and is uniquely owned.
+        if self.initialized {
+            // SAFETY: Rendering has ended with this exclusive owner. The unit is
+            // disposed of once its handle is gone too.
             unsafe {
-                if self.initialized {
-                    let _ = AudioUnitUninitialize(self.unit);
-                }
-                let _ = AudioComponentInstanceDispose(self.unit);
+                let _ = AudioUnitUninitialize(self.unit.raw);
             }
-            self.unit = ptr::null_mut();
-            self.initialized = false;
         }
     }
 }
@@ -727,7 +949,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
         if self.initialized {
             // SAFETY: Uninitializing before changing stream format / max frames per slice.
             unsafe {
-                let _ = AudioUnitUninitialize(self.unit);
+                let _ = AudioUnitUninitialize(self.unit.raw);
             }
             self.initialized = false;
         }
@@ -748,7 +970,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
         // SAFETY: `asbd` has exact `AudioStreamBasicDescription` C layout and size.
         let out_fmt_status = unsafe {
             AudioUnitSetProperty(
-                self.unit,
+                self.unit.raw,
                 AU_PROP_STREAM_FORMAT,
                 AU_SCOPE_OUTPUT,
                 0,
@@ -764,7 +986,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
             // address remains fixed across moves of `self`.
             let (in_fmt_status, cb_status) = unsafe {
                 let s1 = AudioUnitSetProperty(
-                    self.unit,
+                    self.unit.raw,
                     AU_PROP_STREAM_FORMAT,
                     AU_SCOPE_INPUT,
                     0,
@@ -776,7 +998,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
                     input_proc_ref_con: self.input_scratch.get().cast::<c_void>(),
                 };
                 let s2 = AudioUnitSetProperty(
-                    self.unit,
+                    self.unit.raw,
                     AU_PROP_SET_RENDER_CALLBACK,
                     AU_SCOPE_INPUT,
                     0,
@@ -793,7 +1015,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
         // SAFETY: Setting `kAudioUnitProperty_MaximumFramesPerSlice` (`u32`) on Global scope.
         let max_status = unsafe {
             AudioUnitSetProperty(
-                self.unit,
+                self.unit.raw,
                 AU_PROP_MAX_FRAMES_PER_SLICE,
                 AU_SCOPE_GLOBAL,
                 0,
@@ -804,11 +1026,11 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
         check_os_status("AudioUnitSetProperty(MaximumFramesPerSlice)", max_status)?;
 
         // SAFETY: All required properties are configured; initialize the AudioUnit.
-        let init_status = unsafe { AudioUnitInitialize(self.unit) };
+        let init_status = unsafe { AudioUnitInitialize(self.unit.raw) };
         check_os_status("AudioUnitInitialize", init_status)?;
         self.initialized = true;
         self.sample_time_cursor = 0.0;
-        let _ = self.refresh_latency_samples();
+        self.unit.refresh_latency(sample_rate);
         Ok(())
     }
 
@@ -869,7 +1091,7 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
         // `frames <= max_block_frames`, and `ts` has valid sample time.
         let status = unsafe {
             AudioUnitRender(
-                self.unit,
+                self.unit.raw,
                 &mut action_flags,
                 &ts,
                 0,
@@ -897,15 +1119,15 @@ impl RealtimeAudioProcessor for AudioUnitProcessor {
     }
 
     fn latency_samples(&self) -> u32 {
-        self.latency_samples
+        self.unit.latency.load(Ordering::Acquire)
     }
 
     fn set_parameter(&mut self, param_id: u32, normalized_value: f64) {
-        if !self.unit.is_null() {
+        if !self.unit.raw.is_null() {
             // SAFETY: `self.unit` is a valid `AudioUnit` instance.
             unsafe {
                 let _ = AudioUnitSetParameter(
-                    self.unit,
+                    self.unit.raw,
                     param_id,
                     AU_SCOPE_GLOBAL,
                     0,
@@ -1041,6 +1263,43 @@ mod tests {
             units.iter().any(|u| u.category == PluginCategory::Instrument),
             "expected at least one installed aumu AudioUnit"
         );
+    }
+
+    #[test]
+    fn settings_return_to_a_new_unit_and_its_delay_follows() -> Result<(), PluginError> {
+        let open = |state: Option<&PluginState>| -> Result<_, PluginError> {
+            let mut unit = AudioUnitProcessor::open_uid("aufx:dely:appl")?;
+            if let Some(state) = state {
+                unit.restore(state)?;
+            }
+            unit.prepare(48_000.0, 512)?;
+            Ok(unit)
+        };
+        let parameter = |unit: &AudioUnitProcessor| {
+            let mut value = 0.0_f32;
+            // SAFETY: Reads one parameter of a live unit into a matching f32.
+            let status = unsafe { AudioUnitGetParameter(unit.unit.raw, 1, 0, 0, &mut value) };
+            (status, value)
+        };
+        let mut unit = open(None)?;
+        let default = parameter(&unit).1;
+        // Delay time in seconds.
+        unit.set_parameter(1, 0.25);
+        assert_ne!(default, 0.25);
+        let handle = unit.handle();
+        let state = handle.state()?;
+        assert!(state.component.starts_with(b"bplist00"));
+        assert_eq!(parameter(&open(Some(&state))?), (0, 0.25));
+        // The handle keeps the unit alive after its audio side is gone.
+        drop(unit);
+        assert!(!handle.state()?.component.is_empty());
+        assert!(!handle.refresh_latency());
+        let broken = PluginState {
+            component: b"no list".to_vec(),
+            controller: Vec::new(),
+        };
+        assert!(open(Some(&broken)).is_err());
+        Ok(())
     }
 
     #[test]

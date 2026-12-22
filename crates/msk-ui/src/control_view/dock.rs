@@ -1,15 +1,20 @@
 //! Task-oriented controls below the keyboard.
 use super::icons::*;
 use super::*;
+use crate::controller::DisplayTarget;
+use crate::display_preferences::Names;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     Sound,
     Instruments,
+    Effects,
     Input,
     Mixer,
     Display,
     Broadcast,
+    Recording,
+    Export,
 }
 
 impl ControlWindowView {
@@ -23,6 +28,11 @@ impl ControlWindowView {
         self.dragging = None;
         self.part_drag = None;
         self.part_style = None;
+        self.renaming = None;
+        // Whatever stood there has been seen when it is left, too.
+        if tab == Tab::Export || self.tab == Tab::Export {
+            self.controller.update(cx, |ctrl, _| ctrl.see_export());
+        }
         self.tab = tab;
         cx.notify();
     }
@@ -67,7 +77,14 @@ impl ControlWindowView {
             (Tab::Display, "Display", DISPLAY),
             (Tab::Broadcast, "Broadcast", BROADCAST),
         ] {
-            let active = self.tab == tab || (tab == Tab::Sound && self.tab == Tab::Instruments);
+            let picking = matches!(self.tab, Tab::Instruments | Tab::Effects)
+                && tab
+                    == if self.instrument_part.is_some() {
+                        Tab::Mixer
+                    } else {
+                        Tab::Sound
+                    };
+            let active = self.tab == tab || picking;
             nav = nav.child(
                 action(label)
                     .h_full()
@@ -113,6 +130,9 @@ impl ControlWindowView {
             Tab::Display => self.display_panel(cx),
             Tab::Broadcast => self.broadcast_panel(cx),
             Tab::Instruments => self.instruments_panel(cx),
+            Tab::Effects => self.effects_panel(cx),
+            Tab::Recording => self.recording_panel(cx),
+            Tab::Export => self.export_panel(cx),
         };
         let mut dock = column()
             .flex_none()
@@ -125,7 +145,7 @@ impl ControlWindowView {
             dock.child(
                 div()
                     .id("dock-body")
-                    .max_h(px(164.))
+                    .max_h(px(200.))
                     .overflow_y_scroll()
                     .child(row().min_h(px(108.)).px_6().py_3().child(body)),
             )
@@ -243,57 +263,115 @@ impl ControlWindowView {
                     .on_click(cx.listener(|v,_,_,cx|v.controller.update(cx,AppController::save_retrospective_take)))))
     }
 
+    /// Opens the picker for one part, or for the shared instrument.
+    pub(super) fn open_instruments(
+        &mut self,
+        part: Option<msk_core::part::PartId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.instrument_part = part;
+        self.select_tab(Tab::Instruments, cx);
+    }
+
+    /// Name of the part whose rack is on screen.
+    pub(super) fn rack_part_name(&self, cx: &Context<Self>) -> Option<String> {
+        let id = self.instrument_part.as_ref()?;
+        let parts = &self.controller.read(cx).input_layout.parts;
+        let part = parts.iter().find(|p| &p.id == id);
+        Some(part.map_or("Part removed".into(), |p| p.name.clone()))
+    }
+
+    /// None while a part shares the instrument chosen in Sound.
+    pub(super) fn current_instrument<'a>(
+        &self,
+        cx: &'a Context<Self>,
+    ) -> Option<&'a InstrumentSelection> {
+        let ctrl = self.controller.read(cx);
+        match &self.instrument_part {
+            Some(id) => ctrl.part_sound(id),
+            None => Some(ctrl.selected_instrument()),
+        }
+    }
+
+    pub(super) fn choose_instrument(&mut self, choice: &InstrumentChoice, cx: &mut Context<Self>) {
+        let part = self.instrument_part.clone();
+        self.controller
+            .update(cx, |c, cx| c.choose_instrument(part.as_ref(), choice, cx));
+    }
+
     fn instruments_panel(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
+        let part = self.instrument_part.as_ref();
+        let name = self.rack_part_name(cx);
+        let effects = ctrl.effects(part).map(|effects| effects.len());
+        let back = if part.is_some() {
+            Tab::Mixer
+        } else {
+            Tab::Sound
+        };
+        let current = self.current_instrument(cx);
+        let choice = |id: &'static str, label: &'static str, choice: InstrumentChoice| {
+            pill_btn(id, label, choice.is(current), ACCENT_GOLD)
+                .flex_none()
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.choose_instrument(&choice, cx);
+                    if v.instrument_part.is_none() && choice.is(v.current_instrument(cx)) {
+                        v.select_tab(Tab::Sound, cx);
+                    }
+                }))
+        };
+        let title = match current {
+            Some(InstrumentSelection::BuiltInPiano) | None => None,
+            Some(plugin) => Some(plugin.display_name()),
+        };
+        let problem = ctrl.instrument_problem_text(part);
         let panel = column().w_full().gap_2().child(
             row()
                 .gap_3()
                 .child(
                     action("back")
-                        .child("‹  Sound")
-                        .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Sound, cx))),
+                        .flex_none()
+                        .child(if part.is_some() {
+                            "‹  Parts"
+                        } else {
+                            "‹  Sound"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| v.select_tab(back, cx))),
                 )
-                .child(
-                    pill_btn(
-                        "builtin",
-                        "Built-in Grand Piano",
-                        matches!(
-                            ctrl.selected_instrument(),
-                            InstrumentSelection::BuiltInPiano
-                        ),
-                        ACCENT_GOLD,
+                .when_some(name, |d, name| {
+                    d.child(
+                        div()
+                            .max_w(px(180.))
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(name),
                     )
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if !matches!(
-                            v.controller.read(cx).selected_instrument(),
-                            InstrumentSelection::BuiltInPiano
-                        ) {
-                            v.controller.update(cx, AppController::select_builtin_piano);
-                        }
-                        if matches!(
-                            v.controller.read(cx).selected_instrument(),
-                            InstrumentSelection::BuiltInPiano
-                        ) {
-                            v.select_tab(Tab::Sound, cx);
-                        }
-                    })),
-                )
+                    .child(choice(
+                        "shared",
+                        "Same as Sound",
+                        InstrumentChoice::Shared,
+                    ))
+                })
+                .child(choice(
+                    "builtin",
+                    "Built-in Grand Piano",
+                    InstrumentChoice::BuiltInPiano,
+                ))
+                .when_some(effects, |d, count| {
+                    let label = format!("Effects ({count})");
+                    d.child(
+                        pill_btn("to-effects", label, false, ACCENT_GOLD)
+                            .flex_none()
+                            .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Effects, cx))),
+                    )
+                })
                 .child(divider())
-                .child(caption("Optional plug-ins"))
-                .when(
-                    !matches!(
-                        ctrl.selected_instrument(),
-                        InstrumentSelection::BuiltInPiano
-                    ),
-                    |d| {
-                        d.child(
-                            div()
-                                .truncate()
-                                .child(ctrl.selected_instrument().display_name()),
-                        )
-                    },
-                ),
+                .child(caption("Optional plug-ins").flex_none())
+                .when_some(title, |d, title| {
+                    d.child(div().min_w_0().truncate().child(title))
+                }),
         );
+        let panel = panel.children(problem.map(|p| self.problem_row(vec![0], p, cx)));
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let panel = panel.child(self.render_vst3_picker(cx));
         #[cfg(target_os = "macos")]
@@ -316,19 +394,15 @@ impl ControlWindowView {
         let pages = list.len().div_ceil(3);
         let page = self.au_page.min(pages.saturating_sub(1));
         for (index, desc) in list.iter().enumerate().skip(page * 3).take(3) {
-            let active = matches!(ctrl.selected_instrument(),InstrumentSelection::AudioUnit{uid,..} if *uid==desc.uid);
-            let instruments = list.clone();
+            let choice = InstrumentChoice::AudioUnit(desc.clone());
             choices = choices.child(
                 pill_btn(
                     ("au", index),
                     desc.name.chars().take(24).collect::<String>(),
-                    active,
+                    choice.is(self.current_instrument(cx)),
                     ACCENT_GOLD,
                 )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.controller
-                        .update(cx, |c, cx| c.select_au_instrument(&instruments[index], cx))
-                })),
+                .on_click(cx.listener(move |v, _, _, cx| v.choose_instrument(&choice, cx))),
             );
         }
         if pages > 1 {
@@ -380,8 +454,24 @@ impl ControlWindowView {
                 ),
             );
         }
+        let label = |text| caption(text).w(px(78.)).flex_none();
+        let names = column()
+            .gap_2()
+            .child(row().child(label("Names here")).child(self.names_buttons(
+                "window-names",
+                ctrl.names(DisplayTarget::Local),
+                |c, names, cx| c.set_names(DisplayTarget::Local, names, cx),
+                cx,
+            )))
+            .child(row().child(label("In ViewOnly")).child(self.names_buttons(
+                "view-only-names",
+                ctrl.names(DisplayTarget::ViewOnly),
+                |c, names, cx| c.set_names(DisplayTarget::ViewOnly, names, cx),
+                cx,
+            )));
         let settings = row()
-            .gap_6()
+            .flex_wrap()
+            .gap_4()
             .child(column().gap_2().child(themes).child(colors))
             .child(divider().h(px(60.)))
             .child(
@@ -395,18 +485,62 @@ impl ControlWindowView {
                     )
                     .child(render_offset_stepper(
                         "av-offset",
-                        "Audio / visual offset",
+                        "Song offset · both views",
                         ctrl.manual_av_offset_ms(),
                         ACCENT_GOLD,
                         &self.controller,
                         AppController::adjust_manual_av_offset_ms,
                         AppController::reset_manual_av_offset_ms,
                     )),
-            );
+            )
+            .child(names);
         column()
             .gap_2()
             .child(self.string_settings(cx))
             .child(settings)
+    }
+
+    /// Chooses the names that one picture shows.
+    pub(super) fn names_buttons(
+        &self,
+        id: &'static str,
+        names: Names,
+        set: fn(&mut AppController, Names, &mut Context<AppController>),
+        cx: &Context<Self>,
+    ) -> Div {
+        let Names { notes, chord } = names;
+        let mut buttons = row().gap_1();
+        for (n, label, tip, on, new) in [
+            (
+                0_usize,
+                "Notes",
+                "Names of the held keys, such as C4",
+                notes,
+                Names {
+                    notes: !notes,
+                    chord,
+                },
+            ),
+            (
+                1,
+                "Chord",
+                "Name of the chord that the held keys form, such as Cmaj7",
+                chord,
+                Names {
+                    notes,
+                    chord: !chord,
+                },
+            ),
+        ] {
+            buttons = buttons.child(
+                pill_btn((id, n), label, on, ACCENT_GOLD)
+                    .tooltip(hint(tip))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.controller.update(cx, |c, cx| set(c, new, cx));
+                    })),
+            );
+        }
+        buttons
     }
 
     fn string_settings(&self, cx: &Context<Self>) -> Div {
@@ -575,7 +709,7 @@ impl ControlWindowView {
 
         let obs_offset_row = render_offset_stepper(
             "obs-offset",
-            "OBS offset",
+            "OBS offset · ViewOnly",
             ctrl_ref.obs_visual_offset_ms(),
             ACCENT_GREEN,
             &ctrl,
@@ -624,6 +758,15 @@ impl ControlWindowView {
                         .on_click(cx.listener(|v, _, _, cx| v.open_routing(cx))),
                     ),
             )
-            .children(geometry_help.map(caption))
+            .child(
+                row()
+                    .gap_4()
+                    .child(caption(if ctrl_ref.capture_follows_master() {
+                        "ViewOnly follows Master · + delays live and song video"
+                    } else {
+                        "ViewOnly follows Monitor · + delays live and song video"
+                    }))
+                    .children(geometry_help.map(|text| caption(text).truncate())),
+            )
     }
 }

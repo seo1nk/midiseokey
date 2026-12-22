@@ -8,15 +8,24 @@
 //!   velocity curves, themes, and OBS presets
 //! - [`ViewOnlyWindowView`]: separated zero-UI transparent OBS capture window with macOS
 //!   `NSWindow.setHasShadow(false)` and `NSProcessInfo` App Nap guards
+//! - [`Video`] and `VideoRenderer`: the same scene drawn at fixed times and sizes without a window
 //! - [`launch_gui_app`]: top-level GUI startup entry point
 
 mod audio_preferences;
 mod capture;
 pub mod control_view;
 pub mod controller;
+mod display_preferences;
 pub mod error;
+mod export_preferences;
+mod export_remains;
 mod input_preferences;
+mod recording_preferences;
 pub mod macos_window;
+#[cfg(target_os = "macos")]
+mod movie;
+mod offscreen;
+mod sound_file;
 pub mod view_only;
 pub mod visualizer;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -27,12 +36,15 @@ pub use controller::{
     AppController, CrashRecoveryInfo, DEFAULT_KEYBOARD_HEIGHT_RATIO, InstrumentSelection,
     MANUAL_AV_OFFSET_MAX_MS, MANUAL_AV_OFFSET_MIN_MS, MINIMAP_BUCKET_COUNT,
     OBS_VISUAL_OFFSET_MAX_MS, OBS_VISUAL_OFFSET_MIN_MS, PLAYBACK_SPEED_PRESETS, RECORDINGS_DIR,
-    ViewOnlyPreset, clamp_manual_av_offset_ms, clamp_obs_visual_offset_ms, format_offset_ms,
+    VIDEO_FPS, Video, ViewOnlyPreset, clamp_manual_av_offset_ms, clamp_obs_visual_offset_ms, format_offset_ms,
     format_time_us, init_controller, pc_key_to_midi_pitch, step_manual_av_offset_ms,
     step_obs_visual_offset_ms,
 };
 pub use error::UiError;
 pub use macos_window::{AppNapGuard, configure_transparent_obs_window};
+#[cfg(target_os = "macos")]
+pub use offscreen::VideoRenderer;
+pub use offscreen::{Picture, VideoSize};
 pub use view_only::ViewOnlyWindowView;
 pub use visualizer::{paint_visualizer_scene, piano_visualizer_element};
 

@@ -6,11 +6,11 @@
 //!   [`msk_plugin::BuiltInReverbProcessor`] in Slot 1)
 //! - Hardware MIDI input via [`msk_midi::HardwareMidiInput`] (`midir`) + PC keyboard piano & sustain input
 //! - Always-on [`msk_midi::RetrospectiveMidiBuffer`] + [`msk_midi::MidiWalWriter`] + startup crash recovery
-//! - Unified Falling / Rising [`msk_scene::VisualizerProjector`], [`msk_scene::LiveVisualDelayQueue`],
-//!   and anti-flicker [`msk_core::PedalSmoother`]
+//! - Shared note history with separate local and ViewOnly presentation times and pedals
 //! - Multi-window OBS [`crate::ViewOnlyWindowView`] management with macOS shadow & App Nap guards.
 
 use crate::capture::{CaptureSettings, CaptureSize};
+use crate::display_preferences::{DisplaySettings, Names};
 use crate::error::UiError;
 use crate::macos_window::{
     AppNapGuard, configure_borderless_obs_window, configure_transparent_obs_window,
@@ -30,12 +30,23 @@ use msk_audio::{
 };
 mod appearance;
 mod broadcast;
+mod effects;
+pub(crate) mod export;
+mod sounds;
 mod input_session;
 mod inputs;
+mod instruments;
+mod recording;
+mod timeline;
+mod video;
 pub(crate) use appearance::{Appearance, StyleChange, StyleInfo, StyleTarget, marker_name, parse_rgb};
 use input_session::InputWriter;
 pub(crate) use inputs::{PartChange, unique_port};
+pub(crate) use effects::{EffectChoice, EffectInfo};
+pub(crate) use instruments::InstrumentChoice;
+pub(crate) use sounds::SaveTarget;
 use inputs::LiveInput;
+pub use video::{VIDEO_FPS, Video};
 use msk_core::part::PartId;
 use msk_core::routing::InputLayout;
 use msk_core::{
@@ -54,13 +65,14 @@ use msk_plugin::{
     PluginDescriptor, RealtimeAudioProcessor, SimulatedHighPdcFxProcessor,
 };
 use msk_scene::{
-    BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, LiveSyncTiming,
-    LiveVisualDelayQueue, ProjectableNote, VisualizerConfig, compute_smf_visual_time_us,
+    BackgroundMode, ColoringMode, FlowMode, LiveNoteStateTracker, ProjectableNote,
+    VisualizerConfig,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+pub(crate) use timeline::DisplayTarget;
 
 /// Relative directory where explicit recordings, retrospective takes, and crash recoveries are written.
 pub const RECORDINGS_DIR: &str = "recordings";
@@ -74,9 +86,9 @@ pub const PLAYBACK_SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2
 pub const MANUAL_AV_OFFSET_MIN_MS: f32 = -200.0;
 /// Maximum manual SMF playback A/V sync offset in milliseconds (`+300 ms`, PRD §4.3.2).
 pub const MANUAL_AV_OFFSET_MAX_MS: f32 = 300.0;
-/// Minimum live OBS visual pipeline sync offset in milliseconds (`-100 ms`, `docs/architecture.md` §5.2).
+/// Minimum ViewOnly live and playback sync offset in milliseconds (`-100 ms`, `docs/architecture.md` §5.2).
 pub const OBS_VISUAL_OFFSET_MIN_MS: f32 = -100.0;
-/// Maximum live OBS visual pipeline sync offset in milliseconds (`+300 ms`, `docs/architecture.md` §5.2).
+/// Maximum ViewOnly live and playback sync offset in milliseconds (`+300 ms`, `docs/architecture.md` §5.2).
 pub const OBS_VISUAL_OFFSET_MAX_MS: f32 = 300.0;
 
 /// Clamps a manual SMF playback A/V offset to `[-200.0, +300.0]` ms, mapping `NaN` to `0.0`.
@@ -103,7 +115,7 @@ pub fn step_manual_av_offset_ms(current_ms: f32, delta_ms: f32) -> f32 {
     }
 }
 
-/// Clamps a live OBS visual offset to `[-100.0, +300.0]` ms, mapping `NaN` to `0.0`.
+/// Clamps the ViewOnly offset to `[-100.0, +300.0]` ms, mapping `NaN` to `0.0`.
 #[inline]
 #[must_use]
 pub fn clamp_obs_visual_offset_ms(offset_ms: f32) -> f32 {
@@ -114,7 +126,7 @@ pub fn clamp_obs_visual_offset_ms(offset_ms: f32) -> f32 {
     if clamped == 0.0 { 0.0 } else { clamped }
 }
 
-/// Steps a live OBS visual offset by `delta_ms` within `[-100.0, +300.0]` ms,
+/// Steps the ViewOnly offset by `delta_ms` within `[-100.0, +300.0]` ms,
 /// ignoring non-finite deltas.
 #[inline]
 #[must_use]
@@ -291,6 +303,7 @@ fn submit_pc_event(
     Ok(())
 }
 
+#[derive(Clone)]
 struct IndexedSong {
     playback: PreparedSmfPlayback,
     notes: SmfNoteIndex,
@@ -396,7 +409,8 @@ pub struct AppController {
 
     // Hardware MIDI & PC keyboard test input
     pub(crate) input_layout: InputLayout,
-    master_pianos: std::collections::HashSet<PartId>,
+    /// Parts with an instrument of their own. The rest share the selected one.
+    part_sounds: std::collections::HashMap<PartId, instruments::Rack>,
     live_styles: Vec<Appearance>,
     input_writer: Option<InputWriter>,
     pub(crate) input_warning: Option<String>,
@@ -409,7 +423,7 @@ pub struct AppController {
     // Retrospective buffer, explicit recording, & crash-safe WAL
     recorder: RecordingWorker,
     crash_recovery: Option<CrashRecoveryInfo>,
-    is_recording: bool,
+    recording: recording::Recording,
     recording_notice: Option<(String, Task<()>)>,
 
     // SMF playback, minimap, speed & A-B loop
@@ -425,9 +439,8 @@ pub struct AppController {
     ab_loop_enabled: bool,
     last_song_us: u64,
     manual_av_offset_ms: f32,
-    obs_visual_offset_ms: f32,
 
-    // Visualizer projection, live visual delay queue & pedal smoother
+    // Shared performance history and per-window sampling
     timeline_running: bool,
     control_interval: Option<Duration>,
     capture_interval: Option<Duration>,
@@ -435,25 +448,22 @@ pub struct AppController {
     visualizer_config: VisualizerConfig,
     audio_curve_preset: VelocityCurvePreset,
     visual_curve_preset: VelocityCurvePreset,
-    delay_queue: LiveVisualDelayQueue,
-    live_tracker: LiveNoteStateTracker,
-    pedal_smoother: PedalSmoother,
-    last_pedal_target: f32,
+    timeline: timeline::Timeline,
     hardware_scratch: Vec<TimestampedMidiEvent>,
-    ready_visual_scratch: Vec<msk_scene::ScheduledVisualEvent>,
-    visible_notes: Vec<ProjectableNote>,
-    last_frame_us: u64,
     cached_telemetry: AudioTelemetrySnapshot,
 
     // Instrument & FX rack state
     available_au_instruments: Arc<[PluginDescriptor]>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_catalog: Vst3Catalog,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    vst3_editor: Option<msk_plugin::Vst3EditorHandle>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    editor_poll: Option<Task<()>>,
-    selected_instrument: InstrumentSelection,
+    /// What everything without an instrument of its own plays through.
+    shared: instruments::Rack,
+    sounds: sounds::Sounds,
+    strain: instruments::Strain,
+    /// Until then each song starts with the coloring that suits it.
+    coloring_chosen: bool,
+    exports: export::Exports,
+    display: DisplaySettings,
     piano_volume: u8,
     monitor_volume: Option<u8>,
     reverb_mix: u8,
@@ -500,6 +510,7 @@ impl AppController {
         // Enumerate MIDI input ports without failing startup if none exist.
         let midi_ports = list_input_ports().unwrap_or_default();
         let (recorder, updates) = RecordingWorker::start(None, RECORDINGS_DIR.into())?;
+        let (recording, wav_updates) = recording::Recording::new();
 
         let (capture, capture_writer) = CaptureSettings::load(cx);
         let now_us = clock.now_us();
@@ -515,7 +526,7 @@ impl AppController {
             audio_warning,
             sample_rate: cached_telemetry.sample_rate,
             input_layout,
-            master_pianos: Default::default(),
+            part_sounds: Default::default(),
             live_styles: Vec::new(),
             input_writer: None,
             input_warning: None,
@@ -526,7 +537,7 @@ impl AppController {
             pc_held: HeldMidi::default(),
             recorder,
             crash_recovery: None,
-            is_recording: false,
+            recording,
             recording_notice: None,
             song: None,
             song_generation: 0,
@@ -540,7 +551,6 @@ impl AppController {
             ab_loop_enabled: false,
             last_song_us: 0,
             manual_av_offset_ms: 0.0,
-            obs_visual_offset_ms: 0.0,
             timeline_running: false,
             control_interval: None,
             capture_interval: None,
@@ -548,23 +558,18 @@ impl AppController {
             visualizer_config: VisualizerConfig::default(),
             audio_curve_preset: VelocityCurvePreset::Linear,
             visual_curve_preset: VelocityCurvePreset::Linear,
-            delay_queue: LiveVisualDelayQueue::default(),
-            live_tracker: LiveNoteStateTracker::new(),
-            pedal_smoother: PedalSmoother::default(),
-            last_pedal_target: 0.0,
+            timeline: timeline::Timeline::default(),
             hardware_scratch: Vec::with_capacity(256),
-            ready_visual_scratch: Vec::with_capacity(256),
-            visible_notes: Vec::with_capacity(512),
-            last_frame_us: now_us,
             cached_telemetry,
             available_au_instruments: Arc::from([]),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_catalog: Vst3Catalog::default(),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            vst3_editor: None,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            editor_poll: None,
-            selected_instrument: InstrumentSelection::BuiltInPiano,
+            shared: instruments::Rack::shared(),
+            sounds: Default::default(),
+            strain: Default::default(),
+            coloring_chosen: false,
+            exports: export::Exports::load(),
+            display: DisplaySettings::load(),
             piano_volume: msk_plugin::piano::DEFAULT_VOLUME_PERCENT,
             monitor_volume: None,
             reverb_mix: msk_plugin::reverb::DEFAULT_WET_PERCENT,
@@ -600,11 +605,21 @@ impl AppController {
                 .push(spawn_recording_task(updates, cx));
             controller
                 ._background_tasks
+                .push(recording::Recording::listen(wav_updates, cx));
+            controller
+                ._background_tasks
+                .push(recording::Recording::recover(cx));
+            controller
+                ._background_tasks
+                .push(export::Exports::clean_up(cx));
+            controller
+                ._background_tasks
                 .push(spawn_maintenance_task(cx));
+            controller.restore_inputs(cx);
+            controller.offer_last_sound();
             if let Some(path) = initial_midi_path {
                 controller.load_smf_from_path(path, cx);
             }
-            controller.restore_inputs(cx);
             cx.notify();
             controller
         });
@@ -613,11 +628,16 @@ impl AppController {
         // completion asynchronously; the main thread never joins the disk worker.
         let owner = entity.clone();
         cx.on_app_quit(move |cx| {
-            let (done, collector, settings) = owner.update(cx, |controller, cx| {
+            let (done, wav, collector, settings, sound) = owner.update(cx, |controller, cx| {
                 controller.inputs.clear();
                 controller.release_pc_keys(cx);
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                controller.clear_vst3_editor();
+                controller.keep_last_sound();
+                controller.close_editors();
+                let wav = controller.recording.close().map(|writer| {
+                    cx.background_spawn(async move {
+                        let _ = writer.join();
+                    })
+                });
                 let collector = controller.audio.take().map(|(handle, stream)| {
                     drop(handle);
                     let worker = stream.stop();
@@ -629,9 +649,19 @@ impl AppController {
                     controller.status_message = err.to_string();
                 }
                 let settings = controller.input_writer.take().map(InputWriter::finish);
-                (controller.recorder.completion(), collector, settings)
+                let sound = controller.sounds.writing.take();
+                (
+                    controller.recorder.completion(),
+                    wav,
+                    collector,
+                    settings,
+                    sound,
+                )
             });
             async move {
+                if let Some(writer) = wav {
+                    writer.await;
+                }
                 if let Some(worker) = collector {
                     worker.await;
                 }
@@ -639,6 +669,9 @@ impl AppController {
                 msk_plugin::service_vst3_instances();
                 let _ = done.recv().await;
                 if let Some(writer) = settings {
+                    writer.await;
+                }
+                if let Some(writer) = sound {
                     writer.await;
                 }
             }
@@ -671,15 +704,6 @@ impl AppController {
         self.control_scale = window.scale_factor();
     }
 
-    // Both windows read the same MIDI/CC64 state. Prioritize the capture
-    // display's expected presentation time while broadcasting.
-    fn presentation_lead_us(&self) -> u64 {
-        self.capture_interval
-            .or(self.control_interval)
-            .filter(|interval| !interval.is_zero())
-            .map_or(8_333, |interval| interval.as_micros() as u64)
-    }
-
     /// Requested state for the transport controls until the audio engine acknowledges it.
     #[must_use]
     pub fn playing_requested(&self) -> bool {
@@ -693,13 +717,11 @@ impl AppController {
         self.requested_playing.is_some()
             || self.monitor_status().is_some_and(|s| s.pending)
             || self.cached_telemetry.is_playing
-            || !self.delay_queue.is_empty()
-            || !self.live_tracker.spans().is_empty()
-            || (self.pedal_smoother.value() - self.last_pedal_target).abs() > 0.002
+            || self.timeline.active()
     }
 
     // The two display links may run at different refresh rates or stop independently.
-    // Sample one timeline at up to 240 Hz and let GPUI coalesce dirty views at VSync.
+    // Sample both read positions at up to 240 Hz. GPUI coalesces repaints at VSync.
     fn wake_timeline(&mut self, cx: &mut Context<Self>) {
         if self.timeline_running || !self.needs_animation() {
             return;
@@ -730,9 +752,6 @@ impl AppController {
 
     fn advance_timeline(&mut self) {
         let now_us = self.clock.now_us();
-        let dt_sec = ((now_us.saturating_sub(self.last_frame_us)) as f32 * 1e-6).clamp(0.0, 0.1);
-        self.last_frame_us = now_us;
-
         let telemetry = self.telemetry();
         if let Some((handle, _)) = &self.audio
             && handle.commands_applied(&telemetry)
@@ -742,87 +761,87 @@ impl AppController {
         self.cached_telemetry = telemetry;
         self.refresh_app_nap_guard();
 
-        // Drain live visual delay queue aligned with (buffer + driver + effective PDC - GPU + OBS).
-        self.ready_visual_scratch.clear();
-        self.delay_queue
-            .drain_ready(now_us, &mut self.ready_visual_scratch);
-        for ev in self.ready_visual_scratch.drain(..) {
-            self.live_tracker.apply_event(ev);
-        }
-
-        let span_us = (f64::from(self.visualizer_config.time_span_sec) * 1_000_000.0) as u64;
-        let tail_us = if self.visualizer_config.note_style == msk_scene::NoteStyle::LightStrings {
-            msk_scene::TAIL_US
-        } else {
-            0
-        };
-        let prune_cutoff = now_us.saturating_sub(span_us.max(tail_us).saturating_add(50_000));
-        self.live_tracker.prune_before(prune_cutoff);
-
-        let mut cc64 = self.live_tracker.visible_sustain(self.input_layout.visible_channels());
-        self.visible_notes.clear();
+        let local = timeline::Timing::local(&telemetry, self.control_interval);
+        let capture = timeline::Timing::capture(
+            &telemetry,
+            self.audio
+                .as_ref()
+                .and_then(|(_, stream)| stream.master_output_latency_us()),
+            self.engine_monitor(),
+            self.capture_interval,
+            self.capture.offset_ms,
+        );
+        self.timeline
+            .follow(&telemetry, self.requested_playing.is_none());
+        self.timeline.advance(
+            &timeline::Tick {
+                now: now_us,
+                config: &self.visualizer_config,
+                channels: self.input_layout.visible_channels(),
+                song: self.song.as_ref(),
+                manual_ms: self.manual_av_offset_ms,
+            },
+            local,
+            capture,
+            self.opening_view_only || self.view_only_window.is_some(),
+        );
         if self.requested_playing.is_none() {
-            self.last_song_us = telemetry.song_position_us;
-            if telemetry.is_playing
-                && let Some(song) = &self.song
-            {
-                self.last_song_us = compute_smf_visual_time_us(
-                    telemetry.anchor_song_us,
-                    telemetry.callback_anchor_us,
-                    now_us.saturating_add(self.presentation_lead_us()),
-                    telemetry.playback_speed,
-                    telemetry.total_output_latency_us(),
-                    (f64::from(self.manual_av_offset_ms) * 1_000.0).round() as i64,
-                );
-                let t = self.last_song_us;
-                let (lo, hi) = match self.visualizer_config.flow_mode {
-                    FlowMode::Rising => (t.saturating_sub(span_us), t),
-                    FlowMode::Falling => (t, t.saturating_add(span_us)),
-                };
-                // The horizon light outlives the physical bar, including in falling mode.
-                let release_lo =
-                    t.saturating_sub((tail_us as f64 * telemetry.playback_speed) as u64);
-                song.project_notes(lo.min(release_lo), hi, &mut self.visible_notes);
-                cc64 = cc64.max(
-                    song.playback
-                        .chase_index
-                        .sustain_for_channels(t, song.visible_channels),
-                );
-            }
+            self.last_song_us = self
+                .timeline
+                .playhead()
+                .filter(|_| telemetry.is_playing)
+                .unwrap_or(telemetry.song_position_us);
         }
-        self.last_pedal_target = f32::from(cc64) / 127.0;
-        self.pedal_smoother.update_cc64(cc64, dt_sec);
     }
 
-    pub(crate) fn visual_frame(&self) -> VisualFrame<'_> {
-        VisualFrame {
-            config: &self.visualizer_config,
-            song_notes: &self.visible_notes,
-            song_time: (self.requested_playing.is_none() && self.cached_telemetry.is_playing)
-                .then_some(self.last_song_us),
-            visible_channels: self.input_layout.visible_channels(),
-            live_styles: &self.live_styles,
-            live_notes: self.live_tracker.spans(),
-            live_time: self.last_frame_us,
-            pedal: self.pedal_smoother.value(),
-            timing: msk_scene::StringTiming {
-                song: self.song.as_ref().map(|song| &song.controls),
-                live: Some(self.live_tracker.controls()),
-                computer: Some(self.live_tracker.computer_controls()),
-                speed: self.cached_telemetry.playback_speed,
-            },
+    pub(crate) fn visual_frame(&self, target: DisplayTarget) -> VisualFrame<'_> {
+        self.timeline.frame(
+            target,
+            &self.visualizer_config,
+            self.input_layout.visible_channels(),
+            &self.live_styles,
+            self.song.as_ref(),
+        )
+    }
+
+    pub(crate) fn names(&self, target: DisplayTarget) -> Names {
+        match target {
+            DisplayTarget::Local => self.display.names,
+            DisplayTarget::ViewOnly => self.display.view_only_names,
         }
+    }
+
+    pub(crate) fn set_names(
+        &mut self,
+        target: DisplayTarget,
+        names: Names,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            DisplayTarget::Local => self.display.names = names,
+            DisplayTarget::ViewOnly => self.display.view_only_names = names,
+        }
+        if let Err(err) = self.display.save() {
+            self.status_message = format!("The display settings were not saved. {err}");
+        }
+        cx.notify();
     }
 
     /// Refreshes transport telemetry while the visual clock is asleep.
     pub fn run_maintenance(&mut self) {
+        let mut changed = false;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if msk_plugin::service_vst3_instances()
-            && let Some((handle, _)) = &mut self.audio
-            && let Err(err) =
-                handle.send_command(msk_audio::AudioCommand::RefreshSlotLatency { slot_id: 0 })
         {
-            self.status_message = format!("Could not refresh VST3 latency. {err}");
+            changed |= msk_plugin::service_vst3_instances();
+        }
+        for source in self.racks().flat_map(instruments::Rack::sources) {
+            changed |= source.refresh_latency();
+        }
+        if changed
+            && let Some((handle, _)) = &mut self.audio
+            && let Err(err) = handle.send_command(msk_audio::AudioCommand::RefreshLatencies)
+        {
+            self.status_message = format!("Could not refresh the plug-in latency. {err}");
         }
         if !self.timeline_running {
             self.cached_telemetry = self.telemetry();
@@ -844,27 +863,7 @@ impl AppController {
     }
 
     fn draw_live_event(&mut self, event: TimestampedMidiEvent) {
-        let snap = self.telemetry();
-        // With no audio stream all latency terms are zero. Keep visual input and recording live.
-        let sr = snap.sample_rate.max(1);
-        if let Ok(timing) = LiveSyncTiming::new(
-            sr,
-            snap.buffer_frames,
-            snap.driver_out_latency_frames,
-            snap.effective_pdc_samples,
-            self.presentation_lead_us(),
-            self.obs_visual_offset_ms,
-        ) {
-            if self.delay_queue.push(event, &timing).is_err() {
-                let port = self.delay_queue.busiest_port().unwrap_or(event.port_id);
-                self.delay_queue
-                    .discard_port(port, self.clock.now_us(), &mut self.live_tracker);
-                if port != event.port_id {
-                    let _ = self.delay_queue.push(event, &timing);
-                }
-                self.status_message = format!("Live visual queue overflow on input {port}");
-            }
-        }
+        self.timeline.ingest(event);
     }
 
     // -------------------------------------------------------------------------
@@ -933,6 +932,7 @@ impl AppController {
         match self.load_demo_song_internal() {
             Ok(()) => {
                 self.status_message = String::from("Demo song loaded");
+                self.follow_song(None, false, cx);
             }
             Err(err) => {
                 self.status_message = format!("Demo load error: {err}");
@@ -982,15 +982,26 @@ impl AppController {
             .to_string_lossy()
             .into_owned();
         self.smf_open_error = None;
-        let load = cx.background_spawn(async move { IndexedSong::open(&path) });
+        let file = path.clone();
+        let load = cx.background_spawn(async move {
+            let song = IndexedSong::open(&file)?;
+            Ok::<_, UiError>((song, crate::sound_file::beside(&file).is_file()))
+        });
         // Dropping the previous GPUI task cancels its continuation, even if the
         // underlying disk read has already started. Only the latest choice installs.
         self.smf_load = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |controller, cx| {
                 controller.smf_load = None;
-                match result.and_then(|song| controller.install_loaded_smf(song, label.clone())) {
-                    Ok(()) => controller.status_message = format!("Loaded MIDI · {label}"),
+                let installed = result.and_then(|(song, sound)| {
+                    controller.install_loaded_smf(song, label.clone())?;
+                    Ok(sound)
+                });
+                match installed {
+                    Ok(sound) => {
+                        controller.status_message = format!("Loaded MIDI · {label}");
+                        controller.follow_song(Some(path), sound, cx);
+                    }
                     Err(err) => {
                         let mut message = format!("Cannot open {label} — {err}");
                         // Only a failed launch without any song needs a fallback.
@@ -1015,9 +1026,17 @@ impl AppController {
             handle.load_prepared_smf(song.playback.clone())?;
             self.requested_playing = Some(false);
         }
+        if !self.coloring_chosen {
+            // The demo shows its two hands apart.
+            self.visualizer_config.coloring_mode = if name == DEMO_NAME {
+                ColoringMode::Part
+            } else {
+                ColoringMode::default()
+            };
+        }
         self.song = Some(song);
         self.song_generation = self.song_generation.wrapping_add(1);
-        self.visible_notes.clear();
+        self.timeline.clear_song();
         self.loaded_smf_name = name;
         self.ab_loop_a_us = None;
         self.ab_loop_b_us = None;
@@ -1079,11 +1098,8 @@ impl AppController {
         for input in &mut self.inputs {
             input.held = HeldMidi::default();
         }
-        self.live_tracker.clear();
-        self.delay_queue.clear();
+        self.timeline.clear();
         self.pc_held = HeldMidi::default();
-        self.pedal_smoother.reset();
-        self.last_pedal_target = 0.0;
         self.requested_playing = Some(false);
         self.refresh_app_nap_guard();
         self.status_message = String::from("All notes silenced");
@@ -1144,23 +1160,27 @@ impl AppController {
         self.set_manual_av_offset_ms(0.0, cx);
     }
 
-    /// Sets the live OBS visual pipeline sync offset (`-100.0..=+300.0` ms, `docs/architecture.md` §5.2).
+    /// Sets the ViewOnly live and playback sync offset (`-100.0..=+300.0` ms, `docs/architecture.md` §5.2).
     pub fn set_obs_visual_offset_ms(&mut self, offset_ms: f32, cx: &mut Context<Self>) {
-        self.obs_visual_offset_ms = clamp_obs_visual_offset_ms(offset_ms);
+        self.capture.offset_ms = clamp_obs_visual_offset_ms(offset_ms);
+        self.save_capture();
+        if self.view_only_window.is_some() {
+            self.advance_timeline();
+        }
         self.status_message = format!(
-            "OBS Visual Offset: {}",
-            format_offset_ms(self.obs_visual_offset_ms)
+            "ViewOnly · Live and playback {}",
+            format_offset_ms(self.capture.offset_ms)
         );
         cx.notify();
     }
 
-    /// Steps the live OBS visual pipeline sync offset by `delta_ms` (`-100.0..=+300.0` ms).
+    /// Steps the ViewOnly live and playback sync offset by `delta_ms` (`-100.0..=+300.0` ms).
     pub fn adjust_obs_visual_offset_ms(&mut self, delta_ms: f32, cx: &mut Context<Self>) {
-        let next = step_obs_visual_offset_ms(self.obs_visual_offset_ms, delta_ms);
+        let next = step_obs_visual_offset_ms(self.capture.offset_ms, delta_ms);
         self.set_obs_visual_offset_ms(next, cx);
     }
 
-    /// Resets the live OBS visual pipeline sync offset to `0.0` ms.
+    /// Resets the ViewOnly live and playback sync offset to `0.0` ms.
     pub fn reset_obs_visual_offset_ms(&mut self, cx: &mut Context<Self>) {
         self.set_obs_visual_offset_ms(0.0, cx);
     }
@@ -1250,25 +1270,6 @@ impl AppController {
     // Recording, Retrospective Capture & Crash Recovery
     // -------------------------------------------------------------------------
 
-    /// Starts or stops explicit recording. The worker exports completed takes.
-    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        let next = !self.is_recording;
-        match self.recorder.set_recording_at(next, self.clock.now_us()) {
-            Ok(()) => {
-                self.is_recording = next;
-                self.refresh_app_nap_guard();
-                self.status_message = if next {
-                    "Recording live MIDI…"
-                } else {
-                    "Saving recording..."
-                }
-                .into();
-            }
-            Err(err) => self.status_message = err.to_string(),
-        }
-        cx.notify();
-    }
-
     /// Cut by the live input clock, independent of transport and playback speed.
     pub(crate) fn save_recent(&mut self, cx: &mut Context<Self>) {
         let message = match self.recorder.save_recent(self.clock.now_us()) {
@@ -1335,7 +1336,7 @@ impl AppController {
 
     pub(crate) fn sound_level(&self, level: SoundLevel) -> u8 {
         match level {
-            SoundLevel::Piano if matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) => {
+            SoundLevel::Piano if self.engine_monitor().is_some_and(|s| s.split) => {
                 self.monitor_volume.unwrap_or(self.piano_volume)
             }
             SoundLevel::Piano => self.piano_volume,
@@ -1354,10 +1355,9 @@ impl AppController {
             return;
         }
         if level == SoundLevel::Piano
-            && let Some(status) = self.monitor_status()
+            && let Some(status) = self.engine_monitor().filter(|s| s.split || s.pending)
         {
-            if status.split
-                && !status.pending
+            if !status.pending
                 && self.send_audio(cx, |handle| {
                     handle.set_monitor_volume(f64::from(percent) / 100.0)
                 })
@@ -1367,7 +1367,10 @@ impl AppController {
             }
             return;
         }
-        let Some(command) = level.command(&self.selected_instrument, percent) else {
+        if self.export_refuses(cx) {
+            return;
+        }
+        let Some(command) = level.command(&self.shared.selection, percent) else {
             return;
         };
         if self.send_audio(cx, |handle| handle.send_command(command)) {
@@ -1377,84 +1380,6 @@ impl AppController {
             }
             cx.notify();
         }
-    }
-
-    pub(crate) fn monitor_status(&self) -> Option<msk_audio::MonitorStatus> {
-        if !matches!(self.selected_instrument, InstrumentSelection::Vst3 { .. }) {
-            return None;
-        }
-        self.audio
-            .as_ref()
-            .map(|(handle, _)| handle.monitor_status())
-    }
-
-    pub(crate) fn master_piano(&self, id: &PartId) -> bool {
-        self.master_pianos.contains(id)
-    }
-
-    pub(crate) fn toggle_master_piano(&mut self, id: &PartId, cx: &mut Context<Self>) {
-        if !self
-            .monitor_status()
-            .is_some_and(|s| !s.pending && !s.split)
-            || self.input_layout.parts.len() < 2
-            || !self.input_layout.parts.iter().any(|p| &p.id == id)
-        {
-            return;
-        }
-        if !self.master_pianos.remove(id) {
-            self.master_pianos.insert(id.clone());
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn master_piano_count(&self) -> usize {
-        if self.input_layout.parts.len() < 2 {
-            return 0;
-        }
-        self.input_layout
-            .parts
-            .iter()
-            .filter(|p| self.master_piano(&p.id))
-            .count()
-    }
-
-    pub(crate) fn set_split_monitor(&mut self, split: bool, cx: &mut Context<Self>) {
-        let Some(status) = self.monitor_status() else {
-            return;
-        };
-        if status.pending || status.split == split {
-            return;
-        }
-        let volume = f64::from(self.sound_level(SoundLevel::Piano)) / 100.0;
-        let rate = self.sample_rate;
-        let routes = piano_routes(&self.input_layout, &self.master_pianos);
-        if self.send_audio(cx, |handle| {
-            if !split || routes.is_empty() {
-                return handle.set_split_monitor(split, volume);
-            }
-            let mut parts = Vec::with_capacity(routes.len());
-            for (channel, _) in routes {
-                let mut piano = Box::new(BuiltInPianoProcessor::new());
-                piano.prepare(f64::from(rate), MAX_PLUGIN_BLOCK_FRAMES)?;
-                let mut arena =
-                    msk_audio::SlotArena::new(rate, msk_audio::DEFAULT_PDC_WARNING_THRESHOLD_MS);
-                arena.insert_slot(0, Box::new(PluginSlot::new(piano)), None)?;
-                parts.push((channel, arena));
-            }
-            handle.start_split_monitor_with_parts(volume, parts)
-        }) {
-            self.wake_timeline(cx);
-            cx.notify();
-        }
-    }
-
-    fn instrument_change_blocked(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.monitor_status().is_some_and(|s| s.pending || s.split) {
-            self.status_message = "Wait for Direct monitoring before changing instruments.".into();
-            cx.notify();
-            return true;
-        }
-        false
     }
 
     pub(crate) fn audio_settings(&self) -> Option<OutputSettings> {
@@ -1472,7 +1397,16 @@ impl AppController {
         settings: &OutputSettings,
         cx: &mut Context<Self>,
     ) -> Result<(), UiError> {
+        if self.is_recording_wav() {
+            return Err(AudioError::Stream(
+                "Stop recording before changing the audio output.".into(),
+            )
+            .into());
+        }
+        self.export_locked().map_err(AudioError::Stream)?;
         let changed_rate = self.sample_rate != settings.sample_rate;
+        // Plug-ins are opened again at the new rate, with their current settings.
+        let sound = changed_rate.then(|| self.capture_sound());
         let mut warning = None;
         if let Some((handle, stream)) = &mut self.audio {
             stream.switch_output(settings, self.clock, |arena| {
@@ -1517,18 +1451,24 @@ impl AppController {
             }
         }
         if changed_rate {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.clear_vst3_editor();
-            self.selected_instrument = InstrumentSelection::BuiltInPiano;
+            // The engine dropped every rack prepared for the previous rate.
+            self.shared = instruments::Rack::shared();
+            self.part_sounds.clear();
             self.requested_playing = Some(false);
-            self.delay_queue.clear();
-            self.live_tracker.clear();
-            self.pedal_smoother.reset();
-            self.last_pedal_target = 0.0;
+            self.timeline.clear();
+        }
+        self.sample_rate = settings.sample_rate;
+        if let Some((setup, mut problems)) = sound {
+            match self.apply_sound(&setup) {
+                Ok(more) => problems.extend(more),
+                Err(problem) => problems.push(problem),
+            }
+            if !problems.is_empty() {
+                warning = Some(format!("Output active. {}", problems.join(". ")));
+            }
         }
         self.audio_warning = warning;
         self.audio_device_name.clone_from(&settings.device_name);
-        self.sample_rate = settings.sample_rate;
         self.cached_telemetry = self.telemetry();
         self.refresh_app_nap_guard();
         self.status_message = format!(
@@ -1550,7 +1490,7 @@ impl AppController {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn scan_vst3_instruments(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
+    pub(crate) fn scan_vst3_plugins(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
         if self.vst3_catalog.scanning {
             return;
         }
@@ -1569,191 +1509,12 @@ impl AppController {
         .detach();
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn select_vst3_instrument(
-        &mut self,
-        desc: &PluginDescriptor,
-        cx: &mut Context<Self>,
-    ) {
-        if self.instrument_change_blocked(cx) {
-            return;
-        }
-        // A double click must not create two copies of a large sample library.
-        if matches!(&self.selected_instrument, InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid)
-        {
-            return;
-        }
-        if self.vst3_catalog.scanning
-            || !self.vst3_catalog.instruments.contains(desc)
-            || !vst3_catalog::remains_verified(desc)
-        {
-            self.status_message = String::from("VST3 verification changed. Scan VST3 again.");
-            cx.notify();
-            return;
-        }
-        let Some((handle, _)) = &mut self.audio else {
-            self.status_message = AudioError::Offline.to_string();
-            cx.notify();
-            return;
-        };
-        match msk_plugin::Vst3Instrument::open(desc, self.sample_rate, MAX_PLUGIN_BLOCK_FRAMES) {
-            Ok(instrument) => {
-                let editor = instrument.editor_handle();
-                if let Err(err) = handle.insert_processor(0, Box::new(instrument), None) {
-                    self.status_message = format!("VST3 insert failed ({}). {err}", desc.name);
-                } else {
-                    self.clear_vst3_editor();
-                    self.vst3_editor = editor;
-                    self.selected_instrument = InstrumentSelection::Vst3 {
-                        uid: desc.uid.clone(),
-                        name: desc.name.clone(),
-                        vendor: desc.vendor.clone(),
-                    };
-                    self.status_message =
-                        format!("Slot 0 · VST3 {}", self.selected_instrument.display_name());
-                }
-            }
-            Err(err) => {
-                self.status_message = format!("VST3 open failed ({}). {err}", desc.name);
-            }
-        }
-        cx.notify();
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn clear_vst3_editor(&mut self) {
-        self.editor_poll = None;
-        if let Some(editor) = self.vst3_editor.take() {
-            editor.close();
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn vst3_editor_open(&self) -> Option<bool> {
-        self.vst3_editor
-            .as_ref()
-            .map(|_| self.editor_poll.is_some())
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn toggle_vst3_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &self.vst3_editor else {
-            return;
-        };
-        if self.editor_poll.take().is_some() {
-            editor.close();
-            cx.notify();
-            return;
-        }
-        if let Err(err) = editor.open() {
-            self.status_message = err.to_string();
-            cx.notify();
-            return;
-        }
-        self.release_pc_keys(cx);
-        // Only poll while visible. The native window receives its own keyboard
-        // events and repaint requests, independent of the two GPUI windows.
-        self.editor_poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-                let visible = this.update(cx, |ctrl, cx| {
-                    if ctrl
-                        .vst3_editor
-                        .as_ref()
-                        .is_some_and(msk_plugin::Vst3EditorHandle::poll)
-                    {
-                        return true;
-                    }
-                    ctrl.editor_poll = None;
-                    cx.notify();
-                    false
-                });
-                if !matches!(visible, Ok(true)) {
-                    break;
-                }
-            }
-        }));
-        cx.notify();
-    }
-
-    /// Switches Slot 0 to the built-in zero-allocation grand piano.
-    pub fn select_builtin_piano(&mut self, cx: &mut Context<Self>) {
-        if self.instrument_change_blocked(cx) {
-            return;
-        }
-        let Some((handle, _)) = &mut self.audio else {
-            self.status_message = AudioError::Offline.to_string();
-            cx.notify();
-            return;
-        };
-        let mut piano = Box::new(BuiltInPianoProcessor::new());
-        if let Err(err) = piano.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES) {
-            self.status_message = format!("Built-in Piano prepare failed: {err}");
-            cx.notify();
-            return;
-        }
-        piano.set_parameter(
-            msk_plugin::piano::PIANO_PARAM_VOLUME,
-            f64::from(self.piano_volume) / 100.0,
-        );
-        if let Err(err) = handle.insert_processor(0, piano, None) {
-            self.status_message = format!("Instrument switch failed: {err}");
-        } else {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.clear_vst3_editor();
-            self.selected_instrument = InstrumentSelection::BuiltInPiano;
-            self.status_message = String::from("Built-in Grand Piano selected");
-        }
-        cx.notify();
-    }
-
-    /// Switches Slot 0 to the specified macOS AudioUnit v2 instrument (`aumu`).
-    pub fn select_au_instrument(&mut self, desc: &PluginDescriptor, cx: &mut Context<Self>) {
-        if self.instrument_change_blocked(cx) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let Some((handle, _)) = &mut self.audio else {
-                self.status_message = AudioError::Offline.to_string();
-                cx.notify();
-                return;
-            };
-            match msk_plugin::AudioUnitProcessor::open_uid(&desc.uid) {
-                Ok(mut au) => {
-                    if let Err(err) = au.prepare(f64::from(self.sample_rate), MAX_PLUGIN_BLOCK_FRAMES)
-                    {
-                        self.status_message = format!("AU prepare failed ({}): {err}", desc.name);
-                    } else if let Err(err) = handle.insert_processor(0, Box::new(au), None) {
-                        self.status_message = format!("AU insert failed: {err}");
-                    } else {
-                        self.clear_vst3_editor();
-                        self.selected_instrument = InstrumentSelection::AudioUnit {
-                            uid: desc.uid.clone(),
-                            name: desc.name.clone(),
-                            vendor: desc.vendor.clone(),
-                        };
-                        self.status_message =
-                            format!("Slot 0: AUv2 {}: {}", desc.vendor, desc.name);
-                    }
-                }
-                Err(err) => {
-                    self.status_message = format!("AU open failed ({}): {err}", desc.name);
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.status_message = format!("AUv2 unavailable on this OS ({})", desc.name);
-        }
-        cx.notify();
-    }
-
     /// Toggles the Built-in Reverb FX (Slot 1) ON/OFF without disturbing Slot 0.
     pub fn toggle_reverb(&mut self, cx: &mut Context<Self>) {
         let bypass = self.reverb_enabled;
+        if self.export_refuses(cx) {
+            return;
+        }
         if !self.send_audio(cx, |handle| handle.set_slot_bypass(1, bypass)) {
             return;
         }
@@ -1770,6 +1531,9 @@ impl AppController {
     /// non-destructively (without touching Slot 0 or Slot 1) to demonstrate high-PDC warnings
     /// and Live Low-Latency FX Bypass.
     pub fn toggle_simulated_high_pdc_fx(&mut self, cx: &mut Context<Self>) {
+        if self.export_refuses(cx) {
+            return;
+        }
         let Some((handle, _)) = &mut self.audio else {
             self.status_message = AudioError::Offline.to_string();
             cx.notify();
@@ -1804,6 +1568,9 @@ impl AppController {
 
     /// 1-click Live Low-Latency Bypass: bypasses latency-inducing FX while retaining instrument PDC.
     pub fn toggle_live_bypass_high_pdc(&mut self, cx: &mut Context<Self>) {
+        if self.export_refuses(cx) {
+            return;
+        }
         let enabled = !self.live_bypass_high_pdc;
         if !self.send_audio(cx, |handle| handle.set_live_bypass_high_pdc(enabled)) {
             return;
@@ -1885,6 +1652,7 @@ impl AppController {
     /// Switches note coloring mode by velocity, track, or MIDI channel.
     pub fn set_coloring_mode(&mut self, mode: ColoringMode, cx: &mut Context<Self>) {
         self.visualizer_config.coloring_mode = mode;
+        self.coloring_chosen = true;
         self.status_message = format!("Coloring: {mode:?}");
         cx.notify();
     }
@@ -2010,6 +1778,7 @@ impl AppController {
         }
 
         self.opening_view_only = true;
+        self.advance_timeline();
         let display = self.capture.display.as_deref().and_then(|id| {
             cx.displays()
                 .into_iter()
@@ -2067,6 +1836,7 @@ impl AppController {
                     }
                     Err(err) => this.status_message = format!("ViewOnly open failed: {err}"),
                 }
+                this.advance_timeline();
                 cx.notify();
             });
         })
@@ -2078,6 +1848,7 @@ impl AppController {
         self.view_only_window = None;
         self.capture_size = None;
         self.capture_interval = None;
+        self.timeline.capture = None;
         self.refresh_app_nap_guard();
         self.status_message = "ViewOnly closed".into();
         cx.notify();
@@ -2091,7 +1862,8 @@ impl AppController {
 
     fn refresh_app_nap_guard(&mut self) {
         let should_guard =
-            self.view_only_window.is_some() || self.playing_requested() || self.is_recording;
+            self.view_only_window.is_some() || self.playing_requested() || self.is_recording()
+                || self.export_progress().is_some();
         if should_guard && self._app_nap_guard.is_none() {
             self._app_nap_guard = Some(AppNapGuard::acquire(
                 "midiseokey real-time audio and OBS ViewOnly rendering",
@@ -2182,16 +1954,17 @@ impl AppController {
         self.manual_av_offset_ms
     }
 
-    /// Returns the live OBS visual pipeline sync offset in milliseconds (`-100.0..=+300.0`).
-    #[must_use]
-    pub const fn obs_visual_offset_ms(&self) -> f32 {
-        self.obs_visual_offset_ms
+    /// Audio reference for the ViewOnly picture. Disconnected outputs no longer supply timing.
+    pub(crate) fn capture_follows_master(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|(_, stream)| stream.master_output_latency_us().is_some())
     }
 
-    /// Returns `true` if explicit MIDI recording is active.
+    /// Returns the ViewOnly live and playback sync offset in milliseconds (`-100.0..=+300.0`).
     #[must_use]
-    pub const fn is_recording(&self) -> bool {
-        self.is_recording
+    pub const fn obs_visual_offset_ms(&self) -> f32 {
+        self.capture.offset_ms
     }
 
     /// Returns the number of events currently held in the retrospective ring buffer.
@@ -2244,7 +2017,7 @@ impl AppController {
     /// Returns the active Slot 0 instrument selection.
     #[must_use]
     pub const fn selected_instrument(&self) -> &InstrumentSelection {
-        &self.selected_instrument
+        &self.shared.selection
     }
 
     /// Returns whether Built-in Reverb (Slot 1) is enabled.
@@ -2374,6 +2147,7 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();
                 controller.check_master_health(cx);
+                controller.check_strain(cx);
                 let drops = controller.monitor_status().map_or(0, |s| s.dropped_blocks);
                 if prev_playing != controller.cached_telemetry.is_playing || drops != last_drops {
                     last_drops = drops;
@@ -2395,46 +2169,11 @@ pub fn init_controller(
     AppController::new(initial_midi_path, cx)
 }
 
-// Only multi-Part layouts offer dedicated pianos. Multi-Part routing
-// assigns each Part its zero-based layout index.
-fn piano_routes(
-    layout: &InputLayout,
-    selected: &std::collections::HashSet<PartId>,
-) -> Vec<(u8, PartId)> {
-    if layout.parts.len() < 2 {
-        return Vec::new();
-    }
-    layout
-        .parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| selected.contains(&p.id))
-        .map(|(i, p)| (i as u8, p.id.clone()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use msk_audio::AudioEngineConfig;
+    use msk_scene::{LiveSyncTiming, LiveVisualDelayQueue, compute_smf_visual_time_us};
     use super::*;
-
-    #[test]
-    fn master_pianos_follow_identity_across_layout_changes() {
-        let mut layout = InputLayout::default();
-        msk_core::part::ensure_keyboard(&mut layout.parts, "a", "A");
-        msk_core::part::ensure_keyboard(&mut layout.parts, "b", "B");
-        assert!(piano_routes(&layout, &Default::default()).is_empty());
-        let id = layout.parts[1].id.clone();
-        let selected = std::collections::HashSet::from([id.clone()]);
-        let active = piano_routes(&layout, &selected);
-        assert_eq!(active, vec![(1, id.clone())]);
-        layout.parts[1].input.device_id = "reconnected".into();
-        assert_eq!(active, piano_routes(&layout, &selected));
-        layout.parts.swap(0, 1);
-        assert_eq!(piano_routes(&layout, &selected), vec![(0, id)]);
-        layout.parts.pop();
-        assert!(piano_routes(&layout, &selected).is_empty());
-    }
 
     #[test]
     fn piano_volume_never_changes_a_plugin_parameter_but_reverb_still_works() {

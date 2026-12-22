@@ -2,14 +2,15 @@
 
 #![expect(unsafe_code, reason = "VST3 state streams use native COM buffers")]
 
-use crate::PluginError;
+use crate::{PluginError, PluginState};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
 
 use vst3::Steinberg::Vst::{IComponent, IComponentTrait, IEditController, IEditControllerTrait};
 use vst3::Steinberg::{
-    IBStream, IBStreamTrait, kInternalError, kInvalidArgument, kOutOfMemory, kResultOk, tresult,
+    IBStream, IBStreamTrait, kInternalError, kInvalidArgument, kNotImplemented, kOutOfMemory,
+    kResultOk, tresult,
 };
 use vst3::{Class, ComPtr, ComWrapper};
 
@@ -166,38 +167,111 @@ impl IBStreamTrait for MemoryStream {
     }
 }
 
+/// Collects what `write` puts into a stream. Empty if the plug-in keeps no state.
+fn captured(
+    operation: &str,
+    write: impl FnOnce(*mut IBStream) -> tresult,
+) -> Result<Vec<u8>, PluginError> {
+    let stream = ComWrapper::new(MemoryStream::default());
+    let interface = stream
+        .as_com_ref::<IBStream>()
+        .ok_or_else(|| PluginError::Vst3Host(String::from("Could not create the state stream")))?;
+    let result = write(interface.as_ptr());
+    let mut state = stream
+        .0
+        .lock()
+        .map_err(|_| PluginError::Vst3Host(String::from("The state stream is broken")))?;
+    if let Some(failure) = state.write_failure {
+        return Err(PluginError::Vst3Host(format!(
+            "{operation} did not fit the bounded stream (VST3 result {failure})"
+        )));
+    }
+    if result == kNotImplemented {
+        return Ok(Vec::new());
+    }
+    check_state_result(operation, result)?;
+    Ok(std::mem::take(&mut state.bytes))
+}
+
+/// Offers `bytes` from their start to `read`.
+fn offered(
+    operation: &str,
+    bytes: &[u8],
+    read: impl FnOnce(*mut IBStream) -> tresult,
+) -> Result<(), PluginError> {
+    let stream = ComWrapper::new(MemoryStream(Mutex::new(State {
+        bytes: bytes.to_vec(),
+        ..State::default()
+    })));
+    let interface = stream
+        .as_com_ref::<IBStream>()
+        .ok_or_else(|| PluginError::Vst3Host(String::from("Could not create the state stream")))?;
+    check_state_result(operation, read(interface.as_ptr()))
+}
+
+/// Copies the settings of a component and its controller on the UI thread.
+pub(crate) fn capture(
+    component: &ComPtr<IComponent>,
+    controller: Option<&ComPtr<IEditController>>,
+) -> Result<PluginState, PluginError> {
+    // SAFETY: The host owns the initialized COM objects on this thread. Each
+    // stream stays alive across its synchronous call.
+    unsafe {
+        Ok(PluginState {
+            component: captured("IComponent::getState", |to| component.getState(to))?,
+            // It only holds editor preferences. The sound does not depend on it.
+            controller: controller
+                .and_then(|c| captured("IEditController::getState", |to| c.getState(to)).ok())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// Puts captured settings back into a plug-in that does not process yet.
+pub(crate) fn restore(
+    component: &ComPtr<IComponent>,
+    controller: Option<&ComPtr<IEditController>>,
+    state: &PluginState,
+) -> Result<(), PluginError> {
+    if state.component.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: The host owns the initialized COM objects on this thread. Each
+    // stream stays alive across its synchronous call.
+    unsafe {
+        offered("IComponent::setState", &state.component, |from| {
+            component.setState(from)
+        })?;
+        if let Some(controller) = controller {
+            // A combined plug-in may decline this, because it already has the state.
+            let _ = controller_state(controller, &state.component);
+            if !state.controller.is_empty() {
+                let _ = offered("IEditController::setState", &state.controller, |from| {
+                    controller.setState(from)
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn controller_state(controller: &ComPtr<IEditController>, bytes: &[u8]) -> Result<(), PluginError> {
+    offered("IEditController::setComponentState", bytes, |from| {
+        // SAFETY: The controller reads a live stream from its start.
+        unsafe { controller.setComponentState(from) }
+    })
+}
+
 /// Gives an initialized split controller its component's current state on the UI thread.
 pub(crate) fn sync_controller(
     component: &ComPtr<IComponent>,
     controller: &ComPtr<IEditController>,
 ) -> Result<(), PluginError> {
-    let stream = ComWrapper::new(MemoryStream::default());
-    let interface = stream
-        .as_com_ref::<IBStream>()
-        .ok_or_else(|| PluginError::Vst3Host(String::from("Could not create the state stream")))?;
-    let pointer = interface.as_ptr();
-
-    // SAFETY: The host owns both initialized COM objects and the stream on
-    // this thread. The stream stays alive across the synchronous state calls.
-    let captured = unsafe { component.getState(pointer) };
-    let write_failure = stream
-        .0
-        .lock()
-        .map_or(Some(kInternalError), |state| state.write_failure);
-    if let Some(failure) = write_failure {
-        return Err(PluginError::Vst3Host(format!(
-            "Could not write component state to the bounded stream (VST3 result {failure})"
-        )));
-    }
-    check_state_result("IComponent::getState", captured)?;
-    // SAFETY: The same live stream can be rewound before it is handed to the controller.
-    check_state_result("IBStream::seek", unsafe {
-        interface.seek(0, SEEK_SET, ptr::null_mut())
+    // SAFETY: The host owns the initialized component on this thread.
+    let bytes = captured("IComponent::getState", |to| unsafe {
+        component.getState(to)
     })?;
-    // SAFETY: The controller receives the live, rewound stream from the component.
-    check_state_result("IEditController::setComponentState", unsafe {
-        controller.setComponentState(pointer)
-    })
+    controller_state(controller, &bytes)
 }
 
 fn check_state_result(operation: &str, result: tresult) -> Result<(), PluginError> {

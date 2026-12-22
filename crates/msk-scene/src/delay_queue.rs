@@ -182,7 +182,7 @@ impl LiveVisualDelayQueue {
                 return;
             }
         }
-        tracker.cc88.remove(&port_id);
+        tracker.reset_cc88(port_id);
     }
 
     /// A burst from one input must not evict another port's next release.
@@ -223,39 +223,7 @@ impl LiveVisualDelayQueue {
         if let Some(delays) = self.onset_delays.get_mut(usize::from(port_id)) {
             delays.fill([None; 128]);
         }
-        tracker.cc88.remove(&port_id);
-        for span in &mut tracker.spans {
-            if span.port_id == port_id && span.end_us.is_none() {
-                span.physical_end_us = Some(now_us.max(span.physical_start_us));
-                span.end_us = Some(now_us.max(span.start_us));
-            }
-        }
-        for channel in 0..16 {
-            let owner = &mut tracker.expression_owner[channel];
-            if port_id == 0 || *owner == Some(port_id) {
-                if port_id != 0 {
-                    *owner = None;
-                }
-                tracker.controls_mut(port_id).push(
-                    now_us,
-                    TimestampedMidiEvent::control_change(
-                        now_us,
-                        channel as u8,
-                        11,
-                        127,
-                        port_id,
-                        0,
-                    ),
-                );
-            }
-        }
-        if let Some(depths) = tracker.pedals.remove(&port_id) {
-            for (channel, depth) in depths.into_iter().enumerate() {
-                if depth != 0 {
-                    tracker.update_pedal(now_us, port_id, channel as u8);
-                }
-            }
-        }
+        tracker.discard_port(port_id, now_us);
     }
 
     /// Returns the next scheduled emission timestamp, if the queue is non-empty.
@@ -389,6 +357,48 @@ impl LiveNoteStateTracker {
         Self::default()
     }
 
+    /// Forget any pending high-resolution velocity prefix for this input.
+    pub fn reset_cc88(&mut self, port_id: u16) {
+        self.cc88.remove(&port_id);
+    }
+
+    /// Close this input's notes and restore controller state after event loss.
+    pub fn discard_port(&mut self, port_id: u16, now_us: u64) {
+        self.reset_cc88(port_id);
+        for span in &mut self.spans {
+            if span.port_id == port_id && span.end_us.is_none() {
+                span.physical_end_us = Some(now_us.max(span.physical_start_us));
+                span.end_us = Some(now_us.max(span.start_us));
+            }
+        }
+        for channel in 0..16 {
+            let owner = &mut self.expression_owner[channel];
+            if port_id == 0 || *owner == Some(port_id) {
+                if port_id != 0 {
+                    *owner = None;
+                }
+                self.controls_mut(port_id).push(
+                    now_us,
+                    TimestampedMidiEvent::control_change(
+                        now_us,
+                        channel as u8,
+                        11,
+                        127,
+                        port_id,
+                        0,
+                    ),
+                );
+            }
+        }
+        if let Some(depths) = self.pedals.remove(&port_id) {
+            for (channel, depth) in depths.into_iter().enumerate() {
+                if depth != 0 {
+                    self.update_pedal(now_us, port_id, channel as u8);
+                }
+            }
+        }
+    }
+
     /// Feeds a ready visual [`TimestampedMidiEvent`] into the tracker.
     pub fn apply_event(&mut self, ready: impl Into<ScheduledVisualEvent>) {
         let ScheduledVisualEvent {
@@ -421,7 +431,7 @@ impl LiveNoteStateTracker {
             .or_default()
             .process_event(event);
         if reset_cc88_after {
-            self.cc88.remove(&event.port_id);
+            self.reset_cc88(event.port_id);
         }
         match resolved {
             ResolvedMidiEvent::NoteOn {
@@ -522,19 +532,15 @@ impl LiveNoteStateTracker {
 
     /// Sustain contribution to the background from visible parts and computer keys.
     pub fn visible_sustain(&self, channels: u16) -> u8 {
-        self.pedals
-            .iter()
-            .map(|(&port, depths)| {
-                depths
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| port == 0 || channels & (1 << i) != 0)
-                    .map(|(_, &depth)| depth)
-                    .max()
-                    .unwrap_or(0)
-            })
-            .max()
-            .unwrap_or(0)
+        self.visible_sustain_at(channels, u64::MAX)
+    }
+
+    /// Sample visible hardware channels and all computer channels at presentation time.
+    #[must_use]
+    pub fn visible_sustain_at(&self, channels: u16, time_us: u64) -> u8 {
+        self.controls
+            .max_pedal_at(channels, time_us)
+            .max(self.computer_controls.max_pedal_at(u16::MAX, time_us))
     }
 
     fn update_pedal(&mut self, us: u64, port: u16, channel: u8) {

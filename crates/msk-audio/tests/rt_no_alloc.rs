@@ -10,7 +10,7 @@
 #![allow(unsafe_code)]
 
 use msk_audio::{
-    AudioEngineConfig, AudioError, RoutingPlan, create_default_audio_engine,
+    AudioEngineConfig, AudioError, RackEdit, RoutingPlan, create_default_audio_engine,
 };
 use msk_core::{TimestampedMidiEvent, VelocityCurve, VelocityCurvePreset};
 use msk_midi::{AbLoopRange, generate_expressive_piano_demo};
@@ -349,31 +349,63 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
     let _unread = handle.take_master_output();
     let mut l = [0.; 513];
     let mut r = [0.; 513];
-    assert_no_rt_alloc("direct PCM tap and full FIFO", || {
-        for i in 0..20 {
+    // 262,144 frames fit, however long the device buffer is.
+    assert_no_rt_alloc("direct PCM tap", || {
+        for i in 0..511 {
             kernel.process_stereo(&mut l, &mut r, i * 10_688);
         }
     });
-    assert_eq!(handle.monitor_status().dropped_blocks, 8);
+    assert_eq!(handle.monitor_status().dropped_blocks, 0);
+    assert_no_rt_alloc("full PCM tap", || {
+        kernel.process_stereo(&mut l, &mut r, 511 * 10_688);
+    });
+    assert_eq!(handle.monitor_status().dropped_blocks, 1);
     let mut part = msk_audio::SlotArena::new(48_000, 10.);
     let mut piano = Box::new(msk_plugin::BuiltInPianoProcessor::new());
     piano.prepare(48_000., 512)?;
     part.insert_slot(0, Box::new(msk_audio::PluginSlot::new(piano)), None)?;
     handle.insert_processor(2, Box::new(SimulatedHighPdcFxProcessor::new(4096)), None)?;
-    handle.start_split_monitor_with_parts(0.9, vec![(1, part)])?;
-    handle.push_live_midi(TimestampedMidiEvent::note_on(214_000, 0, 60, 100, 0, 0))?;
+    handle.set_part_instrument(1, Some(part))?;
+    assert_no_rt_alloc("add a part in direct", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    let mut reverb = Box::new(msk_plugin::BuiltInReverbProcessor::new());
+    reverb.prepare(48_000., 512)?;
+    let order = msk_audio::RoutingPlan::from_order(&[0, 1])?;
+    handle.edit_part(1, RackEdit::insert(1, reverb, Some(order)))?;
+    assert_no_rt_alloc("fade a part's effect in", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    let bypassed = true;
+    handle.edit_part(1, RackEdit::Bypass { slot_id: 1, bypassed })?;
+    handle.edit_part(1, RackEdit::Reorder(order))?;
+    assert_no_rt_alloc("fade a part's effect out", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    handle.edit_part(1, RackEdit::Remove { slot_id: 1 })?;
+    assert_no_rt_alloc("remove a part's effect", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688);
+    });
+    let mut to: [u8; 16] = std::array::from_fn(|i| i as u8);
+    to.swap(1, 2);
+    handle.move_part_instruments(to)?;
+    assert_no_rt_alloc("render a moved part in direct", || {
+        kernel.process_stereo(&mut l, &mut r, 512 * 10_688 + 1);
+    });
+    handle.set_split_monitor(true, 0.9)?;
+    handle.push_live_midi(TimestampedMidiEvent::note_on(5_480_000, 0, 60, 100, 0, 0))?;
     assert_no_rt_alloc("enter split and submit variable blocks", || {
-        kernel.process_stereo(&mut l, &mut r, 214_000);
+        kernel.process_stereo(&mut l, &mut r, 5_480_000);
     });
     assert!(handle.monitor_status().split);
     handle.set_monitor_volume(0.5)?;
     handle.panic()?;
     assert_no_rt_alloc("split volume and panic", || {
-        kernel.process_stereo(&mut l, &mut r, 225_000);
+        kernel.process_stereo(&mut l, &mut r, 5_491_000);
     });
     handle.set_split_monitor(false, 0.9)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let mut now = 236_000;
+    let mut now = 5_502_000;
     while handle.monitor_status().pending {
         assert_no_rt_alloc("return to direct", || {
             kernel.process_stereo(&mut l, &mut r, now);
@@ -383,6 +415,53 @@ fn monitor_handoffs_and_a_full_master_tap_do_not_allocate_on_callback() -> Resul
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(!handle.monitor_status().split);
-    assert_eq!(handle.collect_garbage(), 1);
+    handle.set_part_instrument(2, None)?;
+    assert_no_rt_alloc("remove a part in direct", || {
+        kernel.process_stereo(&mut l, &mut r, now);
+    });
+    // Two part changes, a part's effect and the retired monitor.
+    assert_eq!(handle.collect_garbage(), 4);
+    Ok(())
+}
+
+#[test]
+fn listening_to_an_export_does_not_allocate_on_callback() -> Result<(), Box<dyn std::error::Error>> {
+    use msk_audio::{ExportOutput, ExportRequest, PreparedSmfPlayback, WavFormat};
+    use std::time::{Duration, Instant};
+    let (mut handle, mut kernel) = create_default_audio_engine(AudioEngineConfig::default())?;
+    let (mut l, mut r) = ([0.; 512], [0.; 512]);
+    handle.set_split_monitor(true, 0.9)?;
+    kernel.process_stereo(&mut l, &mut r, 0);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("song.wav");
+    let export = handle.export(
+        ExportRequest {
+            unfinished: msk_audio::unfinished_export(&path),
+            path,
+            output: ExportOutput::Wav(WavFormat::Pcm24),
+            song: PreparedSmfPlayback::from_smf(Arc::new(generate_expressive_piano_demo()?)),
+            velocity: VelocityCurve::from_preset(VelocityCurvePreset::Linear),
+            real_time: true,
+            listen: true,
+        },
+        |_| {},
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut loud = 0;
+    let mut quiet = 0;
+    while loud == 0 || quiet < 5 {
+        assert!(Instant::now() < deadline, "{loud} {quiet}");
+        assert_no_rt_alloc("mix the export into the output", || {
+            kernel.process_stereo(&mut l, &mut r, 0);
+        });
+        if l.iter().any(|s| *s != 0.) {
+            loud += 1;
+            export.listen(false);
+        } else if loud > 0 {
+            quiet += 1;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(export);
     Ok(())
 }

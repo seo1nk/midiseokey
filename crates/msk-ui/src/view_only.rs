@@ -1,10 +1,10 @@
 //! Zero-UI OBS capture window (`ViewOnlyWindowView`).
 //!
-//! The only rendered child is [`piano_visualizer_element`]. Transport controls,
+//! The only rendered child is the capture projection. Transport controls,
 //! hover borders and menus remain in the control window.
 
-use crate::controller::{AppController, ViewOnlyPreset};
-use crate::visualizer::piano_visualizer_element;
+use crate::controller::{AppController, DisplayTarget, ViewOnlyPreset};
+use crate::visualizer::display_element;
 use gpui::{
     Context, Entity, FocusHandle, IntoElement, Render, Subscription, Window, div, prelude::*,
 };
@@ -78,6 +78,10 @@ impl Render for ViewOnlyWindowView {
                 }
             }))
             .size_full()
-            .child(piano_visualizer_element(self.controller.clone()))
+            .child(display_element(
+                self.controller.clone(),
+                DisplayTarget::ViewOnly,
+                false,
+            ))
     }
 }

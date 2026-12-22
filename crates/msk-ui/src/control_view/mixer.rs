@@ -236,8 +236,9 @@ impl ControlWindowView {
     pub(super) fn mixer_panel(&self, cx: &Context<Self>) -> Div {
         let ctrl = self.controller.read(cx);
         let layout = &ctrl.input_layout;
-        let master = ctrl.monitor_status().filter(|_| layout.parts.len() > 1);
-        let setup_label = if master.is_some() {
+        // One part has no instrument apart from the shared one.
+        let choosing = layout.parts.len() > 1 && ctrl.audio_settings().is_some();
+        let setup_label = if choosing {
             "Inputs…"
         } else {
             "Set up inputs…"
@@ -259,20 +260,21 @@ impl ControlWindowView {
                 )
                 .child(setup);
         }
-        let enabled = matches!(
+        // The shared rack mixes keyboards only inside the built-in piano.
+        let mixed = matches!(
             ctrl.selected_instrument(),
             InstrumentSelection::BuiltInPiano
         ) || ctrl.monitor_status().is_some_and(|s| s.split);
         let solo = layout.parts.iter().any(|p| p.solo);
         // Preserve room for a keyboard name beside the style button at 960 px.
-        let track = || strip().when(master.is_some(), |d| d.gap_2());
-        let name = || part_column().when(master.is_some(), |d| d.min_w(px(187.)).gap_2());
+        let track = || strip().when(choosing, |d| d.gap_2());
+        let name = || part_column().when(choosing, |d| d.min_w(px(187.)).gap_2());
         let header = track()
             .h(px(42.))
             .bg(rgb(BG_BAR))
             .child(name().child(caption("Part")).child(setup))
-            .when(master.is_some(), |d| {
-                d.child(caption("Low latency Master").w(px(118.)).flex_none())
+            .when(choosing, |d| {
+                d.child(caption("Instrument").w(px(118.)).flex_none())
             })
             .child(monitor_column().child(caption("Monitor")))
             .child(caption("Volume").flex_1().min_w_0())
@@ -282,15 +284,22 @@ impl ControlWindowView {
                     .child(caption("Display").flex_1().text_center())
                     .child(caption("MIDI rec").flex_1().text_center()),
             );
+        let unmixed = !mixed
+            && layout
+                .parts
+                .iter()
+                .any(|p| ctrl.part_sound(&p.id).is_none());
         let mut tracks = column().w_full();
         for (index, part) in layout.parts.iter().enumerate() {
+            let own = ctrl.part_sound(&part.id);
+            let enabled = mixed || own.is_some();
             let quiet = part.muted || (solo && !part.solo) || part.volume == 0;
             let monitor = monitor_column()
                 .child(self.part_switch(
                     index,
                     Switch {
                         label: "Mute",
-                        tip: "Silence the piano for this part. MIDI recording stays independent.",
+                        tip: "Silence this part in what you hear. MIDI recording stays independent.",
                         active: part.muted,
                         color: MIDI_RED,
                         change: PartChange::Mute,
@@ -396,29 +405,32 @@ impl ControlWindowView {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(info)
-                    .when_some(master, |d, status| {
+                    .when(choosing, |d| {
                         let id = part.id.clone();
-                        let piano = ctrl.master_piano(&id);
-                        let button = pill_btn(
-                            ("master", index),
-                            if piano { "Grand Piano" } else { "VST3 + FX" },
-                            piano,
-                            ACCENT_GOLD,
+                        let title = match own {
+                            None => "Same as Sound".into(),
+                            Some(InstrumentSelection::BuiltInPiano) => "Grand Piano".into(),
+                            Some(
+                                InstrumentSelection::AudioUnit { name, .. }
+                                | InstrumentSelection::Vst3 { name, .. },
+                            ) => name.clone(),
+                        };
+                        d.child(
+                            pill_btn(
+                                ("instrument", index),
+                                title.clone(),
+                                own.is_some(),
+                                ACCENT_GOLD,
+                            )
+                            .w(px(118.))
+                            .flex_none()
+                            .truncate()
+                            .text_center()
+                            .tooltip(hint(format!("{title}. Click to change this part.")))
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| v.open_instruments(Some(id.clone()), cx),
+                            )),
                         )
-                        .w(px(118.))
-                        .flex_none()
-                        .text_center();
-                        d.child(if status.pending || status.split {
-                            button.opacity(0.7).tooltip(hint(
-                                "Switch to Direct to change this part’s Master sound.",
-                            ))
-                        } else {
-                            button
-                                .tooltip(hint("Choose dry Grand Piano or shared VST3 + FX. Monitor controls do not affect Master."))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.controller.update(cx, |ctrl, cx| ctrl.toggle_master_piano(&id, cx))
-                                }))
-                        })
                     })
                     .child(monitor.opacity(if enabled { 1. } else { 0.32 }))
                     .child(
@@ -434,9 +446,9 @@ impl ControlWindowView {
         }
         column()
             .child(header)
-            .when(!enabled, |d| {
-                let help = if master.is_some() {
-                    "Choose Low latency in Sound to use this Master mix. Monitor controls affect only what you hear."
+            .when(unmixed, |d| {
+                let help = if choosing {
+                    "To mix a dimmed part, give it its own instrument or choose Low latency in Sound."
                 } else {
                     "Switch to the built-in piano for monitor controls. Display and MIDI recording stay available."
                 };

@@ -212,11 +212,8 @@ impl AppController {
                 batch.truncate(start);
                 lost = true;
                 input.held = HeldMidi::default();
-                self.delay_queue.discard_port(
-                    input.endpoint.device.port_id(),
-                    self.clock.now_us(),
-                    &mut self.live_tracker,
-                );
+                self.timeline
+                    .discard_port(input.endpoint.device.port_id(), self.clock.now_us());
                 self.status_message =
                     format!("Drawing overflow on {}", input.endpoint.device.port_name());
             } else {
@@ -282,14 +279,13 @@ impl AppController {
         let mut batch = Vec::new();
         let now = self.clock.now_us();
         if visual.drain(&mut batch) {
-            self.delay_queue
-                .discard_port(port, now, &mut self.live_tracker);
+            self.timeline.discard_port(port, now);
         } else {
             for event in batch {
                 held.apply(event);
                 self.draw_live_event(event);
             }
-            self.delay_queue.reset_cc88(port, &mut self.live_tracker);
+            self.timeline.reset_cc88(port);
             held.release(now, port, |event| self.draw_live_event(event));
         }
         self.recorder.disconnect_at(slot, now)?;
@@ -320,15 +316,15 @@ impl AppController {
         mode: Activation,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.is_recording && layout != self.input_layout {
+        if self.is_recording() && layout != self.input_layout {
             return Err("Stop recording before changing MIDI assignments.".into());
         }
         layout.validate_saved()?;
-        if self.monitor_status().is_some_and(|s| s.pending || s.split)
-            && super::piano_routes(&layout, &self.master_pianos)
-                != super::piano_routes(&self.input_layout, &self.master_pianos)
-        {
-            return Err("Switch to Direct before changing Master piano assignments.".into());
+        if self.engine_monitor().is_some_and(|s| s.pending) && layout != self.input_layout {
+            return Err("Wait for the monitor switch before changing MIDI assignments.".into());
+        }
+        if layout != self.input_layout {
+            self.export_locked()?;
         }
         let wanted = devices(&layout);
         let device_count = wanted.len();
@@ -424,6 +420,7 @@ impl AppController {
             self.recorder
                 .set_input_layout(&layout, self.clock.now_us())
                 .map_err(|e| e.to_string())?;
+            self.move_part_sounds(&layout).map_err(|e| e.to_string())?;
         }
         if let Some((handle, _)) = &mut self.audio {
             handle.set_hardware_mix(layout.hardware_mix());
@@ -456,8 +453,6 @@ impl AppController {
             });
         }
         self.inputs.sort_unstable_by_key(|input| input.slot);
-        self.master_pianos
-            .retain(|id| layout.parts.iter().any(|p| &p.id == id));
         self.input_layout = layout;
         self.refresh_live_styles();
         let offline = device_count.saturating_sub(self.inputs.len());

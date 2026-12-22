@@ -53,9 +53,14 @@ struct Bus {
     callback_us: AtomicU64,
     ready: AtomicBool,
     armed: AtomicBool,
+    latency_us: AtomicU32,
 }
 
 const CALLBACK_TIMEOUT_US: u64 = 2_000_000;
+/// Longer delays mean that the two clocks no longer describe the same stream.
+const MAX_LATENCY_US: f64 = 2_000_000.;
+/// Follow a skipped or restarted queue at once instead of gliding to it.
+const LATENCY_JUMP_US: f64 = 20_000.;
 
 impl Bus {
     fn fail(&self) {
@@ -82,10 +87,11 @@ impl Bus {
         self.ready.store(true, Ordering::Release);
     }
 
-    fn new(gain: u8, muted: bool) -> Self {
+    fn new(gain: u8, muted: bool, clock: msk_midi::MonotonicClock) -> Self {
         Self {
             gain: AtomicU8::new(gain),
             mute: AtomicBool::new(muted),
+            clock,
             ..Self::default()
         }
     }
@@ -175,7 +181,14 @@ impl Stage {
 }
 
 const CAPACITY: usize = 32_768;
-type Frame = (u64, [f32; 2]);
+
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    generation: u64,
+    /// Position on the engine's stream clock.
+    index: u64,
+    pcm: [f32; 2],
+}
 
 struct Sender {
     tx: Producer<Frame>,
@@ -193,16 +206,19 @@ pub(crate) struct Feed {
     slot: AtomicCell<Slot>,
     reset: AtomicU64,
     source_frames: AtomicU32,
+    /// Engine time of stream frame zero, as f64 bits. NaN before the first block.
+    clock_zero_us: AtomicU64,
 }
 
 impl Default for Feed {
     fn default() -> Self {
         Self {
-            local: Bus::new(100, false),
+            local: Bus::new(100, false, Default::default()),
             enabled: AtomicBool::new(false),
             slot: AtomicCell::new(Some(Box::new(None))),
             reset: AtomicU64::new(0),
             source_frames: AtomicU32::new(0),
+            clock_zero_us: AtomicU64::new(f64::NAN.to_bits()),
         }
     }
 }
@@ -214,6 +230,12 @@ impl Feed {
 
     pub fn begin_block(&self, frames: usize) {
         self.source_frames.store(frames as u32, Ordering::Relaxed);
+    }
+
+    /// Relate engine frames to monotonic time. Follows the Monitor's real rate.
+    pub fn set_clock(&self, anchor_us: u64, frame: i64, rate: u32) {
+        let zero = anchor_us as f64 - frame as f64 * 1e6 / f64::from(rate);
+        self.clock_zero_us.store(zero.to_bits(), Ordering::Release);
     }
 
     pub fn reset(&self) {
@@ -231,10 +253,10 @@ impl Feed {
 
     #[cfg(test)]
     fn publish(&self, left: &[f32], right: &[f32]) {
-        self.publish_for(self.epoch(), left, right);
+        self.publish_for(self.epoch(), 0, left, right);
     }
 
-    pub fn publish_for(&self, generation: u64, left: &[f32], right: &[f32]) {
+    pub fn publish_for(&self, generation: u64, start: u64, left: &[f32], right: &[f32]) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
@@ -247,9 +269,13 @@ impl Feed {
         {
             match send.tx.write_chunk_uninit(left.len()) {
                 Ok(chunk) => {
-                    chunk.fill_from_iter(
-                        left.iter().zip(right).map(|(&l, &r)| (generation, [l, r])),
-                    );
+                    chunk.fill_from_iter((start..).zip(left.iter().zip(right)).map(
+                        |(index, (&l, &r))| Frame {
+                            generation,
+                            index,
+                            pcm: [l, r],
+                        },
+                    ));
                 }
                 Err(_) => {
                     // A resumed consumer must never drain seconds-old music.
@@ -305,6 +331,15 @@ struct Reader {
     feed: Arc<Feed>,
     generation: u64,
     primed: bool,
+    /// Smoothed delay from an engine block to its sound. None until measured.
+    latency_us: Option<f64>,
+    servo: drift::Servo,
+    kernel: drift::Kernel,
+    /// Input frames per output frame. Exactly one passes PCM through untouched.
+    step: f64,
+    /// Fraction of a frame already played from the head of the queue.
+    phase: f64,
+    history: [[f32; 2]; drift::BEFORE],
     stage: Stage,
 }
 
@@ -321,71 +356,182 @@ fn channel(feed: Arc<Feed>, bus: Arc<Bus>) -> (Sender, Reader) {
             generation: feed.reset.load(Ordering::Acquire),
             feed,
             primed: false,
+            latency_us: None,
+            servo: Default::default(),
+            kernel: drift::Kernel::new(),
+            step: 1.,
+            phase: 0.,
+            history: Default::default(),
             stage: Stage::default(),
         },
     )
 }
 
 impl Reader {
+    fn target(&self, frames: usize, rate: u32) -> usize {
+        let source = self.feed.source_frames.load(Ordering::Relaxed) as usize;
+        (frames * 2)
+            .max(source + frames)
+            .max(rate as usize / 100)
+            .min(CAPACITY / 2)
+    }
+
+    /// Forget the learned delay whenever the queue starts over or skips.
+    fn restart_clock(&mut self) {
+        self.latency_us = None;
+        self.servo = Default::default();
+        self.step = 1.;
+        self.phase = 0.;
+        self.history = Default::default();
+    }
+
+    /// Date the engine frame at the head of this output buffer. Comparing its
+    /// engine time with its playback time covers the worker, the queue and the
+    /// driver together, without adding up estimates.
+    fn track(
+        &mut self,
+        head: Option<f64>,
+        now_us: u64,
+        frames: usize,
+        rate: u32,
+        delay: Option<Duration>,
+    ) {
+        let rate_hz = f64::from(rate);
+        let driver_us = delay
+            .filter(|d| !d.is_zero())
+            .map_or(frames as f64 * 1e6 / rate_hz, |d| d.as_secs_f64() * 1e6);
+        let zero_us = f64::from_bits(self.feed.clock_zero_us.load(Ordering::Acquire));
+        let measured = head
+            .map(|index| now_us as f64 + driver_us - zero_us - index * 1e6 / rate_hz)
+            .filter(|us| (0. ..MAX_LATENCY_US).contains(us));
+        let latency = if let Some(sample) = measured {
+            let previous = self
+                .latency_us
+                .filter(|us| (us - sample).abs() < LATENCY_JUMP_US);
+            if previous.is_none() {
+                self.servo = Default::default();
+            }
+            let seconds = frames as f64 / rate_hz;
+            self.step = self.servo.update(sample, seconds);
+            // Smooth callback scheduling jitter over about 100 ms.
+            let latency =
+                previous.map_or(sample, |us| us + (10. * seconds).min(1.) * (sample - us));
+            self.latency_us = Some(latency);
+            latency
+        } else {
+            self.latency_us = None;
+            self.target(frames.min(8192), rate) as f64 * 1e6 / rate_hz + driver_us
+        };
+        self.bus
+            .latency_us
+            .store(latency.round() as u32, Ordering::Relaxed);
+    }
+
     fn discard(&mut self, count: usize) {
         if let Ok(chunk) = self.rx.read_chunk(count) {
             chunk.commit_all();
         }
     }
 
-    fn fill(&mut self, left: &mut [f32], right: &mut [f32], rate: u32) {
+    /// Returns the engine frame at the start of the buffer if it holds Master PCM.
+    fn fill(&mut self, left: &mut [f32], right: &mut [f32], rate: u32) -> Option<f64> {
         left.fill(0.);
         right.fill(0.);
         if !self.bus.armed.load(Ordering::Acquire) || self.bus.failed.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         let generation = self.feed.reset.load(Ordering::Acquire);
         if generation != self.generation {
             // Keep notes already submitted after All notes off.
             if let Ok(chunk) = self.rx.read_chunk(self.rx.slots()) {
                 let (a, b) = chunk.as_slices();
-                let stale = a.partition_point(|(g, _)| *g < generation)
-                    + b.partition_point(|(g, _)| *g < generation);
+                let stale = a.partition_point(|f| f.generation < generation)
+                    + b.partition_point(|f| f.generation < generation);
                 chunk.commit(stale);
             }
             self.generation = generation;
             self.primed = false;
+            self.restart_clock();
             self.stage = Stage::default();
         }
         // Allow for unrelated callback phases and different buffer lengths.
         let frames = left.len();
-        let source = self.feed.source_frames.load(Ordering::Relaxed) as usize;
-        let target = (frames * 2)
-            .max(source + frames)
-            .max(rate as usize / 100)
-            .min(CAPACITY / 2);
+        let target = self.target(frames, rate);
         let mut available = self.rx.slots();
         if available > (target * 3).min(CAPACITY - 1) {
             self.discard(available - target);
+            self.restart_clock();
             self.bus.errors.fetch_add(1, Ordering::Relaxed);
             available = target;
         }
         if available >= target {
             self.primed = true;
         }
+        let mut head = None;
         if self.primed {
-            let take = frames.min(available);
-            if let Ok(chunk) = self.rx.read_chunk(take) {
+            let last = self.phase + frames.saturating_sub(1) as f64 * self.step;
+            let needed = last as usize + drift::AFTER;
+            let end = self.phase + frames as f64 * self.step;
+            let resample = (self.step != 1. || self.phase != 0.) && available > end as usize;
+            let (take, view) = if resample {
+                // Near the end of the queue, extend its last frame. Giving up
+                // here would stop the correction exactly when it is needed.
+                (end as usize, needed.min(available))
+            } else {
+                self.phase = 0.;
+                (frames.min(available), frames.min(available))
+            };
+            if let Ok(chunk) = self.rx.read_chunk(view) {
                 let (a, b) = chunk.as_slices();
-                for (i, &(tag, [l, r])) in a.iter().chain(b).enumerate() {
-                    if tag == generation {
-                        left[i] = l;
-                        right[i] = r;
+                let pcm = |i: usize| {
+                    let i = i.min(view - 1);
+                    let frame = if i < a.len() { &a[i] } else { &b[i - a.len()] };
+                    if frame.generation == generation {
+                        frame.pcm
+                    } else {
+                        [0.; 2]
+                    }
+                };
+                head = a.first().map(|f| f.index as f64 + self.phase);
+                let past = self.history;
+                if resample {
+                    for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+                        let position = self.phase + i as f64 * self.step;
+                        let base = position as usize;
+                        [*l, *r] = self.kernel.at(position - base as f64, |tap| {
+                            let i = base + tap;
+                            if i < drift::BEFORE {
+                                past[i]
+                            } else {
+                                pcm(i - drift::BEFORE)
+                            }
+                        });
+                    }
+                    self.phase = end - take as f64;
+                } else {
+                    for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).take(take).enumerate()
+                    {
+                        [*l, *r] = pcm(i);
                     }
                 }
-                chunk.commit_all();
+                self.history = std::array::from_fn(|i| {
+                    let i = i + take;
+                    if i < drift::BEFORE {
+                        past[i]
+                    } else {
+                        pcm(i - drift::BEFORE)
+                    }
+                });
+                chunk.commit(take);
             }
-            if take < frames {
+            if !resample && take < frames {
                 self.primed = false;
+                self.restart_clock();
                 self.bus.underruns.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.stage.process(&self.bus, rate, left, right);
+        head
     }
 
     fn open<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -401,17 +547,26 @@ impl Reader {
         device
             .build_output_stream(
                 config,
-                move |out: &mut [T], _| {
+                move |out: &mut [T], info| {
                     out.fill(T::from_sample(0.));
+                    let stamp = info.timestamp();
+                    let delay = stamp.playback.duration_since(&stamp.callback);
+                    let now_us = self.bus.clock.now_us();
+                    let frames = out.len() / channels;
                     self.bus.heartbeat();
                     if !self.bus.armed.load(Ordering::Acquire)
                         || self.bus.failed.load(Ordering::Acquire)
                     {
+                        self.track(None, now_us, frames, rate, delay);
                         return;
                     }
-                    for chunk in out.chunks_mut(channels * l.len()) {
+                    let mut head = None;
+                    for (part, chunk) in out.chunks_mut(channels * l.len()).enumerate() {
                         let n = chunk.len() / channels;
-                        self.fill(&mut l[..n], &mut r[..n], rate);
+                        let start = self.fill(&mut l[..n], &mut r[..n], rate);
+                        if part == 0 {
+                            head = start;
+                        }
                         for (i, frame) in chunk.chunks_exact_mut(channels).enumerate() {
                             if channels == 1 {
                                 frame[0] = T::from_sample(0.5 * (l[i] + r[i]));
@@ -421,6 +576,7 @@ impl Reader {
                             }
                         }
                     }
+                    self.track(head, now_us, frames, rate, delay);
                 },
                 move |_| err.fail(),
                 None,
@@ -430,6 +586,7 @@ impl Reader {
 }
 
 mod connection;
+mod drift;
 pub(crate) use connection::{Device, Pending};
 
 impl CpalAudioStream {

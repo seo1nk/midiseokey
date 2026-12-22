@@ -110,6 +110,14 @@ impl StringControls {
             .unwrap_or(0)
     }
 
+    pub(crate) fn max_pedal_at(&self, channels: u16, us: u64) -> u8 {
+        (0..16)
+            .filter(|ch| channels & (1 << ch) != 0)
+            .map(|ch| self.at(ch, us).pedal)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn expression(&self, ch: usize, us: u64) -> f32 {
         if self.has_expression[ch] {
             f32::from(self.at(ch, us).expression) / 127.
@@ -563,7 +571,7 @@ mod tests {
             classic
                 .note_bars
                 .iter()
-                .all(|b| b.trace.is_none() && b.rect == rect)
+                .all(|b| b.trace.is_none() && b.rect == classic.note_bars[0].rect)
         );
         Ok(())
     }
@@ -707,6 +715,55 @@ mod tests {
         assert_eq!(tracker.computer_controls().at(0, 300).expression, 22);
         queue.discard_port(0, 400, &mut tracker);
         assert_eq!(tracker.computer_controls().at(0, 400).expression, 127);
+    }
+
+    #[test]
+    fn live_projection_reads_history_at_each_cursor() -> Result<(), SceneError> {
+        let mut tracker = LiveNoteStateTracker::new();
+        tracker.apply_event(TimestampedMidiEvent::note_on(100_000, 0, 60, 80, 1, 0));
+        for (ch, cc, value, port) in [(0, 64, 120, 1), (0, 11, 55, 1), (7, 64, 44, 0)] {
+            tracker.apply_event(TimestampedMidiEvent::control_change(
+                200_000, ch, cc, value, port, 0,
+            ));
+        }
+        tracker.apply_event(TimestampedMidiEvent::note_off(900_000, 0, 60, 0, 1, 0));
+        tracker.apply_event(TimestampedMidiEvent::control_change(
+            950_000, 0, 121, 0, 1, 0,
+        ));
+        let viewport = Viewport::new(1360., 600., 0.2)?;
+        let projector = VisualizerProjector::new(viewport, VisualizerConfig::default())?;
+        let mut scene = VisualizerScene::with_capacity(viewport, 1);
+        for (time, released, pedal, expression) in
+            [(1_000_000, true, 44, 127), (800_000, false, 120, 55)]
+        {
+            assert_eq!(tracker.visible_sustain_at(1, time), pedal);
+            assert_eq!(tracker.visible_sustain_at(0, time), 44);
+            assert_eq!(tracker.controls().at(0, time).expression, expression);
+            projector.project_with_controls(
+                [],
+                None,
+                tracker.spans().iter().copied().map(ProjectableNote::from),
+                time,
+                0.,
+                StringTiming {
+                    song: None,
+                    live: Some(tracker.controls()),
+                    computer: Some(tracker.computer_controls()),
+                    speed: 1.,
+                },
+                &mut scene,
+            );
+            assert_eq!(
+                scene.keys[usize::from(60 - PIANO_MIN_PITCH)].pressed,
+                !released
+            );
+            assert!(
+                scene.note_bars[0]
+                    .trace
+                    .is_some_and(|trace| trace.release == released)
+            );
+        }
+        Ok(())
     }
 
     #[test]

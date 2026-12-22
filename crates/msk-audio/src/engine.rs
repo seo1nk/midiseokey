@@ -10,7 +10,7 @@ use crate::OutputSettings;
 use crate::arena::{
     DEFAULT_PDC_WARNING_THRESHOLD_MS, MAX_SLOTS, PluginSlot, RoutingPlan, SlotArena,
 };
-use crate::command::{AudioCommand, AudioGarbage};
+use crate::command::{AudioCommand, AudioGarbage, RackEdit};
 use crate::denormal::ScopedDenormalGuard;
 use crate::error::AudioError;
 use crate::latency::{HardwareLatencyInfo, OutputDeviceLatency, query_output_device_latency};
@@ -19,7 +19,9 @@ use crate::scheduler::{
     PreparedAbLoop, PreparedSeek, PreparedSmfPlayback, SampleAccurateScheduler,
 };
 use crate::slicer::{SubBlockSlicer, is_release_cc};
-use crate::telemetry::{AudioClockDll, AudioTelemetry, AudioTelemetrySnapshot, BlockTelemetry};
+use crate::telemetry::{
+    AudioClockDll, AudioTelemetry, AudioTelemetrySnapshot, BlockTelemetry, Transport,
+};
 use crate::velocity_bridge::{
     VelocityCurveConsumer, VelocityCurvePublisher, create_velocity_curve_bridge,
 };
@@ -31,12 +33,12 @@ use msk_core::{
 };
 use msk_midi::{AbLoopRange, HeldMidi, LoadedSmf, MonotonicClock};
 use msk_plugin::{
-    BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES, RealtimeAudioProcessor,
-    SampleAccurateEvent,
+    BuiltInPianoProcessor, BuiltInReverbProcessor, MAX_PLUGIN_BLOCK_FRAMES, PluginCategory,
+    RealtimeAudioProcessor, SampleAccurateEvent,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -220,37 +222,71 @@ impl AudioEngineHandle {
     /// Switch between the selected instrument and an independent dry piano
     /// monitor. The selected instrument and its FX always feed Master.
     pub fn set_split_monitor(&mut self, enabled: bool, piano_volume: f64) -> Result<(), AudioError> {
-        self.switch_monitor(enabled, piano_volume, Vec::new())
-    }
-
-    /// Start Low latency from Direct with dedicated Master instruments and effects.
-    /// Each prepared arena claims one zero-based routed hardware channel. The shared
-    /// chain keeps unassigned channels, computer keys and SMF. Returning to Direct
-    /// retires all dedicated chains. The largest active latency sets the mix time.
-    pub fn start_split_monitor_with_parts(
-        &mut self,
-        piano_volume: f64,
-        parts: Vec<(u8, SlotArena)>,
-    ) -> Result<(), AudioError> {
-        self.switch_monitor(true, piano_volume, parts)
-    }
-
-    fn switch_monitor(
-        &mut self,
-        enabled: bool,
-        piano_volume: f64,
-        parts: Vec<(u8, SlotArena)>,
-    ) -> Result<(), AudioError> {
         self.ensure_connected()?;
         let rate = self.telemetry_snapshot().sample_rate;
-        if let Some(split) =
-            self.monitor
-                .prepare(enabled, rate, piano_volume.clamp(0., 1.), parts)?
+        if let Some(split) = self
+            .monitor
+            .prepare(enabled, rate, piano_volume.clamp(0., 1.))?
             && let Err(err) = self.send_command(AudioCommand::StartMonitor(split))
         {
             self.monitor.cancel_start();
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Give the Part on a zero-based routed hardware channel its own prepared
+    /// instrument and effects, or `None` to return it to the shared rack. Other
+    /// Parts keep playing. Computer keys and SMF always use the shared rack.
+    pub fn set_part_instrument(
+        &mut self,
+        channel: u8,
+        rack: Option<SlotArena>,
+    ) -> Result<(), AudioError> {
+        self.ensure_connected()?;
+        let rate = self.telemetry_snapshot().sample_rate;
+        let (part, stems) = self.monitor.prepare_part(rate, channel, rack)?;
+        self.send_command(AudioCommand::SetPart(part))?;
+        self.monitor.part_accepted(channel, stems);
+        Ok(())
+    }
+
+    /// Change the instrument or the effects of a Part that has its own, without
+    /// reloading the rest of its rack. Slot 0 holds the instrument.
+    pub fn edit_part(&mut self, channel: u8, edit: RackEdit) -> Result<(), AudioError> {
+        if self.monitor.owners().get(usize::from(channel)).is_none_or(|id| *id == 0) {
+            return Err(AudioError::InvalidRoutingPlan(
+                "This Part has no instrument of its own".into(),
+            ));
+        }
+        let fits = match &edit {
+            RackEdit::Insert { slot_id, slot, .. } => {
+                let instrument = slot.processor.category() == PluginCategory::Instrument;
+                *slot_id < MAX_SLOTS && (*slot_id == 0) == instrument
+            }
+            RackEdit::Remove { slot_id } => (1..MAX_SLOTS).contains(slot_id),
+            _ => true,
+        };
+        if !fits {
+            return Err(AudioError::InvalidRoutingPlan(
+                "A Part keeps its instrument in slot 0 and effects in the others".into(),
+            ));
+        }
+        self.send_command(AudioCommand::EditPart(channel, edit))
+    }
+
+    /// Let Part instruments follow their Parts to new routed channels without
+    /// reloading. `to` holds the new channel for each old one.
+    pub fn move_part_instruments(&mut self, to: [u8; 16]) -> Result<(), AudioError> {
+        let mut sorted = to;
+        sorted.sort_unstable();
+        if !sorted.iter().copied().eq(0..16) {
+            return Err(AudioError::InvalidRoutingPlan(
+                "Each Part needs its own routed channel in 0..16".into(),
+            ));
+        }
+        self.send_command(AudioCommand::MoveParts(to))?;
+        self.monitor.parts_moved(&to);
         Ok(())
     }
 
@@ -265,9 +301,37 @@ impl AudioEngineHandle {
         self.monitor.status(&self.telemetry_snapshot())
     }
 
+    /// Render a song through the shared rack into a file. The Low latency
+    /// monitor must be active. Until the ending is reported, Master is silent
+    /// and the monitor cannot be switched. The player keeps the dry piano.
+    pub fn export(
+        &mut self,
+        request: crate::ExportRequest,
+        report: impl FnMut(crate::ExportUpdate) + Send + 'static,
+    ) -> Result<crate::Export, AudioError> {
+        self.ensure_connected()?;
+        let (job, export) = crate::export::ExportJob::new(request, report)?;
+        self.monitor.export(job)?;
+        Ok(export)
+    }
+
     /// Enable and claim the engine's only bounded Master PCM reader.
     pub fn take_master_output(&mut self) -> Option<crate::MasterOutput> {
         self.monitor.take_output()
+    }
+
+    /// Claim that same reader for a recorder that only sometimes needs PCM.
+    pub(crate) fn take_idle_master_output(&mut self) -> Option<crate::MasterOutput> {
+        self.monitor.take_idle_output()
+    }
+
+    /// Reader of the instrument on each routed channel, or zero.
+    pub(crate) fn part_stems(&self) -> [u64; 16] {
+        self.monitor.owners()
+    }
+
+    pub(crate) fn take_stems(&mut self) -> Vec<crate::monitor::Stem> {
+        self.monitor.take_stems()
     }
 
     /// Sends a raw [`AudioCommand`] over the lock-free SPSC command ring.
@@ -602,6 +666,45 @@ fn drain_hardware(
     }
 }
 
+/// Dates each change of the song's course so that displays with different
+/// delays can cross it when they hear it, however late they look.
+#[derive(Default)]
+struct TransportClock {
+    current: Transport,
+    source: Option<u64>,
+    song_us: f64,
+}
+
+impl TransportClock {
+    fn at_block(
+        &mut self,
+        source: u64,
+        playing: bool,
+        loop_range_us: Option<(u64, u64)>,
+        song_us: f64,
+        speed: f64,
+        anchor_us: u64,
+    ) -> Transport {
+        let changed = self.source.replace(source) != Some(source);
+        let previous = std::mem::replace(&mut self.song_us, song_us);
+        // Steady playback only moves backwards where B returns to A.
+        let since_wrap = loop_range_us
+            .filter(|_| playing && song_us < previous)
+            .map(|(a, _)| ((song_us - a as f64).max(0.) / speed).round() as u64);
+        if changed || since_wrap.is_some() {
+            self.current.revision = self.current.revision.wrapping_add(1);
+            self.current.start_us = if changed {
+                anchor_us
+            } else {
+                anchor_us.saturating_sub(since_wrap.unwrap_or(0))
+            };
+        }
+        self.current.playing = playing;
+        self.current.loop_range_us = loop_range_us;
+        self.current
+    }
+}
+
 /// Real-time audio thread processing kernel.
 ///
 /// Strictly lock-free and zero-allocation inside [`Self::process_stereo`] and
@@ -625,6 +728,7 @@ pub struct AudioEngineKernel {
     telemetry: Arc<AudioTelemetry>,
     clock_dll: AudioClockDll,
     total_frames_processed: u64,
+    transport: TransportClock,
     /// Pre-allocated per-block event buffer (never resized on RT thread).
     event_scratch: Vec<SampleAccurateEvent>,
     /// Pre-allocated deinterleaved stereo scratch for `cpal` interleaved callbacks.
@@ -739,6 +843,13 @@ impl AudioEngineKernel {
         let (song_start, transport_base) = self.scheduler.transport_start(
             self.sample_rate, self.total_frames_processed,
         );
+        // Read before advancing. The song may end or loop inside this block.
+        let source = self.scheduler.revision();
+        let playing = self.scheduler.is_playing();
+        let loop_range = self
+            .scheduler
+            .loop_range()
+            .map(|r| (r.start_us, r.end_us));
         self.scheduler.advance_smf_block(
             total_frames,
             self.sample_rate,
@@ -754,8 +865,7 @@ impl AudioEngineKernel {
             &self.event_scratch,
             |sub_start, sub_l, sub_r, sub_events| {
                 let sub_transport = self.scheduler.transport_at(song_start, transport_base, sub_start);
-                arena.process_subblock(sub_l, sub_r, sub_events, &sub_transport);
-                self.monitor.route(sub_l, sub_r, sub_events, sub_transport, &gains);
+                self.monitor.process(arena, sub_l, sub_r, sub_events, sub_transport, &gains);
             },
         );
 
@@ -775,6 +885,16 @@ impl AudioEngineKernel {
         let anchor_us =
             self.clock_dll
                 .update(callback_monotonic_us, total_frames, self.sample_rate);
+        self.monitor
+            .set_clock(anchor_us, transport_base.continuous_time_samples, self.sample_rate);
+        let transport = self.transport.at_block(
+            source,
+            playing,
+            loop_range,
+            song_start,
+            self.scheduler.playback_speed(),
+            anchor_us,
+        );
         self.telemetry.publish_block(BlockTelemetry {
             processed_commands: self.processed_commands,
             panic_generation: self.applied_generation,
@@ -782,12 +902,13 @@ impl AudioEngineKernel {
             anchor_frame: transport_base.continuous_time_samples as u64,
             anchor_song_us: song_start.round() as u64,
             playback_speed: self.scheduler.playback_speed(),
+            transport,
             song_position_us: self.scheduler.song_position_us(),
             callback_anchor_us: anchor_us,
             buffer_frames: buffer_frames as u32,
             is_playing: self.scheduler.is_playing(),
             peaks,
-            pdc: self.arena.pdc_status(),
+            pdc: self.monitor.local_pdc(&self.arena),
         });
     }
 
@@ -884,7 +1005,9 @@ impl AudioEngineKernel {
                 }
                 AudioCommand::LoadSmf(_) => self.scheduler.load_retirements(),
                 AudioCommand::SetAbLoop(_) => self.scheduler.loop_retirements(),
-                AudioCommand::Seek(_) => 1,
+                AudioCommand::Seek(_)
+                | AudioCommand::SetPart(_)
+                | AudioCommand::EditPart(_, RackEdit::Insert { .. } | RackEdit::Remove { .. }) => 1,
                 AudioCommand::InsertSlot { slot_id, .. }
                 | AudioCommand::RemoveSlot { slot_id, .. } => {
                     usize::from(*slot_id >= MAX_SLOTS || self.arena.is_slot_occupied(*slot_id))
@@ -945,7 +1068,7 @@ impl AudioEngineKernel {
                 }
                 // Intercepted by send_command before enqueue.
                 AudioCommand::Panic => {}
-                rack => retired[0] = self.arena.apply_command(rack).map(AudioGarbage::Slot),
+                rack => retired[0] = self.monitor.command(&mut self.arena, rack),
             }
             reservation.fill_from_iter(retired.into_iter().flatten());
         }
@@ -1014,6 +1137,7 @@ pub fn create_audio_engine(
         telemetry,
         clock_dll: AudioClockDll::default(),
         total_frames_processed: 0,
+        transport: TransportClock::default(),
         event_scratch: Vec::with_capacity(BLOCK_EVENT_SCRATCH_CAPACITY),
         interleaved_left: vec![0.0_f32; INTERLEAVED_SCRATCH_CAPACITY],
         interleaved_right: vec![0.0_f32; INTERLEAVED_SCRATCH_CAPACITY],
@@ -1052,6 +1176,8 @@ fn default_slot_arena(config: AudioEngineConfig) -> Result<SlotArena, AudioError
 struct CallbackSlot {
     kernel: AtomicCell<Option<Box<AudioEngineKernel>>>,
     ready: AtomicBool,
+    /// Largest silent callback so far, to see which buffer the device granted.
+    frames: AtomicUsize,
 }
 
 const _: () = assert!(AtomicCell::<Option<Box<AudioEngineKernel>>>::is_lock_free());
@@ -1070,6 +1196,31 @@ impl CallbackSlot {
         Ok(())
     }
 
+    fn take_kernel(&self) -> Result<Box<AudioEngineKernel>, AudioError> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(kernel) = self.kernel.take() {
+                return Ok(kernel);
+            }
+            if start.elapsed() >= Duration::from_millis(50) {
+                return Err(AudioError::Stream("Audio engine busy. Try again.".into()));
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// Whether this silent stream soon runs with at least `frames` per callback.
+    fn grants(&self, frames: u32) -> bool {
+        let start = std::time::Instant::now();
+        while self.frames.load(Ordering::Acquire) < frames as usize {
+            if start.elapsed() > Duration::from_millis(60) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     fn transfer_to(
         &self,
         next: &Self,
@@ -1077,16 +1228,7 @@ impl CallbackSlot {
         replacement: Option<SlotArena>,
         latency: u32,
     ) -> Result<(), AudioError> {
-        let start = std::time::Instant::now();
-        let mut kernel = loop {
-            if let Some(k) = self.kernel.take() {
-                break k;
-            }
-            if start.elapsed() >= Duration::from_millis(50) {
-                return Err(AudioError::Stream("Audio engine busy. Try again.".into()));
-            }
-            thread::yield_now();
-        };
+        let mut kernel = self.take_kernel()?;
         if let Some(arena) = replacement {
             if kernel.monitor.active() {
                 self.kernel.store(Some(kernel));
@@ -1100,6 +1242,7 @@ impl CallbackSlot {
                 ));
             }
             kernel.arena = arena;
+            kernel.monitor.drop_parts(&mut kernel.arena);
             kernel.sample_rate = config.sample_rate;
             kernel.scheduler.reset_panic();
             for input in &mut kernel.hardware {
@@ -1108,6 +1251,8 @@ impl CallbackSlot {
             kernel.total_frames_processed = 0;
         }
         kernel.clock_dll.reset();
+        // The song stood still between the two devices.
+        kernel.transport.source = None;
         kernel.telemetry.switch_output(
             config.sample_rate,
             config.buffer_frames,
@@ -1127,6 +1272,7 @@ pub struct CpalAudioStream {
     stream: Stream,
     slot: Arc<CallbackSlot>,
     config: AudioEngineConfig,
+    pub(crate) clock: MonotonicClock,
     telemetry: Arc<AudioTelemetry>,
     collector: thread::JoinHandle<()>,
     /// Actual device name opened.
@@ -1249,6 +1395,7 @@ impl CpalAudioStream {
             stream,
             slot,
             config,
+            clock,
             telemetry,
             collector,
             device_name,
@@ -1307,19 +1454,38 @@ impl CpalAudioStream {
         } else {
             None
         };
-        let next = Arc::new(CallbackSlot::default());
-        let stream = open_stream(
-            &device,
-            format.sample_format(),
-            &stream_cfg,
-            &next,
-            &self.telemetry,
-            clock,
-        )?;
+        let open = || {
+            let next = Arc::new(CallbackSlot::default());
+            open_stream(
+                &device,
+                format.sample_format(),
+                &stream_cfg,
+                &next,
+                &self.telemetry,
+                clock,
+            )
+            .map(|stream| (stream, next))
+        };
+        let (mut stream, mut next) = open()?;
+        next.wait_ready()?;
+        if config.buffer_frames > self.config.buffer_frames && !next.grants(config.buffer_frames) {
+            // CoreAudio keeps the old buffer while the callback cannot meet it.
+            // That is just when a longer one is needed. Rest the overloaded
+            // engine, whose sound is broken anyway, and ask again.
+            let kernel = self.slot.take_kernel()?;
+            drop(stream);
+            thread::sleep(Duration::from_millis(20));
+            let retry = open().and_then(|(stream, next)| {
+                next.wait_ready()?;
+                next.grants(config.buffer_frames);
+                Ok((stream, next))
+            });
+            self.slot.kernel.store(Some(kernel));
+            (stream, next) = retry?;
+        }
         let latency =
             resolve_device_latency(&device, &settings.device_name, false, config.sample_rate);
         let info = latency.as_ref().map(|d| d.info).unwrap_or_default();
-        next.wait_ready()?;
         self.slot
             .transfer_to(&next, config, replacement, info.total_driver_out_frames)?;
         self.stream = stream;
@@ -1453,6 +1619,7 @@ where
                 let started = std::time::Instant::now();
                 let Some(mut kernel) = slot.kernel.take() else {
                     data.fill(T::from_sample(0.0_f32));
+                    slot.frames.fetch_max(data.len() / channels, Ordering::Release);
                     slot.ready.store(true, Ordering::Release);
                     return;
                 };
@@ -2234,6 +2401,56 @@ mod tests {
         kernel.process_stereo(&mut z_l, &mut z_r, 200_000);
         assert!(handle.telemetry_snapshot().song_position_us >= 2_000_000);
         assert!(handle.collect_garbage() >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn transport_changes_are_dated_even_inside_a_block() -> Result<(), AudioError> {
+        use msk_midi::{load_smf_bytes, write_smf_960_from_events};
+        let (mut handle, mut kernel) = create_audio_engine(AudioEngineConfig::default())?;
+        let events = [
+            TimestampedMidiEvent::note_on(0, 0, 60, 100, 0, 0),
+            TimestampedMidiEvent::note_off(100_000, 0, 60, 0, 0, 0),
+        ];
+        let smf = load_smf_bytes(&write_smf_960_from_events(&events, 960)?)?;
+        let duration = smf.duration_us;
+        handle.load_smf(Arc::new(smf))?;
+        let mut l = [0.; 480];
+        let mut r = [0.; 480];
+        let mut block = 0;
+        let mut run = |handle: &AudioEngineHandle| {
+            kernel.process_stereo(&mut l, &mut r, 1_000_000 + block * 10_000);
+            block += 1;
+            handle.telemetry_snapshot()
+        };
+        let idle = run(&handle);
+        handle.set_playing(true)?;
+        let started = run(&handle);
+        assert!(started.transport_playing);
+        assert_ne!(started.transport_revision, idle.transport_revision);
+        assert_eq!(started.transport_start_us, 1_010_000);
+        assert_eq!(run(&handle).transport_revision, started.transport_revision);
+        // Repeating the present state is not a change.
+        handle.set_playing(true)?;
+        handle.set_playback_speed(1.)?;
+        assert_eq!(run(&handle).transport_revision, started.transport_revision);
+        // Now at 30 ms. B at 34.5 ms falls inside this block, seen in the next.
+        handle.set_ab_loop(Some(AbLoopRange::new(10_000, 34_500, true)?))?;
+        let looped = run(&handle);
+        assert_eq!(looped.transport_start_us, 1_040_000);
+        assert_eq!(looped.loop_range_us, Some((10_000, 34_500)));
+        let wrapped = run(&handle);
+        assert_eq!(wrapped.transport_revision, looped.transport_revision + 1);
+        assert_eq!(wrapped.anchor_song_us, 15_500);
+        assert_eq!(wrapped.transport_start_us, 1_044_500);
+        handle.set_ab_loop(None)?;
+        handle.seek_us(duration - 5_000)?;
+        let ending = run(&handle);
+        assert!(ending.transport_playing && !ending.is_playing);
+        let ended = run(&handle);
+        assert!(!ended.transport_playing);
+        assert_eq!(ended.transport_revision, ending.transport_revision + 1);
+        assert_eq!(run(&handle).transport_revision, ended.transport_revision);
         Ok(())
     }
 }

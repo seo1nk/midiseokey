@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct Vst3Catalog {
     pub instruments: Arc<[PluginDescriptor]>,
+    pub effects: Arc<[PluginDescriptor]>,
     pub status: Option<String>,
     pub scanning: bool,
     pub can_retry: bool,
@@ -21,6 +22,7 @@ pub(crate) struct Vst3Catalog {
 #[derive(Default)]
 struct ScanReport {
     instruments: Vec<PluginDescriptor>,
+    effects: Vec<PluginDescriptor>,
     quarantined: usize,
     timed_out: usize,
     multi_class: usize,
@@ -55,7 +57,12 @@ impl ScanReport {
     }
 
     fn finish(self) -> Vst3Catalog {
-        let mut status = format!("{} VST3 instruments found", self.instruments.len());
+        let count = |n: usize, what| format!("{n} VST3 {what}{}", if n == 1 { "" } else { "s" });
+        let mut status = format!(
+            "Found {} and {}",
+            count(self.instruments.len(), "instrument"),
+            count(self.effects.len(), "effect")
+        );
         if self.quarantined > 0 || self.timed_out > 0 {
             status.push_str(&format!(
                 " · {} quarantined · {} timed out",
@@ -73,6 +80,7 @@ impl ScanReport {
         }
         Vst3Catalog {
             instruments: self.instruments.into(),
+            effects: self.effects.into(),
             status: Some(status),
             scanning: false,
             can_retry: self.quarantined > 0 || self.timed_out > 0,
@@ -199,7 +207,6 @@ fn scan_bundles(
     retry_failed: bool,
     mut scan: impl FnMut(&Path) -> Result<QuarantineScanOutcome, PluginError>,
 ) {
-    let mut known_uids = HashSet::new();
     for bundle in bundles {
         let Some(key) = bundle.to_str() else {
             report.issue(format!("Unsupported VST3 bundle path {}", bundle.display()));
@@ -284,17 +291,24 @@ fn scan_bundles(
                 }
             },
         };
-        if descriptor.category == PluginCategory::Instrument
-            && known_uids.insert(descriptor.uid.to_ascii_lowercase())
+        let list = match descriptor.category {
+            PluginCategory::Instrument => &mut report.instruments,
+            PluginCategory::Effect => &mut report.effects,
+        };
+        if !list
+            .iter()
+            .any(|known| known.uid.eq_ignore_ascii_case(&descriptor.uid))
         {
-            report.instruments.push(descriptor);
+            list.push(descriptor);
         }
     }
-    report.instruments.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.uid.cmp(&right.uid))
-    });
+    for list in [&mut report.instruments, &mut report.effects] {
+        list.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.uid.cmp(&right.uid))
+        });
+    }
 }
 
 fn matching_descriptor(desc: &PluginDescriptor, path: &Path, mtime: u64) -> bool {
@@ -377,6 +391,10 @@ mod tests {
             report.instruments,
             vec![descriptor(&bundles[1], PluginCategory::Instrument)]
         );
+        assert_eq!(
+            report.effects,
+            vec![descriptor(&bundles[0], PluginCategory::Effect)]
+        );
         assert_eq!(cache.entries.len(), 3);
 
         let mut calls = 0;
@@ -389,6 +407,9 @@ mod tests {
         });
         assert_eq!(calls, 0);
         assert_eq!(cached.instruments, report.instruments);
+        assert_eq!(cached.effects, report.effects);
+        let status = cached.finish().status.unwrap_or_default();
+        assert_eq!(status, "Found 1 VST3 instrument and 1 VST3 effect");
         Ok(())
     }
 

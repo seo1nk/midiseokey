@@ -41,15 +41,34 @@ impl ControlWindowView {
         let mut header = row().gap_2().h(px(26.)).child(name);
         if level == SoundLevel::Reverb {
             header = header.child(
-                action("reverb-toggle")
-                    .h(px(22.))
-                    .px_2()
-                    .text_xs()
-                    .bg(rgb(BG_BTN))
-                    .text_color(rgb(if enabled { ACCENT_GREEN } else { TEXT_MUTED }))
-                    .child(if enabled { "On" } else { "Off" })
+                switch("reverb-toggle", enabled)
+                    .tooltip(hint(if enabled {
+                        "Reverb is on. Click to switch it off"
+                    } else {
+                        "Reverb is off. Click to switch it on"
+                    }))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.controller.update(cx, AppController::toggle_reverb)
+                    })),
+            );
+            let count = ctrl.effects(None).map_or(0, |effects| effects.len());
+            header = header.child(
+                row()
+                    .id("effects")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(ACCENT_GOLD))
+                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                    .tooltip(hint("Add an equalizer or other effects"))
+                    .child(if count > 1 {
+                        format!("Effects ({count})  ›")
+                    } else {
+                        "Effects  ›".into()
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.instrument_part = None;
+                        v.select_tab(Tab::Effects, cx);
                     })),
             );
         }
@@ -123,6 +142,7 @@ impl ControlWindowView {
             InstrumentSelection::AudioUnit { name, .. } => ("Audio Unit", name.as_str(), SOUND),
         };
         let monitor = ctrl.monitor_status();
+        let own = ctrl.part_sound_count();
         let split = monitor.as_ref().is_some_and(|s| s.split);
         let pending = monitor.as_ref().is_some_and(|s| s.pending);
         let change = row()
@@ -133,7 +153,7 @@ impl ControlWindowView {
             .text_color(rgb(ACCENT_GOLD))
             .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
             .child("Change instrument  ›")
-            .on_click(cx.listener(|v, _, _, cx| v.select_tab(Tab::Instruments, cx)));
+            .on_click(cx.listener(|v, _, _, cx| v.open_instruments(None, cx)));
         let instrument = row()
             .gap_3()
             .w(px(224.))
@@ -164,10 +184,13 @@ impl ControlWindowView {
             .gap_4()
             .child(instrument)
             .child(divider().h(px(56.)));
-        if matches!(
-            ctrl.selected_instrument(),
-            InstrumentSelection::BuiltInPiano
-        ) {
+        // In Low latency the piano fader below sets what the player hears.
+        if !split
+            && matches!(
+                ctrl.selected_instrument(),
+                InstrumentSelection::BuiltInPiano
+            )
+        {
             body = body.child(self.fader(SoundLevel::Piano, false, cx));
         } else {
             let mut details = column()
@@ -175,8 +198,12 @@ impl ControlWindowView {
                 .min_w_0()
                 .gap_1()
                 .child(caption(ctrl.selected_instrument().display_name()).truncate());
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Some(open) = ctrl.vst3_editor_open() {
+            if let Some(problem) = ctrl.instrument_problem_text(None) {
+                details = details
+                    .child(caption("Grand Piano plays instead").text_color(rgb(ACCENT_AMBER)))
+                    .child(self.problem_row(vec![0], problem, cx));
+            }
+            if let Some(open) = ctrl.editor_open(None) {
                 details = details.child(
                     row().child(
                         pill_btn(
@@ -186,7 +213,8 @@ impl ControlWindowView {
                             ACCENT_GOLD,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.controller.update(cx, AppController::toggle_vst3_editor)
+                            v.controller
+                                .update(cx, |c, cx| c.toggle_editor(None, 0, cx))
                         })),
                     ),
                 );
@@ -203,8 +231,17 @@ impl ControlWindowView {
                     .child(row().h(px(26.)).child("Touch response"))
                     .child(self.curve_buttons(false, cx)),
             );
+        if ctrl.export_progress().is_some() {
+            return column().w_full().gap_2().child(body).child(caption(
+                "Exporting. You hear Grand Piano without effects until it is done.",
+            ));
+        }
         let Some(status) = monitor else {
-            return body;
+            return column()
+                .w_full()
+                .gap_2()
+                .child(body)
+                .child(self.sound_file_row(cx));
         };
         let mut routing = row().w_full().gap_3().child("Monitor");
         for (label, enabled) in [("Direct", false), ("Low latency", true)] {
@@ -226,10 +263,10 @@ impl ControlWindowView {
                     caption("Master muted · delay exceeds alignment limit")
                         .text_color(rgb(ACCENT_GOLD))
                 } else {
-                    match ctrl.master_piano_count() {
-                        0 => caption("Master · VST3 + FX"),
-                        1 => caption("Master · VST3 + FX and 1 dry piano"),
-                        n => caption(format!("Master · VST3 + FX and {n} dry pianos")),
+                    match own {
+                        0 => caption(format!("Master · {title} + FX")),
+                        1 => caption(format!("Master · {title} + FX and 1 part instrument")),
+                        n => caption(format!("Master · {title} + FX and {n} part instruments")),
                     }
                 });
             if status.dropped_blocks > 0 {
@@ -246,13 +283,25 @@ impl ControlWindowView {
             routing = routing.child(
                 column()
                     .gap_1()
-                    .child(caption("You hear the Master · VST3 + FX"))
-                    .child(caption(
-                        "Choose Low latency to hear Grand Piano without FX.",
-                    )),
+                    .child(if own == 0 {
+                        caption(format!("You hear the Master · {title} + FX"))
+                    } else {
+                        caption("You hear each part’s own instrument, and so does Master")
+                    })
+                    .child(if ctrl.sound_strained() {
+                        caption("Your sound is breaking up. Choose Low latency.")
+                            .text_color(rgb(ACCENT_AMBER))
+                    } else {
+                        caption("Low latency plays you Grand Piano, however heavy these are.")
+                    }),
             );
         }
-        column().w_full().gap_2().child(body).child(routing)
+        column()
+            .w_full()
+            .gap_2()
+            .child(body)
+            .child(routing)
+            .child(self.sound_file_row(cx))
     }
 
     pub(super) fn curve_buttons(&self, visual: bool, cx: &Context<Self>) -> Div {

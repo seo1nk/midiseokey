@@ -5,6 +5,8 @@
 
 mod audio_panel;
 mod dock;
+mod effects;
+mod export;
 mod icons;
 mod inputs;
 mod part_name;
@@ -12,14 +14,16 @@ mod part_style;
 mod mixer;
 mod song_parts;
 mod reassign;
+mod recording;
 mod sound;
+mod sound_files;
 mod transport;
 
 use crate::controller::SoundLevel;
 use dock::Tab;
 
 use crate::controller::{
-    AppController, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_offset_ms,
+    AppController, InstrumentChoice, InstrumentSelection, PLAYBACK_SPEED_PRESETS, ViewOnlyPreset, format_offset_ms,
     format_time_us, pc_key_to_midi_pitch,
 };
 use crate::visualizer::piano_visualizer_element;
@@ -116,12 +120,19 @@ pub struct ControlWindowView {
     show_song_parts: Option<bool>,
     part_style: Option<part_style::Editor>,
     dragging: Option<(SoundLevel, Bounds<Pixels>)>,
+    /// Whose rack the Instruments and Effects tabs change. None is the shared one.
+    instrument_part: Option<msk_core::part::PartId>,
     #[cfg(target_os = "macos")]
     au_page: usize,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     vst3_page: usize,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    effect_page: usize,
+    /// Marked for a moment, until the task ends.
+    moved_effect: Option<(u8, gpui::Task<()>)>,
     capture_edit: Option<(CaptureField, String)>,
-    picking_midi: bool,
+    picking_file: bool,
+    renaming: Option<sound_files::Renaming>,
     audio_panel: Option<audio_panel::AudioPanel>,
     assignments: Option<inputs::Assignments>,
     _subscriptions: Vec<Subscription>,
@@ -170,12 +181,17 @@ impl ControlWindowView {
             show_song_parts: None,
             part_style: None,
             dragging: None,
+            instrument_part: None,
             #[cfg(target_os = "macos")]
             au_page: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             vst3_page: 0,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            effect_page: 0,
+            moved_effect: None,
             capture_edit: None,
-            picking_midi: false,
+            picking_file: false,
+            renaming: None,
             audio_panel: None,
             assignments: None,
             _subscriptions: vec![sub, display, visibility, activation, blur],
@@ -183,30 +199,36 @@ impl ControlWindowView {
     }
 
     fn prompt_for_midi(&mut self, cx: &mut Context<Self>) {
-        if self.picking_midi {
+        self.prompt_for_file("Open MIDI", cx);
+    }
+
+    fn prompt_for_file(&mut self, title: &'static str, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.picking_file, true) {
             return;
         }
-        self.picking_midi = true;
         self.capture_edit = None;
         self.controller.update(cx, AppController::release_pc_keys);
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open MIDI".into()),
+            prompt: Some(title.into()),
         });
         cx.spawn(async move |this, cx| {
             let selection = match prompt.await {
                 Ok(Ok(None)) => None,
-                Ok(Ok(Some(paths))) => Some(midi_selection(&paths)),
+                Ok(Ok(Some(paths))) => Some(Ok(paths)),
                 Ok(Err(err)) => Some(Err(format!("Cannot open file picker — {err}"))),
-                Err(_) => Some(Err("MIDI file picker unavailable".into())),
+                Err(_) => Some(Err("File picker unavailable".into())),
             };
             let _ = this.update(cx, |view, cx| {
-                view.picking_midi = false;
-                if let Some(selection) = selection {
-                    view.controller
-                        .update(cx, |ctrl, cx| ctrl.open_midi_selection(selection, cx));
+                view.picking_file = false;
+                match selection {
+                    None => {}
+                    Some(Ok(paths)) => view.open_files(&paths, cx),
+                    Some(Err(problem)) => view
+                        .controller
+                        .update(cx, |ctrl, cx| ctrl.open_midi_selection(Err(problem), cx)),
                 }
             });
         })
@@ -232,6 +254,9 @@ impl ControlWindowView {
                 self.audio_panel = None;
                 cx.notify();
             }
+            return;
+        }
+        if self.effect_name_key(&key, window, cx) {
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -317,7 +342,7 @@ impl ControlWindowView {
         }
         let shift_down =
             event.modifiers.shift && self.capture_edit.is_none() && self.audio_panel.is_none()
-            && self.assignments.is_none() && !self.editing_hex();
+            && self.assignments.is_none() && !self.editing_hex() && self.renaming.is_none();
         self.controller
             .update(cx, |ctrl, cx| ctrl.pc_set_sustain(shift_down, cx));
     }
@@ -433,6 +458,25 @@ impl ControlWindowView {
             )
     }
 
+    /// Scans for instruments and effects alike.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn vst3_scan_buttons(&self, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+        let button = |id: &'static str, label: &'static str, color, retry_failed| {
+            pill_btn(id, label, false, color).on_click(cx.listener(move |view, _, _, cx| {
+                view.vst3_page = 0;
+                view.effect_page = 0;
+                view.controller.update(cx, |controller, cx| {
+                    controller.scan_vst3_plugins(retry_failed, cx)
+                });
+            }))
+        };
+        let mut buttons = vec![button("scan-vst3", "Scan VST3", ACCENT_CYAN, false)];
+        if self.controller.read(cx).vst3_catalog().can_retry {
+            buttons.push(button("retry-vst3", "Retry failed VST3", TEXT_MUTED, true));
+        }
+        buttons
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn render_vst3_picker(&self, cx: &Context<Self>) -> Div {
         const PAGE_SIZE: usize = 3;
@@ -440,28 +484,7 @@ impl ControlWindowView {
         let catalog = controller.vst3_catalog();
         let mut row = div().flex().flex_wrap().items_center().gap_1();
         if !catalog.scanning {
-            row = row.child(
-                pill_btn("scan-vst3", "Scan VST3", false, ACCENT_CYAN).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        view.vst3_page = 0;
-                        view.controller.update(cx, |controller, cx| {
-                            controller.scan_vst3_instruments(false, cx)
-                        });
-                    },
-                )),
-            );
-            if catalog.can_retry {
-                row = row.child(
-                    pill_btn("retry-vst3", "Retry failed VST3", false, TEXT_MUTED).on_click(
-                        cx.listener(|view, _, _, cx| {
-                            view.vst3_page = 0;
-                            view.controller.update(cx, |controller, cx| {
-                                controller.scan_vst3_instruments(true, cx);
-                            });
-                        }),
-                    ),
-                );
-            }
+            row = row.children(self.vst3_scan_buttons(cx));
             let pages = catalog.instruments.len().div_ceil(PAGE_SIZE);
             let page = self.vst3_page.min(pages.saturating_sub(1));
             let start = page * PAGE_SIZE;
@@ -472,25 +495,16 @@ impl ControlWindowView {
                 .skip(start)
                 .take(PAGE_SIZE)
             {
-                let active = matches!(
-                    controller.selected_instrument(),
-                    InstrumentSelection::Vst3 { uid, .. } if uid == &desc.uid
-                );
+                let choice = InstrumentChoice::Vst3(desc.clone());
                 let name: String = desc.name.chars().take(24).collect();
-                let controller = self.controller.clone();
-                let instruments = catalog.instruments.clone();
                 row = row.child(
                     pill_btn(
                         SharedString::from(format!("vst3-inst-{index}")),
                         format!("VST3 {name}"),
-                        active,
+                        choice.is(self.current_instrument(cx)),
                         ACCENT_CYAN,
                     )
-                    .on_click(move |_, _, cx| {
-                        controller.update(cx, |controller, cx| {
-                            controller.select_vst3_instrument(&instruments[index], cx);
-                        });
-                    }),
+                    .on_click(cx.listener(move |v, _, _, cx| v.choose_instrument(&choice, cx))),
                 );
             }
             if pages > 1 {
@@ -508,11 +522,12 @@ impl ControlWindowView {
                 );
             }
         }
-        if matches!(
-            controller.selected_instrument(),
-            InstrumentSelection::Vst3 { .. }
-        ) {
-            if let Some(open) = controller.vst3_editor_open() {
+        if self
+            .current_instrument(cx)
+            .is_some_and(|i| *i != InstrumentSelection::BuiltInPiano)
+        {
+            let part = self.instrument_part.clone();
+            if let Some(open) = controller.editor_open(part.as_ref()) {
                 let ctrl = self.controller.clone();
                 row = row.child(
                     pill_btn(
@@ -521,9 +536,11 @@ impl ControlWindowView {
                         open,
                         ACCENT_GOLD,
                     )
-                    .on_click(move |_, _, cx| ctrl.update(cx, AppController::toggle_vst3_editor)),
+                    .on_click(move |_, _, cx| {
+                        ctrl.update(cx, |ctrl, cx| ctrl.toggle_editor(part.clone(), 0, cx))
+                    }),
                 );
-            } else {
+            } else if controller.instrument_problem_text(part.as_ref()).is_none() {
                 row = row.child(
                     div()
                         .text_xs()
@@ -583,9 +600,7 @@ impl Render for ControlWindowView {
                 }
             })
             .on_drop(cx.listener(|view, files: &ExternalPaths, _, cx| {
-                view.controller.update(cx, |ctrl, cx| {
-                    ctrl.open_midi_selection(midi_selection(files.paths()), cx);
-                });
+                view.open_files(files.paths(), cx);
             }))
             .size_full()
             .bg(rgb(BG_APP))
@@ -744,6 +759,27 @@ fn caption(text: impl Into<SharedString>) -> Div {
         .text_xs()
         .text_color(rgb(TEXT_MUTED))
         .child(text.into())
+}
+/// The knob is on the right and the track is lit while on.
+fn switch(id: impl Into<gpui::ElementId>, on: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .flex_none()
+        .w(px(30.))
+        .h(px(18.))
+        .px(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(if on { ACCENT_GREEN } else { TEXT_MUTED }))
+        .when(on, |d| d.justify_end().bg(rgb(ACCENT_GREEN)))
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(TEXT_PRIMARY)))
+        .child(
+            div()
+                .size(px(12.))
+                .rounded_full()
+                .bg(rgb(if on { TEXT_PRIMARY } else { TEXT_MUTED })),
+        )
 }
 fn action(id: &'static str) -> Stateful<Div> {
     row()

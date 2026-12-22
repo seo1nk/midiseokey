@@ -181,7 +181,11 @@ impl AppController {
                     return;
                 };
                 style.change(change);
-                for note in &mut self.visible_notes {
+                let timeline = &mut self.timeline;
+                for note in std::iter::once(&mut timeline.local)
+                    .chain(&mut timeline.capture)
+                    .flat_map(|v| &mut v.notes)
+                {
                     if usize::from(note.part_index) == *index {
                         note.style = style.style;
                     }

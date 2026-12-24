@@ -42,6 +42,10 @@ impl Fill {
 }
 
 pub(crate) trait Canvas: Sized {
+    /// Size of one pixel of the screen or the video. Each edge of a shape is
+    /// rounded to whole pixels on its own.
+    fn pixel(&self) -> f32;
+
     fn bordered(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -78,6 +82,10 @@ pub(crate) trait Canvas: Sized {
 pub(crate) const DIAMOND: f32 = 1.14;
 
 impl Canvas for Window {
+    fn pixel(&self) -> f32 {
+        1. / self.scale_factor()
+    }
+
     fn bordered(
         &mut self,
         bounds: Bounds<Pixels>,

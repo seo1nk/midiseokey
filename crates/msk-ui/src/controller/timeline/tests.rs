@@ -458,3 +458,57 @@ fn displays_follow_the_audible_block_through_seeks_loops_and_speed_changes() -> 
     assert!(views.transport.segments.len() < 8);
     Ok(())
 }
+
+#[test]
+fn notes_advance_in_even_steps_although_windows_draw_unevenly() -> Result<(), UiError> {
+    let long = [(0, 100), (9_600, 0)].map(|(tick, velocity)| SmfWriteEvent {
+        tick,
+        event: TimestampedMidiEvent::note_on(0, 0, 60, velocity, 0, 0),
+    });
+    let bytes = write_smf_960_multitrack(&[long.to_vec()], &[], &[])?;
+    let song = IndexedSong::new(load_smf_bytes(&bytes)?)?;
+    let config = VisualizerConfig::default();
+    let interval = Some(Duration::from_nanos(16_666_667));
+    let mut views = Timeline::default();
+    views.follow(&playing(1, 1_000_000, 0, 1.), true);
+    let mut last = None;
+    // Each picture is drawn up to 3 ms late, one is skipped, and the device
+    // reports 10 or 20 ms in turn.
+    for n in (0..60).filter(|&n| n != 40) {
+        let late = [0, 2_900, 700, 1_900, 200][n % 5];
+        let due = 1_100_000 + n as u64 * 16_667;
+        let timing = Timing::new(10_000 + 10_000 * (n as u64 % 2), 0, interval, 0.);
+        // The timer runs at its own pace in between.
+        views.advance(
+            &song_tick(due - 1_300, &config, &song),
+            timing,
+            timing,
+            false,
+        );
+        let input = song_tick(due + late, &config, &song);
+        views.present(DisplayTarget::Local, &input, timing, interval);
+        let here = views.display(DisplayTarget::Local).song_time.unwrap_or(0) as i64;
+        if let Some((before, at)) = last.replace((n, here))
+            && n > 10
+        {
+            let steps = (n - before) as i64;
+            assert!(
+                (here - at - steps * 16_667).abs() < 600,
+                "{n}: {}",
+                here - at
+            );
+        }
+    }
+    // A real change of the delay applies at once.
+    let at = 1_100_000 + 60 * 16_667;
+    let moved = Timing::new(115_000, 0, interval, 0.);
+    views.present(
+        DisplayTarget::Local,
+        &song_tick(at, &config, &song),
+        moved,
+        interval,
+    );
+    let here = views.display(DisplayTarget::Local).song_time.unwrap_or(0);
+    assert!(here.abs_diff(at + 16_667 - 1_000_000 - 115_000) < 2_000);
+    Ok(())
+}

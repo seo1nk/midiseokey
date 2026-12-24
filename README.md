@@ -81,9 +81,9 @@ cargo run --release -- path/to/performance.mid
 
 ### Play the built-in Grand Piano
 
-The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexander Holm’s Salamander Grand Piano v3. The player selects a soft, medium or strong recording and uses continuous velocity for level and brightness. It supports 64 voices, a continuous damper pedal (CC64), sostenuto (CC66) and soft pedal (CC67). Playback works offline.
+The bundled [7.6 MiB SoundFont](assets/README.md) uses 90 recordings from Alexander Holm’s Salamander Grand Piano v3. The player selects a soft, medium or strong recording and uses continuous velocity for level and brightness. It supports 64 voices, a continuous damper pedal (CC64), sostenuto (CC66) and soft pedal (CC67). Lifting the damper pedal all the way ends the notes of released keys, even if it goes down again at once, as in many MIDI files. Playback works offline.
 
-The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Switch reverb off without losing the mix setting. **Touch response** changes how key velocity affects the sound. Use **Save** under **Sound file** to [keep them](#save-and-reopen-your-sound).
+The app starts on **Sound** with the built-in Grand Piano. Drag **Piano volume** and **Reverb** to adjust their levels. Reverb starts at a light 10%. Switch it off without losing the mix setting. **Touch response** changes how key velocity affects the sound. Use **Save** under **Sound file** to [keep them](#save-and-reopen-your-sound).
 
 - In **MIDI input**, use **Set up inputs…** for keyboards and pedals. **Show keys** labels the playable computer keys while playback is stopped. Focus mode and ViewOnly omit the labels.
 - In **Display**, choose a theme, color notes by velocity, part, track or channel, and adjust the visual response. **Song offset** shifts file playback in both windows.
@@ -115,10 +115,10 @@ Click **Save last 2 min** in Control or Focus, or press **⌘S** on Mac or **Ctr
 
 ### Read light strings
 
-**Display → Light strings** is the default for both the control window and ViewOnly. A filled point marks the strike and a hollow point marks physical release. A thin core stays visible throughout the hold. The changing width and brightness show the visual envelope, including MIDI expression (CC11). The keyboard edge glows separately for up to three seconds after release. **Bars** draws solid blocks instead. The harder the strike, the wider and brighter the bar. The hardest fills the key.
+**Display → Light strings** is the default for both the control window and ViewOnly. A filled point marks the strike and a hollow point marks physical release. A thin core stays visible throughout the hold. The changing width and brightness show the visual envelope, including MIDI expression (CC11). When a key repeats quickly, the string before stops short of the new strike and leaves out its hollow point, so that every strike stands out. The keyboard edge glows separately for up to three seconds after release. **Bars** draws solid blocks instead. The harder the strike, the wider and brighter the bar. The hardest fills the key.
 
 - Choose **Color by → Part** to follow the order in **Parts**, **Track** for original track numbers, or **Channel** to distinguish channels within one track.
-- When parts play the same key, each string gets its own lane. Look at the keyboard edge to see who is still holding the key. A bright marker means a physical press. A fading patch of color without a marker is a released note. Sustain can prolong the glow without stretching the string.
+- When a part strikes a key that another part still holds, its string takes a lane beside it. A string never changes its width on the way. Look at the keyboard edge to see who is still holding the key. A bright marker means a physical press. A fading patch of color without a marker is a released note. Sustain can prolong the glow without stretching the string.
 - Under **Envelope**, use the arrows to select **All channels** or one MIDI channel. **Piano** uses the built-in piano's register-dependent decay and continuous damper pedal (CC64). **Organ** holds, **Strings** swells and **Bass** decays quickly.
 - These settings affect the visualization for the current session. They do not switch instruments or measure the audio output. The same channel on two tracks uses the same response. File playback, connected MIDI inputs and the computer keyboard use separate pedal and expression histories.
 
@@ -151,17 +151,24 @@ Live styles are saved with input settings. When you open a recording that identi
 
 ### Play multiple keyboards and assign pedals
 
-1. Open **MIDI input → Set up inputs…**. Without saved assignments, the app opens the first input with a unique endpoint ID. Choose **Refresh** after connecting new devices.
+Connect the keyboards and play a key on each one. The app adds every keyboard you play as its own part, with its own MIDI track, and remembers it. The first note sounds and records like any other, only a few hundredths of a second late. Do this before you press **Record**: keyboards are not added during a recording.
+
+To choose the devices yourself, split a keyboard or assign pedals:
+
+1. Open **MIDI input → Set up inputs…**. New devices appear within a second. While the panel is open, playing adds nothing.
 2. Select **Keyboard** for each independent keyboard, including ones that transmit on the same channel. **Apply** connects the selected inputs. Reopen the panel and play a key to identify matching device names by the **Playing** indicator.
 3. Set **Channel** to **All** or 1–16. **Low** and **High** include both endpoints. Click a note, type 0–127 and press Enter. **Split** divides a range at middle C (60) when possible. The numbered keyboard buttons reassign a part to a device.
 4. Choose **Pedal only** for a separate pedal controller. Under **Pedal to**, select one or more parts. Each part has one pedal source for sustain, sostenuto and soft pedal. Choosing a new source replaces the previous one.
-5. Choose **Apply** between takes. Changed routes release held keys and pedals and center the pitch bend. **Cancel** discards edits. **Off** removes a device's assignments. Applying with all devices off keeps hardware input disabled on the next launch.
+5. Choose **Apply** between takes. Changed routes release held keys and pedals and center the pitch bend. **Cancel** discards edits. **Off** removes a device's assignments, and playing it does not add it again until you choose **Keyboard**. Applying with all devices off keeps hardware input disabled on the next launch.
+
+Ports for a keyboard's buttons and faders, such as **MCU/HUI** or **DAW**, and cables between apps, such as **IAC** or **loopMIDI**, are never added by playing. Choose them in the panel if you need them.
 
 ### Remembered inputs
 
 The app saves applied assignments and changes made in **Parts** to `midiseokey/midi-inputs.json` under the OS configuration directory. This includes part names, splits, layers, pedal destinations, monitor settings, visibility and MIDI recording choices. Simply opening the app leaves the file untouched.
 
 - Unplugging one keyboard releases its held notes and pedals and centers its pitch bend. Other parts keep playing and recording. A separate pedal affects the parts selected under **Pedal to**.
+- If the app cannot open a device, for example because a DAW on Windows is using it, the status line says so. The app tries again every few seconds.
 - A device with the same unique OS endpoint ID resumes automatically, even if the order changes or you plug it in after launch. A matching name alone never reconnects it.
 - For a replacement keyboard or pedal, go to **Offline devices**, choose **Move to** for an unused input and click **Apply**. All of the old device's parts move together. **Cancel** keeps the previous setup. **Remove** deletes the offline assignment when applied.
 - An unreadable or unsupported settings file stays intact. The app shows a warning and accepts temporary assignments. To start over, quit, move the file aside and reopen the app.
@@ -197,13 +204,13 @@ Open **Audio settings…** above the sound controls. Select a device, stream sam
 
 Click **Open MIDI…** in the control window, press **⌘O** on macOS or **Ctrl+O** on Windows, or drop one `.mid` or `.midi` file onto the control window. You can reopen saved takes from `midiseokey` in your Music folder. The player supports Standard MIDI File formats 0 and 1 with metrical timing.
 
-The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Load demo song** returns to the built-in demo.
+Some score programs export accents with almost no strength, so the strongest beats go missing. The app raises such notes to the level around them and tells you how many. The file itself stays unchanged, and recordings made with the app play as they are. The current song keeps playing while the new file loads. Once ready, the new song starts at 0:00 with playback stopped and the A–B loop cleared. Press **Space** to play. Cancelling the picker or encountering a load error leaves the current song and loop intact. **Load demo song** returns to the built-in demo.
 
 ### Follow individual parts during playback
 
 Open **Parts → MIDI file** to see each part's name, track and channels. Format 0 files have one part per channel that plays notes. Format 1 files have one part per track that plays notes. Tempo and controller tracks still affect playback.
 
-- Choose **Color by part** for automatic colors and markers, or **Style** for individual choices. **Display → Color by** also offers velocity, track and channel modes. The demo song shows its right and left hand in two colors until you choose a mode. Other songs start with velocity.
+- Choose **Color by part** for automatic colors and markers, or **Style** for individual choices. **Display → Color by** also offers velocity, track and channel modes. A song with several parts, such as the right and left hand of a piano, starts with a color and marker for each part until you choose a mode. A song with one part starts with velocity.
 - Click **Shown** or **Hidden** to change what appears in Control and ViewOnly. The music and live recording continue unchanged. **Show all** restores the full display. Opening a file resets its visibility choices.
 - **Shared channel** means that parts have at least one MIDI channel in common. Pedals and other channel controls still reach every part on that channel.
 

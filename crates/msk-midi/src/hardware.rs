@@ -123,21 +123,44 @@ pub fn list_input_ports() -> Result<Vec<MidiPortInfo>, MidiError> {
         None => client.insert(open()?),
     };
     #[cfg(not(target_os = "macos"))]
-    let midi_in = open()?;
+    let midi_in = &open()?;
 
-    let ports = midi_in.ports();
-    let mut out = Vec::with_capacity(ports.len());
-    for (index, port) in ports.iter().enumerate() {
-        let name = midi_in
-            .port_name(port)
-            .unwrap_or_else(|_| format!("Unknown MIDI Input #{index}"));
-        out.push(MidiPortInfo {
+    Ok(describe_ports(midi_in, &midi_in.ports()))
+}
+
+fn describe_ports(midi_in: &MidiInput, ports: &[midir::MidiInputPort]) -> Vec<MidiPortInfo> {
+    let mut out: Vec<_> = ports
+        .iter()
+        .enumerate()
+        .map(|(index, port)| MidiPortInfo {
             index,
-            name,
+            name: midi_in
+                .port_name(port)
+                .unwrap_or_else(|_| format!("Unknown MIDI Input #{index}")),
             id: port.id(),
-        });
+        })
+        .collect();
+    tell_apart(&mut out);
+    out
+}
+
+/// Windows identifies the device, not the port. A keyboard with several ports
+/// can report one ID for all of them. Their names still tell them apart.
+fn tell_apart(ports: &mut [MidiPortInfo]) {
+    let shared: Vec<bool> = ports
+        .iter()
+        .map(|port| {
+            let twins = || ports.iter().filter(|p| p.id == port.id);
+            // CoreMIDI reports zero for an endpoint without an ID.
+            !port.id.trim().is_empty()
+                && port.id != "0"
+                && twins().count() > 1
+                && twins().filter(|p| p.name == port.name).count() == 1
+        })
+        .collect();
+    for (port, _) in ports.iter_mut().zip(shared).filter(|(_, shared)| *shared) {
+        port.id = format!("{}#{}", port.id, port.name);
     }
-    Ok(out)
 }
 
 /// One callback owns all three producers. Audio is supplied by msk-audio to
@@ -406,7 +429,12 @@ impl HardwareMidiInput {
 
         let ports = midi_in.ports();
         let port = if let Some(id) = endpoint {
-            let mut matches = ports.iter().filter(|p| p.id() == id);
+            let known = describe_ports(&midi_in, &ports);
+            let mut matches = ports
+                .iter()
+                .zip(&known)
+                .filter(|(_, info)| info.id == id)
+                .map(|(port, _)| port);
             let found = matches.next().ok_or_else(|| MidiError::PortNotFound(id.to_owned()))?;
             if id.is_empty() || matches.next().is_some() {
                 return Err(MidiError::MidiConnect("Ambiguous MIDI endpoint".into()));
@@ -437,7 +465,7 @@ impl HardwareMidiInput {
 
         Ok(Self {
             _connection: connection,
-            endpoint_id: port.id(),
+            endpoint_id: endpoint.map_or_else(|| port.id(), str::to_owned),
             port_name,
             port_id,
             clock,
@@ -507,6 +535,29 @@ impl HardwareMidiInput {
 mod tests {
     use super::*;
     use msk_core::ParsedMidiMessage;
+
+    #[test]
+    fn ports_of_one_device_differ_by_name_when_they_share_an_id() {
+        let port = |id: &str, name: &str| MidiPortInfo {
+            index: 0,
+            id: id.into(),
+            name: name.into(),
+        };
+        let mut ports = [
+            port("usb-1", "Stage 49"),
+            port("usb-1", "MIDIIN2 (Stage 49)"),
+            port("usb-2", "Stage"),
+            port("usb-3", "Twin"),
+            port("usb-3", "Twin"),
+            port("0", "Lost A"),
+            port("0", "Lost B"),
+        ];
+        tell_apart(&mut ports);
+        let ids = ports.map(|p| p.id);
+        assert_eq!(ids[..2], ["usb-1#Stage 49", "usb-1#MIDIIN2 (Stage 49)"]);
+        // A saved ID stays valid, and unclear ports stay unclear.
+        assert_eq!(ids[2..], ["usb-2", "usb-3", "usb-3", "0", "0"]);
+    }
 
     #[test]
     fn release_selected_channels_preserves_continuous_pedals_and_bends_elsewhere() {

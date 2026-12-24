@@ -4,6 +4,9 @@ use crate::input_preferences;
 use msk_core::part::ensure_keyboard;
 use std::io;
 
+/// How often to try a port that another app holds.
+const RETRY: Duration = Duration::from_secs(5);
+
 pub(super) struct InputWriter {
     queue: async_channel::Sender<InputLayout>,
     task: Task<()>,
@@ -70,9 +73,14 @@ fn initial_layout(saved: Option<InputLayout>, ports: &[MidiPortInfo]) -> InputLa
         return layout;
     }
     let mut layout = InputLayout::default();
-    if let Some(port) = ports
-        .iter()
-        .find(|p| inputs::unique_port(ports, &p.id).is_some())
+    let usable = || {
+        ports
+            .iter()
+            .filter(|p| inputs::unique_port(ports, &p.id).is_some())
+    };
+    if let Some(port) = usable()
+        .find(|p| !inputs::side_port(&p.name))
+        .or_else(|| usable().next())
     {
         ensure_keyboard(&mut layout.parts, &port.id, &port.name);
     }
@@ -99,15 +107,50 @@ impl AppController {
             }
         };
         self.input_writer = Some(InputWriter::start(path, cx));
+        self.auto_inputs = saved.is_none();
         let layout = initial_layout(saved, &self.midi_ports);
         if !layout.parts.is_empty()
             && let Err(err) = self.reconnect_inputs(layout, cx)
         {
             self.status_message = err;
         }
+        self.listen_for_keyboards(cx);
+    }
+
+    /// Runs once a second. Connects what has become available since: the first
+    /// keyboard, or an assigned one that another app has let go.
+    pub(super) fn settle_inputs(&mut self, cx: &mut Context<Self>) {
+        if !self.is_recording() {
+            // A guess can be improved until someone plays or edits it.
+            let side = |p: &msk_core::part::Part| inputs::side_port(&p.input.device_name);
+            let poor = self.inputs.is_empty() || self.input_layout.parts.iter().all(side);
+            let layout = if self.only_guessed() && poor && !self.arranging() {
+                initial_layout(None, &self.midi_ports)
+            } else {
+                self.input_layout.clone()
+            };
+            if !self.can_open_more(&layout) {
+                self.input_retry = None;
+            } else if self.input_retry.is_none_or(|at| Instant::now() >= at) {
+                let message = self.status_message.clone();
+                let result = self.reconnect_inputs(layout.clone(), cx);
+                if let Err(error) = result {
+                    self.status_message = error;
+                }
+                if self.can_open_more(&layout) {
+                    // Say why once, then keep trying without a word.
+                    if self.input_retry.is_some() {
+                        self.status_message = message;
+                    }
+                    self.input_retry = Some(Instant::now() + RETRY);
+                }
+            }
+        }
+        self.listen_for_keyboards(cx);
     }
 
     pub(super) fn save_inputs(&mut self) {
+        self.auto_inputs = false;
         if let Some(writer) = &self.input_writer
             && writer.queue.force_send(self.input_layout.clone()).is_err()
         {
@@ -138,6 +181,29 @@ mod tests {
                 .is_empty()
         );
         assert!(initial_layout(None, &[]).parts.is_empty());
+    }
+
+    #[test]
+    fn first_launch_prefers_the_port_with_the_keys() {
+        let named = |i, name: &str| MidiPortInfo {
+            name: name.into(),
+            ..port(i, &format!("usb-{i}"))
+        };
+        let ports = [
+            named(0, "Studio 49 DINTHRU"),
+            named(1, "Studio 49 MCU/HUI"),
+            named(2, "MIDIIN2 (Studio 49)"),
+            named(3, "Studio 49 MIDI"),
+        ];
+        let first = |ports: &[MidiPortInfo]| {
+            let layout = initial_layout(None, ports);
+            layout.parts.first().map(|p| p.input.device_name.clone())
+        };
+        assert_eq!(first(&ports).as_deref(), Some("Studio 49 MIDI"));
+        assert_eq!(first(&ports[..1]).as_deref(), Some("Studio 49 DINTHRU"));
+        for keys in ["MIDIIN", "Digital Piano", "M2", "Control 61"] {
+            assert!(!inputs::side_port(keys), "{keys}");
+        }
     }
 
     #[test]

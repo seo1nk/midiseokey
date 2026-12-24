@@ -21,7 +21,7 @@ use gpui::{
 use self::canvas::{Canvas, Fill};
 use msk_core::{ColorTheme, Rgba};
 use msk_scene::{
-    BackgroundVisual, ProjectableNote, SceneError, Viewport, VisualizerProjector, VisualizerScene,
+    BackgroundVisual, ProjectableNote, ProjectedNoteBar, SceneError, Viewport, VisualizerProjector, VisualizerScene,
 };
 
 pub(crate) use names::paint_names;
@@ -121,6 +121,7 @@ pub(crate) fn display_element(
                 DEFAULT_KEYBOARD_HEIGHT_RATIO,
             )
             .ok()?;
+            controller.update(cx, |ctrl, _| ctrl.present(target));
             // GPUI keeps this entity with the element in this window across frames.
             let projection = window.use_state(cx, |_, _| None);
             let border = projection.update(cx, |slot, cx| {
@@ -207,6 +208,8 @@ pub(crate) fn paint_scene(
 ) {
     let origin_x = f32::from(bounds.origin.x);
     let origin_y = f32::from(bounds.origin.y);
+    let field = scene.viewport.keyboard_top_y();
+    let pixel = canvas.pixel();
     let spill_suppressed = scene.spill_suppressed;
     let is_transparent_mode = matches!(scene.background, BackgroundVisual::Transparent { .. });
 
@@ -244,7 +247,7 @@ pub(crate) fn paint_scene(
             {
                 continue;
             }
-            let bar_bounds = local_rect_to_bounds(origin_x, origin_y, bar.rect);
+            let bar_bounds = steady(origin_x, origin_y, bar, field, pixel);
             let glow_hsla = if is_transparent_mode {
                 premul_to_straight_hsla(bar.outer_glow_rgba)
             } else {
@@ -273,14 +276,14 @@ pub(crate) fn paint_scene(
         canvas.clipped(playfield, |canvas| {
             for bar in &scene.note_bars {
                 if let Some(trace) = &bar.trace {
-                    strings::paint_string(canvas, origin_x, origin_y, bar, trace, spill_suppressed);
+                    strings::paint_string(canvas, origin_x, origin_y + field, bar, trace, spill_suppressed);
                 }
             }
         });
     } else {
         // 3. Note Bars — Rounded Body with Velocity-Linked Gradient & Inner Specular Edge
         for bar in &scene.note_bars {
-            let bar_bounds = local_rect_to_bounds(origin_x, origin_y, bar.rect);
+            let bar_bounds = steady(origin_x, origin_y, bar, field, pixel);
             let radii = Corners::all(px(bar.corner_radius_px));
             let fill_hsla = rgba_to_hsla(bar.fill_rgba);
             let highlight_hsla = rgba_to_hsla(bar.inner_highlight_rgba);
@@ -437,6 +440,27 @@ pub(crate) fn paint_scene(
     strings::paint_contacts(canvas, origin_x, origin_y, scene);
 }
 
+/// Keeps the length of a moving bar while both of its ends are in view. Rounded
+/// on their own, they would make it a pixel longer and shorter in turn.
+fn steady(x: f32, y: f32, bar: &ProjectedNoteBar, field: f32, pixel: f32) -> Bounds<Pixels> {
+    let mut bounds = local_rect_to_bounds(x, y, bar.rect);
+    let (top, bottom) = (bar.rect.y > 0., bar.rect.bottom() < field);
+    let strike = px(bar.strike_row(y + field, pixel) * pixel);
+    let height = px((bar.rect.height / pixel).round().max(1.) * pixel);
+    match (bar.rising, top, bottom) {
+        (true, true, true) => (bounds.origin.y, bounds.size.height) = (strike, height),
+        (false, true, true) => (bounds.origin.y, bounds.size.height) = (strike - height, height),
+        // One end is beyond the edge. The strike still follows the others.
+        (true, true, false) => {
+            bounds.size.height = bounds.bottom() - strike;
+            bounds.origin.y = strike;
+        }
+        (false, false, true) => bounds.size.height = strike - bounds.origin.y,
+        _ => {}
+    }
+    bounds
+}
+
 #[inline]
 fn local_rect_to_bounds(origin_x: f32, origin_y: f32, rect: msk_scene::Rect) -> Bounds<Pixels> {
     Bounds::new(
@@ -587,7 +611,11 @@ mod tests {
                 assert_eq!(parts[1].marker, Marker::Diamond);
                 assert!(parts[1].power < parts[2].power);
                 assert_eq!(parts[0].power, parts[2].power);
-                assert!(parts.windows(2).all(|p| (p[0].x + p[0].width - p[1].x).abs() < 0.001));
+                // The song keeps the whole key. Live parts share its right half.
+                let [song, midi, computer] = [0, 1, 2].map(|i| (parts[i].x, parts[i].width));
+                assert!((midi.0 - song.0 - song.1 * 0.5).abs() < 0.001);
+                assert!((midi.0 + midi.1 - computer.0).abs() < 0.001);
+                assert!((computer.0 + computer.1 - song.0 - song.1).abs() < 0.001);
                 for part in parts {
                     assert!(scene.note_bars.iter().any(|bar| {
                         bar.rect.x == part.x && bar.rect.width == part.width

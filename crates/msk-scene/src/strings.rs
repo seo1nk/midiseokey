@@ -1,5 +1,5 @@
 //! Light strings. All times are on the source timeline, independent of frame rate.
-use crate::{ColoringMode, FlowMode, ProjectableNote};
+use crate::{ColoringMode, FlowMode, ProjectableNote, ProjectedNoteBar};
 mod lanes;
 pub use lanes::PartContact;
 pub(crate) use lanes::{Lane, separate_parts};
@@ -166,6 +166,18 @@ impl StringControls {
         }
     }
 
+    /// How long the dampers were lifted for a key released at `end`. A pedal
+    /// that comes all the way up ends the note, as in the built-in piano.
+    fn lifted(&self, ch: usize, end: u64, now: u64) -> f64 {
+        let lane = &self.channels[ch];
+        let up = lane
+            .range(lane.partition_point(|point| point.us <= end)..)
+            .take_while(|point| point.us <= now)
+            .find(|point| piano_envelope::damper_lift(f32::from(point.pedal) / 127.) <= 0.);
+        let until = up.map_or_else(|| self.at(ch, now).lifted_us, |point| point.lifted_us);
+        until - self.at(ch, end).lifted_us
+    }
+
     fn at(&self, ch: usize, us: u64) -> ControlPoint {
         let lane = &self.channels[ch];
         let n = lane.partition_point(|point| point.us <= us);
@@ -228,18 +240,44 @@ impl Marker {
     }
 }
 
-/// Fixed-size samples from top to bottom of the clipped strand.
+/// Most slices of one strand on the screen.
+const SLICES: usize = 32;
+/// Shortest slice in points.
+const SLICE: f32 = 24.;
+/// Way beyond the far edge where a marker can still reach into view.
+pub(crate) const EDGE: f32 = 16.;
+/// Free space between a strand and the next strike on the same key.
+const GAP: f32 = 5.;
+
+/// One strand, measured in points from its strike. Nothing here depends on how
+/// far it has moved, so that it keeps its exact shape on the way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StringTrace {
-    /// Amplitude samples along the visible segment, in screen order.
-    pub levels: [f32; 9],
-    /// Index of the last valid sample.
-    pub segments: usize,
+    /// Vertical place of the strike, also when it is out of view.
+    pub start: f32,
+    /// From the strike to the end of the strand. Infinite for a held live key.
+    pub length: f32,
+    /// Length of a slice.
+    pub step: f32,
+    /// Slices between the strike and the first visible one.
+    pub first: usize,
+    /// Visible slices.
+    pub slices: usize,
+    /// Amplitudes where the slices begin and end, in playing order.
+    pub levels: [f32; SLICES + 1],
+    /// Radius of the strike marker.
+    pub radius: f32,
+    /// Width that the strand and its markers are drawn for. White keys use
+    /// that of a black key, so that equal strikes look equal on both.
+    pub gauge: f32,
+    /// The same key was struck shortly before.
+    pub repeated: bool,
     /// Time direction, including live notes in falling mode.
     pub rising: bool,
     /// Only draw the onset point if it is actually in view.
     pub strike: bool,
-    /// Only draw a release ring at an actual visible physical note-off.
+    /// Only draw a release ring at an actual visible physical note-off, and
+    /// only where no strike covers it.
     pub release: bool,
     /// Source channel within the track.
     pub channel: u8,
@@ -251,6 +289,64 @@ pub struct StringTrace {
     pub computer: bool,
     /// Both ends use the same part silhouette.
     pub marker: Marker,
+}
+
+impl StringTrace {
+    /// Radius of the ring at the release.
+    #[must_use]
+    pub fn release_radius(&self) -> f32 {
+        (self.radius * 0.78).clamp(1., 5.5)
+    }
+}
+
+/// Lets every strike stand out from the one before it on the same key. Takes
+/// the bars key by key, in the order in which they are struck.
+pub(crate) fn set_apart(bars: &mut [ProjectedNoteBar]) {
+    for n in 0..bars.len() {
+        let (before, rest) = bars.split_at_mut(n);
+        let bar = &mut rest[0];
+        let Some(trace) = &mut bar.trace else {
+            continue;
+        };
+        let width = bar.rect.width;
+        trace.radius = (trace.gauge * (0.15 + 0.21 * bar.visual_velocity))
+            .clamp(1., 9.)
+            .min(trace.gauge * 0.43);
+        if trace.length < trace.radius + trace.release_radius() + GAP {
+            trace.release = false;
+        }
+        let same_lane = |old: &ProjectedNoteBar| {
+            old.trace.is_some_and(|last| {
+                let way = (trace.start - last.start).abs();
+                // A string beside another one that still sounds stays whole.
+                last.live == trace.live
+                    && ((old.rect.x, old.rect.width) == (bar.rect.x, width)
+                        || (last.length <= way + 0.5
+                            && old.rect.x + 0.01 < bar.rect.right()
+                            && bar.rect.x + 0.01 < old.rect.right()))
+            })
+        };
+        let Some(last) = before
+            .iter_mut()
+            .rev()
+            .take_while(|old| old.pitch == bar.pitch)
+            .find(|old| same_lane(old))
+            .and_then(|old| old.trace.as_mut())
+        else {
+            continue;
+        };
+        let room = (trace.start - last.start).abs() - trace.radius - GAP;
+        let ring = if last.release {
+            last.release_radius()
+        } else {
+            0.
+        };
+        if last.length + ring > room {
+            last.length = last.length.min(room.max(0.));
+            last.release = false;
+            trace.repeated = true;
+        }
+    }
 }
 
 pub(crate) struct Envelope<'a> {
@@ -326,8 +422,7 @@ impl<'a> Envelope<'a> {
                     .controls
                     .map_or(age * self.default_lift, |ctrl| {
                         let ch = usize::from(self.note.channel & 15);
-                        ((ctrl.at(ch, now).lifted_us - ctrl.at(ch, end).lifted_us)
-                            / self.us_per_second) as f32
+                        (ctrl.lifted(ch, end, now) / self.us_per_second) as f32
                     })
                     .clamp(0., age);
                 lifted / self.free + (age - lifted) / self.damped
@@ -339,46 +434,66 @@ impl<'a> Envelope<'a> {
         self.held(end) * (-rate).exp() * fade
     }
 
+    /// `height` is the way from the far edge to the keyboard in points.
     pub fn trace(
         &self,
         flow: FlowMode,
         coloring: ColoringMode,
         live: bool,
         now: u64,
-        span: u64,
         height: f32,
+        px_per_us: f64,
     ) -> StringTrace {
         let rising = flow == FlowMode::Rising;
-        let (lo, hi) = if rising {
-            (now.saturating_sub(span), now)
+        let points = |from: u64, to: u64| ((to as f64 - from as f64) * px_per_us) as f32;
+        let past = points(self.note.start_us, now);
+        let start = if rising { height - past } else { height + past };
+        let end = self.note.end_us.map(|end| end.max(self.note.start_us));
+        let length = end.map_or(f32::INFINITY, |end| points(self.note.start_us, end));
+        // The part of the strand between both edges, measured from the strike.
+        let (from, to) = if rising {
+            (-start, past)
         } else {
-            (now, now.saturating_add(span))
+            (past, start)
         };
-        let start = self.note.start_us.max(lo);
-        let end = self.note.end_us.unwrap_or(hi).min(hi).max(start);
-        let mut levels = [0.; 9];
-        let segments = ((height / 18.).ceil() as usize).clamp(1, levels.len() - 1);
-        for (i, level) in levels.iter_mut().enumerate().take(segments + 1) {
-            let step = ((end - start) as f64 * i as f64 / segments as f64).round() as u64;
-            *level = self.held(if rising { start + step } else { end - step });
+        let step = SLICE.max(height / (SLICES - 2) as f32);
+        let first = (from.max(0.) / step) as usize;
+        let last = (to.min(length).max(0.) / step).ceil() as usize;
+        let slices = last.saturating_sub(first).min(SLICES);
+        let mut levels = [0.; SLICES + 1];
+        for (i, level) in levels.iter_mut().enumerate().take(slices + 1) {
+            let after = (first + i) as f64 * f64::from(step) / px_per_us;
+            *level = self.held(self.note.start_us + after.round() as u64);
         }
+        let in_view = |y: f32| (-EDGE..=height).contains(&y);
+        let end_y = if rising {
+            start + length
+        } else {
+            start - length
+        };
         let index = coloring.palette_index(
             self.note.part_index,
             self.note.track_index,
             self.note.channel,
         );
-        let marker = self.note.style.marker_at(index);
         StringTrace {
-            part_index: self.note.part_index,
-            computer: self.note.computer,
-            marker,
+            start,
+            length,
+            step,
+            first,
+            slices,
             levels,
-            segments,
+            radius: 0.,
+            gauge: 0.,
+            repeated: false,
             rising,
-            strike: self.note.start_us >= lo && self.note.start_us <= hi,
-            release: self.note.end_us.is_some_and(|e| e >= lo && e <= hi),
+            strike: in_view(start),
+            release: end.is_some() && in_view(end_y),
             channel: self.note.channel,
             live,
+            part_index: self.note.part_index,
+            computer: self.note.computer,
+            marker: self.note.style.marker_at(index),
         }
     }
 }
@@ -443,7 +558,7 @@ mod tests {
         assert!(rising.note_bars[0].trace.is_some_and(|r| r.rising
             && r.strike
             && r.release
-            && r.levels[0] > r.levels[r.segments]));
+            && r.levels[0] > r.levels[r.slices]));
         let held = project(cfg.clone(), &notes, 800_000, &controls, 1.)?;
         assert!(
             held.note_bars[0]
@@ -464,7 +579,7 @@ mod tests {
         assert!(future.note_bars[0].trace.is_some_and(|t| !t.rising
             && t.strike
             && t.release
-            && t.levels[0] < t.levels[t.segments]));
+            && t.levels[0] > t.levels[t.slices]));
         assert!(
             future
                 .keys
@@ -510,6 +625,66 @@ mod tests {
         assert!(
             keys[0].resonance.a > keys[1].resonance.a && keys[1].resonance.a > keys[2].resonance.a
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pedal_change_within_a_millisecond_ends_the_light() {
+        let light = |change: &[(u64, u8)]| {
+            let mut ctrl = StringControls::default();
+            for &(us, value) in change {
+                let event = TimestampedMidiEvent::control_change(us, 0, 64, value, 0, 0);
+                ctrl.push(us, event);
+            }
+            Envelope::new(note(60, 0), Response::Piano, Some(&ctrl), 1., 0., 0.8).light(1_900_000)
+        };
+        let kept = light(&[(0, 127)]);
+        assert!(kept > 0.1);
+        let half = light(&[(0, 127), (1_200_000, 40), (1_200_500, 127)]);
+        assert!(half > kept * 0.98);
+        assert!(light(&[(0, 127), (1_200_000, 0), (1_200_500, 127)]) < 0.01);
+    }
+
+    #[test]
+    fn quick_strikes_on_one_key_stay_apart_with_the_latest_in_front() -> Result<(), SceneError> {
+        // Repeated with almost no gap, touching, overlapping, and after a rest.
+        let times = [
+            (0, 299_000),
+            (300_000, 600_000),
+            (600_000, 950_000),
+            (900_000, 1_100_000),
+            (1_300_000, 1_500_000),
+        ];
+        let notes = times.map(|(start_us, end_us)| ProjectableNote {
+            start_us: start_us + 100_000,
+            end_us: Some(end_us + 100_000),
+            ..note(60, 0)
+        });
+        let mut shuffled = notes;
+        shuffled.reverse();
+        for (flow_mode, time) in [(FlowMode::Falling, 0), (FlowMode::Rising, 1_900_000)] {
+            let config = VisualizerConfig {
+                flow_mode,
+                ..Default::default()
+            };
+            let scene = project(config, &shuffled, time, &StringControls::default(), 1.)?;
+            assert!(
+                scene
+                    .note_bars
+                    .iter()
+                    .map(|b| b.start_us)
+                    .eq(notes.map(|n| n.start_us))
+            );
+            let traces: Vec<_> = scene.note_bars.iter().filter_map(|b| b.trace).collect();
+            for pair in traces.windows(2) {
+                let way = (pair[1].start - pair[0].start).abs();
+                assert!(pair[0].length + pair[1].radius + GAP <= way + 0.01);
+            }
+            let rings: Vec<_> = traces.iter().map(|t| t.release).collect();
+            assert_eq!(rings, [false, false, false, true, true]);
+            let near: Vec<_> = traces.iter().map(|t| t.repeated).collect();
+            assert_eq!(near, [false, true, true, true, false]);
+        }
         Ok(())
     }
 
@@ -700,6 +875,92 @@ mod tests {
             let faded = project(cfg, &[released, held], 2_600_000, &controls, 1.)?;
             assert_eq!(faded.contacts.len(), 1);
             assert_eq!(faded.contacts[0].part_index, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_string_keeps_its_width_when_the_other_hand_takes_the_key() -> Result<(), SceneError> {
+        let hand = |part, start_us, end_us| {
+            let mut note = note(67, 0);
+            (note.part_index, note.start_us, note.end_us) = (part, start_us, Some(end_us));
+            note
+        };
+        // The pedal carries the first note on while the left hand strikes the
+        // key. At the end, both hands hold it for a while.
+        let notes = [
+            hand(0, 1_000_000, 1_980_000),
+            hand(1, 2_030_000, 3_000_000),
+            hand(0, 2_700_000, 3_400_000),
+        ];
+        let mut controls = StringControls::default();
+        controls.push(0, TimestampedMidiEvent::control_change(0, 0, 64, 127, 0, 0));
+        for flow_mode in [FlowMode::Rising, FlowMode::Falling] {
+            let config = VisualizerConfig {
+                flow_mode,
+                ..Default::default()
+            };
+            let mut looks = [None; 3];
+            for time in (0..8_000_000).step_by(20_000) {
+                let scene = project(config.clone(), &notes, time, &controls, 1.)?;
+                for bar in &scene.note_bars {
+                    let index = notes.iter().position(|n| n.start_us == bar.start_us);
+                    let radius = bar.trace.map(|t| t.radius);
+                    let look = (bar.rect.x, bar.rect.width, radius);
+                    if let Some(first) = index.and_then(|index| looks.get_mut(index)) {
+                        assert_eq!(*first.get_or_insert(look), look, "{flow_mode:?} {time}");
+                    }
+                }
+            }
+            let widths = looks.map(|look| look.map_or(0., |look| look.1));
+            assert_eq!(widths[0], widths[1]);
+            assert_eq!(widths[2], widths[0] * 0.5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_playing_never_moves_the_song_and_stands_beside_it() -> Result<(), SceneError> {
+        let viewport = Viewport::new(1360., 600., 0.2)?;
+        let song = note(60, 0);
+        let alone = project(
+            VisualizerConfig::default(),
+            &[song],
+            700_000,
+            &StringControls::default(),
+            1.,
+        )?;
+        let full = alone.note_bars[0].rect.width;
+        // Struck a little early, late and long after the note of the song.
+        for (start_us, share) in [(60_000, 0.5), (150_000, 0.5), (1_150_000, 1.)] {
+            let mut live = note(60, 0);
+            (live.start_us, live.end_us) = (start_us, Some(start_us + 300_000));
+            for flow_mode in [FlowMode::Rising, FlowMode::Falling] {
+                let config = VisualizerConfig {
+                    flow_mode,
+                    ..Default::default()
+                };
+                let projector = VisualizerProjector::new(viewport, config)?;
+                let mut scene = VisualizerScene::with_capacity(viewport, 4);
+                for time in (0..3_000_000).step_by(20_000) {
+                    let played = (time >= live.start_us).then_some(live);
+                    let timing = StringTiming::default();
+                    projector.project_with_controls(
+                        [song],
+                        Some(time),
+                        played,
+                        time,
+                        0.,
+                        timing,
+                        &mut scene,
+                    );
+                    for bar in &scene.note_bars {
+                        let own = bar.trace.is_some_and(|t| t.live);
+                        let expected = if own { full * share } else { full };
+                        assert_eq!(bar.rect.width, expected, "{flow_mode:?} {start_us} {time}");
+                    }
+                }
+            }
         }
         Ok(())
     }

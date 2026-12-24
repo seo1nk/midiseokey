@@ -13,8 +13,8 @@ use crate::delay_queue::LiveNoteSpan;
 use crate::error::SceneError;
 use crate::keyboard::{KeyGeometry, KeyboardLayout, Rect};
 use crate::strings::{
-    Envelope, Lane, NoteStyle, PartContact, Response, StringTiming, StringTrace, TAIL_US,
-    separate_parts,
+    EDGE, Envelope, Lane, NoteStyle, PartContact, Response, StringTiming, StringTrace, TAIL_US,
+    separate_parts, set_apart,
 };
 use msk_core::{
     ColorTheme, ColorThemeId, PIANO_KEY_COUNT, PIANO_MAX_PITCH, PIANO_MIN_PITCH, Rgba, SmfNoteSpan,
@@ -347,8 +347,37 @@ pub struct ProjectedNoteBar {
     pub outer_glow_radius_px: f32,
     /// `true` if this note is actively depressed at `visual_time_us`.
     pub is_active_hit: bool,
+    /// Time of the strike on the clock of its source.
+    pub start_us: u64,
+    /// Moves away from the keyboard instead of toward it.
+    pub rising: bool,
+    /// Place of the strike on the endless roll, in display points.
+    pub place: f64,
+    /// How far the roll has moved, in display points.
+    pub scroll: f64,
     /// Envelope and endpoint markers, absent for classic bars.
     pub trace: Option<StringTrace>,
+}
+
+/// Left edge and width of the lane above a key.
+fn lane_on(key: &KeyGeometry) -> (f32, f32) {
+    let inset = if key.is_black {
+        (key.rect.width * 0.04).min(1.0)
+    } else {
+        (key.rect.width * 0.06).min(1.5)
+    };
+    (key.rect.x + inset, (key.rect.width - 2.0 * inset).max(1.0))
+}
+
+impl ProjectedNoteBar {
+    /// Pixel row of the strike, for a keyboard edge at `keyboard` and pixels of
+    /// `pixel` points. The roll moves by whole pixels, so that all notes step
+    /// together and never shift against each other.
+    #[must_use]
+    pub fn strike_row(&self, keyboard: f32, pixel: f32) -> f32 {
+        let rows = |points: f64| (points / f64::from(pixel)).round();
+        (rows(f64::from(keyboard)) + rows(self.place) - rows(self.scroll)) as f32
+    }
 }
 
 /// Single projected piano key state for rendering.
@@ -637,10 +666,23 @@ impl VisualizerProjector {
         let y_key = self.layout.keyboard_top_y();
         let time_span_us = (f64::from(self.config.time_span_sec) * 1_000_000.0).max(1.0);
         let px_per_us = f64::from(y_key) / time_span_us;
+        // Markers slide over the far edge instead of appearing on it.
+        let edge_us = if strings {
+            f64::from(EDGE) / px_per_us
+        } else {
+            0.
+        };
         let spill_suppressed = matches!(
             self.config.background_mode,
             BackgroundMode::ChromaKey { .. }
         );
+        // The narrowest lane sets the size of every string.
+        let gauge = self
+            .layout
+            .keys()
+            .iter()
+            .map(|key| lane_on(key).1)
+            .fold(f32::INFINITY, f32::min);
 
         out.viewport = self.viewport;
         out.visual_time_us = smf_visual_time_us.unwrap_or(live_now_us);
@@ -716,17 +758,40 @@ impl VisualizerProjector {
                 Some(end) => visual_time_us >= note.start_us && visual_time_us < end,
             };
 
+            let source = (
+                is_live,
+                note.computer,
+                note.part_index,
+                if self.config.coloring_mode == ColoringMode::Channel {
+                    note.channel
+                } else {
+                    0
+                },
+            );
+            if strings {
+                // Also notes out of view, which others may have joined.
+                let ago = |time: f64| (t_vis_f - time) / speed.max(0.01);
+                out.lanes.push(Lane {
+                    pitch: note.pitch,
+                    source,
+                    struck: ago(start_f),
+                    released: note.end_us.map_or(f64::NEG_INFINITY, |_| ago(end_f)),
+                    bar: None,
+                    contact: None,
+                });
+            }
+
             // Rising mode shows zero lookahead (future notes with start_us > visual_time_us are hidden).
             if flow_mode == FlowMode::Rising && note.start_us > visual_time_us {
                 continue;
             }
 
             let overlaps = match flow_mode {
-                FlowMode::Falling => start_f < window_end_f && end_f > window_start_f,
+                FlowMode::Falling => start_f < window_end_f + edge_us && end_f > window_start_f,
                 FlowMode::Rising => {
                     // Active held notes with start_us == visual_time_us have zero height initially
                     // but still highlight the key immediately.
-                    start_f <= window_end_f && (end_f > window_start_f || is_active_hit)
+                    start_f <= window_end_f && (end_f > window_start_f - edge_us || is_active_hit)
                 }
             };
 
@@ -825,18 +890,14 @@ impl VisualizerProjector {
             let clipped_top = raw_y_top.clamp(0.0, f64::from(y_key)) as f32;
             let clipped_bottom = raw_y_bottom.clamp(0.0, f64::from(y_key)) as f32;
             let bar_height = clipped_bottom - clipped_top;
+            let shown = bar_height > 0. || (strings && overlaps && clipped_bottom <= 0.);
 
-            let inset = if key_geom.is_black {
-                (key_geom.rect.width * 0.04).min(1.0)
-            } else {
-                (key_geom.rect.width * 0.06).min(1.5)
-            };
-            let bar_x = key_geom.rect.x + inset;
-            let bar_w = (key_geom.rect.width - 2.0 * inset).max(1.0);
+            let (bar_x, bar_w) = lane_on(key_geom);
             if strings {
                 let contact = (is_active_hit || light >= 0.01).then(|| PartContact {
                     x: bar_x,
                     width: bar_w,
+                    gauge,
                     pitch: note.pitch,
                     part_index: note.part_index,
                     live: is_live,
@@ -845,40 +906,18 @@ impl VisualizerProjector {
                     color: fill_rgba,
                     power: light,
                     marker: note.style.marker_at(index),
+                    source,
                 });
-                if bar_height > 0. || contact.is_some() {
-                    let (near, far) = match flow_mode {
-                        FlowMode::Rising => (
-                            visual_time_us.saturating_sub(effective_end_us),
-                            visual_time_us.saturating_sub(note.start_us),
-                        ),
-                        FlowMode::Falling => (
-                            note.start_us.saturating_sub(visual_time_us),
-                            effective_end_us.saturating_sub(visual_time_us),
-                        ),
-                    };
-                    out.lanes.push(Lane {
-                        pitch: note.pitch,
-                        source: (
-                            is_live,
-                            note.computer,
-                            note.part_index,
-                            if self.config.coloring_mode == ColoringMode::Channel {
-                                note.channel
-                            } else {
-                                0
-                            },
-                        ),
-                        near: if contact.is_some() { 0 } else { near },
-                        far,
-                        bar: (bar_height > 0.).then_some(out.note_bars.len()),
-                        contact,
-                    });
+                if let Some(lane) = out.lanes.last_mut() {
+                    lane.bar = shown.then_some(out.note_bars.len());
+                    lane.contact = contact;
                 }
             }
-            if bar_height <= 0. {
+            if !shown {
                 continue;
             }
+            let rising = flow_mode == FlowMode::Rising;
+            let toward = if rising { 1. } else { -1. };
             // Brightness alone hardly tells medium strikes apart. Strings show
             // the strike with their markers and need the full lane.
             let (bar_x, bar_w) = if strings {
@@ -901,31 +940,34 @@ impl VisualizerProjector {
                 outer_glow_rgba,
                 outer_glow_radius_px,
                 is_active_hit,
-                trace: envelope.map(|e| {
-                    e.trace(
+                start_us: note.start_us,
+                rising,
+                place: toward * start_f * px_per_us,
+                scroll: toward * t_vis_f * px_per_us,
+                trace: envelope.map(|e| StringTrace {
+                    gauge,
+                    ..e.trace(
                         flow_mode,
                         self.config.coloring_mode,
                         is_live,
                         visual_time_us,
-                        time_span_us as u64,
-                        bar_height,
+                        y_key,
+                        px_per_us,
                     )
                 }),
             });
         }
 
         if strings {
-            separate_parts(&mut out.lanes, &mut out.note_bars, &mut out.contacts);
+            separate_parts(&out.lanes, &mut out.note_bars, &mut out.contacts);
             out.lanes.clear();
         }
 
-        // Only the white/black layering matters. Partition in place in linear time.
-        let mut white_count = 0;
-        for index in 0..out.note_bars.len() {
-            if !out.note_bars[index].is_black_key {
-                out.note_bars.swap(white_count, index);
-                white_count += 1;
-            }
+        // Black keys lie over white ones, and a later strike over earlier ones.
+        out.note_bars
+            .sort_unstable_by_key(|bar| (bar.is_black_key, bar.pitch, bar.start_us));
+        if strings {
+            set_apart(&mut out.note_bars);
         }
 
         // Populate all 88 keyboard keys.

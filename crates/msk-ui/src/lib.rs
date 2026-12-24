@@ -84,6 +84,10 @@ pub fn launch_gui_app(initial_midi_path: Option<PathBuf>) {
                 is_minimizable: true,
                 window_min_size: Some(size(px(960.0), px(580.0))),
                 window_background: WindowBackgroundAppearance::Opaque,
+                // The player watches this window while OBS or another app is in
+                // front. GPUI would drop it to 30 pictures per second.
+                inactive_frame_interval: None,
+                low_power_frame_interval: None,
                 ..Default::default()
             };
 

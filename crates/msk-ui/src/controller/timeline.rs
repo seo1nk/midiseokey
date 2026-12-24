@@ -176,7 +176,47 @@ impl Transport {
     }
 }
 
+/// Evens out when a window gets to draw. The screen shows pictures at a steady
+/// rate, but the call to draw each one comes a little early or late.
+#[derive(Default)]
+struct Pace(Option<f64>);
+
+impl Pace {
+    fn frame(&mut self, now: u64, interval: Option<Duration>) -> u64 {
+        let now = now as f64;
+        let even = self.0.zip(interval).and_then(|(last, interval)| {
+            let step = interval.as_secs_f64() * 1e6;
+            let steps = ((now - last) / step).round();
+            // After a pause there is no rhythm to keep.
+            (step > 0. && (0.0..8.).contains(&steps)).then(|| {
+                let expected = last + steps * step;
+                expected + (now - expected) * 0.1
+            })
+        });
+        let even = even.unwrap_or(now);
+        self.0 = Some(even);
+        even.round() as u64
+    }
+}
+
+/// Some devices ask for a different amount of sound each time, and their
+/// reported delay swings with it. Notes must not swing along.
+#[derive(Default)]
+struct Route(Option<f64>);
+
+impl Route {
+    fn settle(&mut self, route_us: u64) -> u64 {
+        let new = route_us as f64;
+        let old = self.0.filter(|old| (new - old).abs() < 25_000.);
+        let settled = old.map_or(new, |old| old + (new - old) * 0.02);
+        self.0 = Some(settled);
+        settled.round() as u64
+    }
+}
+
 pub(super) struct Display {
+    pace: Pace,
+    route: Route,
     live_time: Option<u64>,
     pub song_time: Option<u64>,
     speed: f64,
@@ -191,6 +231,8 @@ pub(super) struct Display {
 impl Default for Display {
     fn default() -> Self {
         Self {
+            pace: Pace::default(),
+            route: Route::default(),
             live_time: None,
             song_time: None,
             speed: 1.,
@@ -262,7 +304,9 @@ impl Display {
             }
         }
         self.target = f32::from(cc64) / 127.;
-        if let Some(last) = self.last_tick.replace(tick.now) {
+        let last = self.last_tick;
+        self.last_tick = last.max(Some(tick.now));
+        if let Some(last) = last {
             let elapsed = tick.now.saturating_sub(last) as f32 * 1e-6;
             // After rest the pedal has only just moved. After a stall, such as
             // the computer sleeping, the glow must catch up at once.
@@ -416,6 +460,30 @@ impl Timeline {
             .max(msk_scene::CHORD_PAST_US);
         self.history.prune_before(oldest.saturating_sub(keep));
         self.awake = self.active() || self.local.song_time.is_some();
+    }
+
+    /// Moves one display to the picture that its window is about to draw. A
+    /// position from the timer would be up to a tick old, by a different amount
+    /// each time, and the notes would advance in uneven steps.
+    pub fn present(
+        &mut self,
+        target: DisplayTarget,
+        tick: &Tick<'_>,
+        mut timing: Timing,
+        interval: Option<Duration>,
+    ) {
+        let (display, pdc) = match (target, &mut self.capture) {
+            (DisplayTarget::ViewOnly, Some(view)) => (view, &self.capture_pdc),
+            _ => (&mut self.local, &self.local_pdc),
+        };
+        let shared = Performance {
+            history: &self.history,
+            transport: &self.transport,
+            awake: self.awake,
+        };
+        timing.route_us = display.route.settle(timing.route_us);
+        let now = display.pace.frame(tick.now, interval);
+        display.advance(timing, pdc, &Tick { now, ..*tick }, &shared);
     }
 
     fn display(&self, target: DisplayTarget) -> &Display {

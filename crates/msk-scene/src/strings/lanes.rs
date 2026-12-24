@@ -10,6 +10,8 @@ pub struct PartContact {
     pub x: f32,
     /// Width of the lane in display points.
     pub width: f32,
+    /// Width that the marker is drawn for, equal on black and white keys.
+    pub gauge: f32,
     /// MIDI key.
     pub pitch: u8,
     /// Part within its source.
@@ -26,86 +28,130 @@ pub struct PartContact {
     pub power: f32,
     /// Part marker for a pressed key.
     pub marker: Marker,
+    pub(crate) source: Source,
 }
 
-/// Distances from the keyboard in timeline microseconds. Using time instead of
-/// rounded pixels gives identical overlaps in different sized windows.
+/// Who plays a string: live layer, computer keyboard, part, optional channel
+/// subdivision.
+pub(crate) type Source = (bool, bool, u16, u8);
+
+/// A note on its key. Both times count back from now in real microseconds, so
+/// that they compare across windows and between playback and live playing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Lane {
     pub pitch: u8,
-    // Live layer, computer keyboard, part, optional channel subdivision.
-    pub source: (bool, bool, u16, u8),
-    pub near: u64,
-    pub far: u64,
+    pub source: Source,
+    pub struck: f64,
+    /// Not reached yet while the key is down.
+    pub released: f64,
     pub bar: Option<usize>,
     pub contact: Option<PartContact>,
+}
+
+/// A player who follows the song strikes a little before or after it.
+const TOGETHER_US: f64 = 100_000.;
+
+impl Lane {
+    /// Whether another source holds the key at the strike of `self`.
+    fn joins(&self, other: &Self) -> bool {
+        let (live, other_live) = (self.source.0, other.source.0);
+        if self.pitch != other.pitch || self.source == other.source || (other_live && !live) {
+            return false;
+        }
+        let strike = if live && !other_live {
+            self.struck - TOGETHER_US
+        } else {
+            self.struck
+        };
+        other.struck >= strike && other.released < self.struck
+    }
+}
+
+/// Parts that hold the same key share its width.
+///
+/// The place of a string is settled at its strike by the notes that sound then,
+/// and the file never makes way for live playing. A later note or a pedal tail
+/// must not change a string that is already on its way.
+pub(crate) fn separate_parts(
+    lanes: &[Lane],
+    bars: &mut [ProjectedNoteBar],
+    contacts: &mut Vec<PartContact>,
+) {
+    // Ordinary solo playing, including fast repetitions, compares nothing.
+    let mut seen = [None; 128];
+    let mut shared = 0_u128;
+    for lane in lanes {
+        let last = seen[usize::from(lane.pitch)].replace(lane.source);
+        if last.is_some_and(|last| last != lane.source) {
+            shared |= 1 << lane.pitch;
+        }
+    }
+    let mut owners = [None::<usize>; 128];
+    for lane in lanes {
+        if lane.bar.is_none() && lane.contact.is_none() {
+            continue;
+        }
+        let mut contact = lane.contact;
+        if shared & (1 << lane.pitch) != 0 {
+            // Parts of the same layer, and parts of the song beside live ones.
+            let (mut before, mut count, mut song) = (0, 1, 0);
+            for (n, other) in lanes.iter().enumerate() {
+                let counted = |old: &Lane| old.source == other.source && lane.joins(old);
+                if !lane.joins(other) || lanes[..n].iter().any(counted) {
+                    continue;
+                }
+                if other.source.0 == lane.source.0 {
+                    count += 1;
+                    before += usize::from(other.source < lane.source);
+                } else {
+                    song += 1;
+                }
+            }
+            let fit = |x: &mut f32, width: &mut f32, gauge: &mut f32| {
+                // The song keeps its place, so live parts share the last lane.
+                let lane = *width / (song + 1) as f32;
+                *width = lane / count as f32;
+                *gauge /= ((song + 1) * count) as f32;
+                *x += lane * song as f32 + *width * before as f32;
+            };
+            if let Some(index) = lane.bar {
+                let ProjectedNoteBar { rect, trace, .. } = &mut bars[index];
+                if let Some(trace) = trace {
+                    fit(&mut rect.x, &mut rect.width, &mut trace.gauge);
+                }
+            }
+            if let Some(contact) = &mut contact {
+                fit(&mut contact.x, &mut contact.width, &mut contact.gauge);
+            }
+        }
+        // Repeated strikes on one part still have just one key contact.
+        let Some(contact) = contact else {
+            continue;
+        };
+        let owner = if shared & (1 << lane.pitch) == 0 {
+            owners[usize::from(lane.pitch)]
+        } else {
+            contacts
+                .iter()
+                .position(|c| (c.pitch, c.source) == (contact.pitch, contact.source))
+        };
+        if let Some(index) = owner {
+            if priority(&contact, &contacts[index]).is_gt() {
+                contacts[index] = contact;
+            }
+        } else {
+            owners[usize::from(lane.pitch)] = Some(contacts.len());
+            contacts.push(contact);
+        }
+    }
+    // A pressed key shows above the tail of the part that held it before.
+    if shared != 0 {
+        contacts.sort_unstable_by_key(|c| (c.pitch, c.pressed, c.source));
+    }
 }
 
 fn priority(a: &PartContact, b: &PartContact) -> std::cmp::Ordering {
     a.pressed
         .cmp(&b.pressed)
         .then_with(|| a.power.total_cmp(&b.power))
-}
-
-/// Overlapping intervals, including a tail extending to the keyboard, share
-/// the key width. Keep the original physical length of every visible string.
-pub(crate) fn separate_parts(
-    lanes: &mut [Lane],
-    bars: &mut [ProjectedNoteBar],
-    contacts: &mut Vec<PartContact>,
-) {
-    // Ordinary solo playing, including fast repetitions, needs no sorting.
-    let mut seen = [None; 128];
-    if !lanes.iter().any(|l| {
-        seen[l.pitch as usize]
-            .replace(l.source)
-            .is_some_and(|prev| prev != l.source)
-    }) {
-        let mut by_pitch: [Option<usize>; 128] = [None; 128];
-        for contact in lanes.iter().filter_map(|l| l.contact) {
-            let slot = &mut by_pitch[contact.pitch as usize];
-            if let Some(index) = *slot {
-                if priority(&contact, &contacts[index]).is_gt() {
-                    contacts[index] = contact;
-                }
-            } else {
-                *slot = Some(contacts.len());
-                contacts.push(contact);
-            }
-        }
-        return;
-    }
-    lanes.sort_unstable_by_key(|l| (l.pitch, l.near));
-    let mut start = 0;
-    while start < lanes.len() {
-        let mut far = lanes[start].far;
-        let mut end = start + 1;
-        while end < lanes.len()
-            && lanes[end].pitch == lanes[start].pitch
-            && (lanes[end].near < far || lanes[end].near == 0)
-        {
-            far = far.max(lanes[end].far);
-            end += 1;
-        }
-        let group = &mut lanes[start..end];
-        group.sort_unstable_by_key(|l| l.source);
-        let same = |a: &Lane, b: &Lane| a.source == b.source;
-        let count = group.chunk_by(same).count() as f32;
-        for (i, part) in group.chunk_by(same).enumerate() {
-            let fit = |x: &mut f32, width: &mut f32| {
-                *width /= count;
-                *x += *width * i as f32;
-            };
-            for index in part.iter().filter_map(|l| l.bar) {
-                let rect = &mut bars[index].rect;
-                fit(&mut rect.x, &mut rect.width);
-            }
-            // Repeated strikes on one part still have just one key contact.
-            if let Some(mut contact) = part.iter().filter_map(|l| l.contact).max_by(priority) {
-                fit(&mut contact.x, &mut contact.width);
-                contacts.push(contact);
-            }
-        }
-        start = end;
-    }
 }

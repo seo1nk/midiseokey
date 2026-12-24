@@ -28,6 +28,7 @@ pub(super) struct Assignments {
     editing: Option<(usize, usize, String)>,
     renaming: Option<(usize, Entity<PartName>)>,
     _activity: gpui::Task<()>,
+    _hold: std::sync::Arc<()>,
 }
 
 fn role(layout: &InputLayout, id: &str) -> Role {
@@ -140,6 +141,7 @@ impl ControlWindowView {
             ctrl.release_pc_keys(cx);
             ctrl.refresh_inputs(cx).err().map(|e| e.to_string())
         });
+        let hold = self.controller.update(cx, |ctrl, _| ctrl.hold_inputs());
         let layout = self.controller.read(cx).input_layout.clone();
         let activity = cx.spawn(async move |this, cx| {
             let mut last = Vec::new();
@@ -172,6 +174,7 @@ impl ControlWindowView {
             editing: None,
             renaming: None,
             _activity: activity,
+            _hold: hold,
         });
         cx.notify();
     }
@@ -524,7 +527,7 @@ impl ControlWindowView {
         }
         if ports.is_empty() {
             devices = devices.child(caption(
-                "Connect a MIDI keyboard or pedal, then choose Refresh.",
+                "Connect a MIDI keyboard or pedal. It appears here within a second.",
             ));
         }
         for (i, port) in ports.iter().enumerate().take(available) {

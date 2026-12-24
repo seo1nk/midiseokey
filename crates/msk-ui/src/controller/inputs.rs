@@ -2,49 +2,182 @@
 //! before detaching old routes. Unchanged keyboards keep their queues and keys.
 use super::*;
 use crossbeam_utils::atomic::AtomicCell;
+use msk_core::ParsedMidiMessage;
 use msk_core::routing::InputRouter;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU16, AtomicU64};
 
 type AudioPush = Box<dyn FnMut(TimestampedMidiEvent) + Send>;
 
 struct Sink {
     router: InputRouter,
     fanout: HardwareMidiFanout<AudioPush>,
+    port: u16,
+    strikes: Strikes,
+    /// Notes struck before the part existed sound, show and record from here.
+    since: u64,
+    /// Events that arrived while no sink was installed.
+    inbox: Option<Inbox>,
+}
+
+type Inbox = rtrb::Consumer<TimestampedMidiEvent>;
+
+impl Sink {
+    /// Runs on the MIDI callback, or on the UI thread before the callback can
+    /// see this sink. Neither allocates nor waits.
+    fn pass(&mut self, mut event: TimestampedMidiEvent) {
+        if let Some(pitch) = struck_key(event) {
+            self.strikes[usize::from(pitch)].store(event.monotonic_us, Ordering::Release);
+        }
+        event.port_id = self.port;
+        event.monotonic_us = event.monotonic_us.max(self.since);
+        let Self { router, fanout, .. } = self;
+        router.route(event, |routed| fanout.push(routed));
+    }
+
+    fn catch_up(&mut self) {
+        while let Some(event) = self.inbox.as_mut().and_then(|inbox| inbox.pop().ok()) {
+            self.pass(event);
+        }
+    }
+}
+
+const fn port_id(slot: usize) -> u16 {
+    slot as u16 + 1
 }
 
 type Dispatch = Arc<AtomicCell<Option<Box<Sink>>>>;
 
+/// When each key was last struck on an assigned device.
+pub(super) type Strikes = Arc<[AtomicU64; 128]>;
+
+pub(super) fn strikes() -> Strikes {
+    Arc::new(std::array::from_fn(|_| AtomicU64::new(0)))
+}
+
+/// One press can reach the computer through two ports of a keyboard. The same
+/// pitch this close together counts as one press.
+const ECHO_US: u64 = 10_000;
+
+/// A new table for a device that keeps its queues and held notes.
+#[derive(Default)]
+struct Reroute {
+    next: AtomicCell<Option<InputRouter>>,
+    /// The table it replaced, left for the UI thread to free.
+    spent: AtomicCell<Option<InputRouter>>,
+}
+
+/// One open port. Without a sink its events wait in the inbox.
 struct Endpoint {
     device: HardwareMidiInput,
     dispatch: Dispatch,
+    reroute: Arc<Reroute>,
     activity: Arc<AtomicU64>,
+    /// Source channels seen since the port was opened.
+    channels: Arc<AtomicU16>,
+    inbox: Option<Inbox>,
+    /// The callback found no sink and used the inbox.
+    late: Arc<AtomicBool>,
+    /// Taken from the inbox while deciding whether to add this device.
+    recent: Vec<TimestampedMidiEvent>,
 }
 
 impl Endpoint {
-    fn open(port: &MidiPortInfo, slot: usize, clock: MonotonicClock) -> Result<Self, UiError> {
+    fn open(port: &MidiPortInfo, clock: MonotonicClock) -> Result<Self, UiError> {
         let dispatch: Dispatch = Arc::default();
         let output = dispatch.clone();
+        let reroute: Arc<Reroute> = Arc::default();
+        let tables = reroute.clone();
+        let channels = Arc::new(AtomicU16::new(0));
+        let seen = channels.clone();
         let activity = Arc::new(AtomicU64::new(0));
         let last = activity.clone();
+        let late = Arc::new(AtomicBool::new(false));
+        let missed = late.clone();
+        let (mut waiting, inbox) = rtrb::RingBuffer::new(256);
         // A pointer-sized exchange lets an already-open device accept a new
         // routing table without a second OS connection or a callback lock.
-        let device =
-            HardwareMidiInput::connect_endpoint(port, slot as u16 + 1, clock, move |event| {
-                if event.channel().is_none() {
-                    return;
+        let device = HardwareMidiInput::connect_endpoint(port, 0, clock, move |event| {
+            let Some(channel) = event.channel() else {
+                return;
+            };
+            seen.fetch_or(1 << channel, Ordering::Relaxed);
+            last.store(event.monotonic_us, Ordering::Relaxed);
+            if let Some(mut sink) = output.take() {
+                if let Some(next) = tables.next.take() {
+                    let spent = std::mem::replace(&mut sink.router, next);
+                    tables.spent.store(Some(spent));
                 }
-                last.store(event.monotonic_us, Ordering::Relaxed);
+                sink.catch_up();
+                sink.pass(event);
+                output.store(Some(sink));
+            } else {
+                let _ = waiting.push(event);
+                missed.store(true, Ordering::Release);
+                // A sink installed just now has not seen this event.
                 if let Some(mut sink) = output.take() {
-                    let Sink { router, fanout } = sink.as_mut();
-                    router.route(event, |routed| fanout.push(routed));
+                    sink.catch_up();
                     output.store(Some(sink));
                 }
-            })?;
+            }
+        })?;
         Ok(Self {
             device,
             dispatch,
+            reroute,
             activity,
+            channels,
+            inbox: Some(inbox),
+            late,
+            recent: Vec::new(),
         })
+    }
+
+    /// Takes effect with the next event. Nothing held is released.
+    fn change_routes(&self, router: InputRouter) {
+        self.reroute.spent.take();
+        self.reroute.next.store(Some(router));
+    }
+
+    /// Hands over to the callback without losing or reordering an event.
+    fn connect(&mut self, mut sink: Box<Sink>) {
+        self.reroute.next.take();
+        sink.inbox = self.inbox.take();
+        for event in self.recent.drain(..) {
+            sink.pass(event);
+        }
+        loop {
+            self.late.store(false, Ordering::Release);
+            sink.catch_up();
+            self.dispatch.store(Some(sink));
+            if !self.late.load(Ordering::Acquire) {
+                return;
+            }
+            // Something arrived in between. If the callback holds the sink, it
+            // has seen to that itself.
+            match self.dispatch.take() {
+                Some(back) => sink = back,
+                None => return,
+            }
+        }
+    }
+
+    fn collect(&mut self) {
+        if let Some(inbox) = &mut self.inbox {
+            while let Ok(event) = inbox.pop() {
+                self.recent.push(event);
+            }
+        }
+    }
+}
+
+fn struck_key(event: TimestampedMidiEvent) -> Option<u8> {
+    match event.parse() {
+        ParsedMidiMessage::NoteOn {
+            pitch,
+            velocity: 1..,
+            ..
+        } => Some(pitch & 127),
+        _ => None,
     }
 }
 
@@ -86,6 +219,88 @@ pub(crate) fn unique_port<'a>(ports: &'a [MidiPortInfo], id: &str) -> Option<&'a
     let mut matches = ports.iter().filter(|port| port.id == id);
     let port = matches.next()?;
     matches.next().is_none().then_some(port)
+}
+
+/// Extra ports of a keyboard that carry its buttons, faders or a DIN socket.
+/// Buttons arrive as notes there and must not pass for keys. Cables between
+/// apps count too: they would repeat what a keyboard already sends.
+pub(super) fn side_port(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        let word = word.to_uppercase();
+        let numbered = word
+            .strip_prefix("MIDIIN")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        numbered
+            || word.starts_with("IAC")
+            || ["DINTHRU", "MCU", "HUI", "DAW", "ALV", "CTRL", "LOOPMIDI"].contains(&word.as_str())
+    })
+}
+
+/// An unassigned port, open to notice that someone plays on it.
+pub(super) struct Listener {
+    id: String,
+    /// Another app may own the port. It counts as tried until it returns.
+    endpoint: Option<Endpoint>,
+}
+
+/// Leaves out the notes. A pedal that is down still counts for the next one.
+fn forget_notes(events: &mut Vec<TimestampedMidiEvent>) {
+    let mut pedals: Vec<TimestampedMidiEvent> = Vec::new();
+    for event in events.drain(..) {
+        if let ParsedMidiMessage::ControlChange {
+            controller: 64 | 66 | 67,
+            value,
+            ..
+        } = event.parse()
+        {
+            pedals.retain(|p| p.bytes[..2] != event.bytes[..2]);
+            if value > 0 {
+                pedals.push(event);
+            }
+        }
+    }
+    *events = pedals;
+}
+
+/// The device someone plays that does not echo an assigned one. A strike waits
+/// until its echo has had time to arrive.
+fn played(
+    waiting: &mut [&mut Vec<TimestampedMidiEvent>],
+    assigned: &Strikes,
+    now: u64,
+) -> Option<usize> {
+    for (i, events) in waiting.iter_mut().enumerate() {
+        let mut due = false;
+        events.retain(|event| {
+            let Some(pitch) = struck_key(*event) else {
+                return true;
+            };
+            let at = event.monotonic_us;
+            let last = assigned[usize::from(pitch)].load(Ordering::Acquire);
+            let echo = last.abs_diff(at) < ECHO_US;
+            due |= !echo && now.saturating_sub(at) >= ECHO_US;
+            !echo
+        });
+        if due {
+            return Some(i);
+        }
+        if !events.iter().any(|event| struck_key(*event).is_some()) {
+            forget_notes(events);
+        }
+    }
+    None
+}
+
+/// Playing a device adds it, except after someone turned it off. One that was
+/// removed while unplugged is only forgotten.
+fn remember_ignored(old: &InputLayout, new: &mut InputLayout, ports: &[MidiPortInfo]) {
+    let wanted: Vec<String> = devices(new).into_iter().map(str::to_owned).collect();
+    for id in devices(old) {
+        if unique_port(ports, id).is_some() && !new.ignored.iter().any(|i| i == id) {
+            new.ignored.push(id.to_owned());
+        }
+    }
+    new.ignored.retain(|id| !wanted.contains(id));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,10 +373,135 @@ impl AppController {
     }
 
     pub(crate) fn input_activity(&self, id: &str) -> Option<bool> {
-        self.inputs.iter().find(|i| i.id() == id).map(|input| {
-            let last = input.endpoint.activity.load(Ordering::Relaxed);
+        let recent = |activity: &AtomicU64| {
+            let last = activity.load(Ordering::Relaxed);
             last != 0 && self.clock.now_us().saturating_sub(last) < 350_000
+        };
+        let assigned = self.inputs.iter().find(|i| i.id() == id);
+        assigned
+            .map(|input| recent(&input.endpoint.activity))
+            .or_else(|| {
+                let listener = self.listeners.iter().find(|l| l.id == id)?;
+                recent(&listener.endpoint.as_ref()?.activity).then_some(true)
+            })
+    }
+
+    /// Until the returned value is dropped, playing adds no parts. Someone is
+    /// editing the assignments and may press keys to tell devices apart.
+    pub(crate) fn hold_inputs(&mut self) -> Arc<()> {
+        let hold = Arc::new(());
+        self.arranging = Arc::downgrade(&hold);
+        hold
+    }
+
+    pub(super) fn arranging(&self) -> bool {
+        self.arranging.strong_count() > 0
+    }
+
+    /// The device was picked by the app and nobody has touched it.
+    pub(super) fn only_guessed(&self) -> bool {
+        let silent = |i: &LiveInput| i.endpoint.activity.load(Ordering::Relaxed) == 0;
+        self.auto_inputs && self.inputs.iter().all(silent)
+    }
+
+    /// Whether an assigned device is there but not open.
+    pub(super) fn can_open_more(&self, layout: &InputLayout) -> bool {
+        devices(layout).into_iter().any(|id| {
+            unique_port(&self.midi_ports, id).is_some() && !self.inputs.iter().any(|i| i.id() == id)
         })
+    }
+
+    /// Watches the devices without a part, so that playing one adds it. A setup
+    /// with every device off stays off.
+    pub(super) fn listen_for_keyboards(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_inputs && self.input_layout.parts.is_empty() {
+            self.stop_listening();
+            return;
+        }
+        let ports = &self.midi_ports;
+        let ignored = &self.input_layout.ignored;
+        let welcome = |id: &String| unique_port(ports, id).is_some() && !ignored.contains(id);
+        self.listeners.retain(|l| welcome(&l.id));
+        for port in ports {
+            let known = self.listeners.iter().any(|l| l.id == port.id)
+                || self.inputs.iter().any(|i| i.id() == port.id);
+            if !known && !side_port(&port.name) && welcome(&port.id) {
+                self.listeners.push(Listener {
+                    id: port.id.clone(),
+                    endpoint: Endpoint::open(port, self.clock).ok(),
+                });
+            }
+        }
+        if self.listeners.is_empty() {
+            self.stop_listening();
+        } else if self.listen_task.is_none() {
+            self.listen_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(8))
+                        .await;
+                    if this.update(cx, |ctrl, cx| ctrl.adopt_played(cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn stop_listening(&mut self) {
+        self.listeners.clear();
+        self.listen_task = None;
+    }
+
+    fn adopt_played(&mut self, cx: &mut Context<Self>) {
+        let (arranging, recording) = (self.arranging(), self.is_recording());
+        let mut open: Vec<_> = self
+            .listeners
+            .iter_mut()
+            .filter_map(|l| Some((&l.id, l.endpoint.as_mut()?)))
+            .collect();
+        let mut waiting = Vec::new();
+        for (_, endpoint) in &mut open {
+            endpoint.collect();
+            waiting.push(&mut endpoint.recent);
+        }
+        let Some(index) = played(&mut waiting, &self.strikes, self.clock.now_us()) else {
+            return;
+        };
+        let found = unique_port(&self.midi_ports, open[index].0).cloned();
+        if arranging || recording {
+            forget_notes(&mut open[index].1.recent);
+        }
+        let Some(port) = found.filter(|_| !arranging) else {
+            return;
+        };
+        cx.notify();
+        if recording {
+            self.status_message = format!("Stop recording, then play {} to add it", port.name);
+            return;
+        }
+        // The port that was only a guess makes way for the keyboard.
+        let mut layout = if self.only_guessed() {
+            InputLayout::default()
+        } else {
+            self.input_layout.clone()
+        };
+        msk_core::part::ensure_keyboard(&mut layout.parts, &port.id, &port.name);
+        if let Err(error) = self.reconnect_inputs(layout, cx) {
+            for endpoint in self
+                .listeners
+                .iter_mut()
+                .filter_map(|l| l.endpoint.as_mut())
+            {
+                forget_notes(&mut endpoint.recent);
+            }
+            self.status_message = format!("Cannot add {} ({error})", port.name);
+        } else if self.inputs.iter().any(|i| i.id() == port.id) {
+            if self.inputs.len() > 1 {
+                self.status_message = format!("Added {}", port.name);
+            }
+            self.save_inputs();
+        }
     }
 
     fn watch_inputs(&mut self, cx: &mut Context<Self>) {
@@ -247,7 +587,7 @@ impl AppController {
             if unique_port(&self.midi_ports, self.inputs[i].id()).is_none() {
                 let mut input = self.inputs.remove(i);
                 self.status_message = format!("Disconnected {}", input.endpoint.device.port_name());
-                let port = input.endpoint.device.port_id();
+                let port = port_id(input.slot);
                 drop(input.endpoint);
                 self.release_input(input.slot, port, input.visual, &mut input.held)?;
                 changed = true;
@@ -294,9 +634,10 @@ impl AppController {
 
     pub(crate) fn apply_inputs(
         &mut self,
-        layout: InputLayout,
+        mut layout: InputLayout,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        remember_ignored(&self.input_layout, &mut layout, &self.midi_ports);
         self.activate_inputs(layout, Activation::Apply, cx)?;
         self.save_inputs();
         Ok(())
@@ -332,6 +673,7 @@ impl AppController {
         let previous = devices(&self.input_layout);
         let mut pending = Vec::new();
         let mut unchanged = Vec::new();
+        let mut rerouted = Vec::new();
         let mut reserved = [false; 16];
         for input in &self.inputs {
             if wanted.contains(&input.id()) {
@@ -341,10 +683,17 @@ impl AppController {
         for id in wanted {
             let router = layout.router(id)?;
             if let Some(old) = self.inputs.iter().find(|i| i.id() == id) {
-                if old.has_audio == self.audio.is_some()
-                    && self.input_layout.router(id)?.same_routes(&router)
-                {
+                let current = self.input_layout.router(id)?;
+                let used = old.endpoint.channels.load(Ordering::Relaxed);
+                if old.has_audio != self.audio.is_some() {
+                    pending.push((id, old.slot, router, None));
+                } else if current.same_routes(&router) {
                     unchanged.push(id);
+                } else if current.same_routes_on(&router, used) {
+                    // A second keyboard gives the first one's part a fixed
+                    // channel. Notes held on it go on sounding.
+                    unchanged.push(id);
+                    rerouted.push((old.slot, router));
                 } else {
                     pending.push((id, old.slot, router, None));
                 }
@@ -361,7 +710,10 @@ impl AppController {
                     .iter()
                     .position(|used| !used)
                     .ok_or("Too many inputs")?;
-                let endpoint = match Endpoint::open(port, slot, self.clock) {
+                // Someone may be playing on it already. Keep that connection.
+                let listening = self.listeners.iter().position(|l| l.id == id);
+                let ready = listening.and_then(|i| self.listeners.remove(i).endpoint);
+                let endpoint = match ready.map_or_else(|| Endpoint::open(port, self.clock), Ok) {
                     Ok(endpoint) => endpoint,
                     Err(error) if mode == Activation::Restore => {
                         open_warning = Some(format!("Cannot open {} ({error})", port.name));
@@ -399,13 +751,8 @@ impl AppController {
                 continue;
             }
             let mut old = self.inputs.remove(i);
-            self.release_input(
-                old.slot,
-                old.endpoint.device.port_id(),
-                old.visual,
-                &mut old.held,
-            )
-            .map_err(|e| e.to_string())?;
+            self.release_input(old.slot, port_id(old.slot), old.visual, &mut old.held)
+                .map_err(|e| e.to_string())?;
             if let Some(change) = pending
                 .iter_mut()
                 .find(|p| p.1 == old.slot && p.0 == old.endpoint.device.endpoint_id())
@@ -425,8 +772,13 @@ impl AppController {
         if let Some((handle, _)) = &mut self.audio {
             handle.set_hardware_mix(layout.hardware_mix());
         }
+        for (slot, router) in rerouted {
+            if let Some(input) = self.inputs.iter().find(|i| i.slot == slot) {
+                input.endpoint.change_routes(router);
+            }
+        }
         for (_, slot, router, endpoint) in pending {
-            let endpoint = endpoint.ok_or("MIDI endpoint is unavailable")?;
+            let mut endpoint = endpoint.ok_or("MIDI endpoint is unavailable")?;
             let audio: AudioPush = if let Some((handle, _)) = &mut self.audio {
                 Box::new(
                     handle
@@ -438,12 +790,17 @@ impl AppController {
             };
             let recording = self
                 .recorder
-                .connect_at(slot, endpoint.device.port_id(), self.clock.now_us())
+                .connect_at(slot, port_id(slot), self.clock.now_us())
                 .map_err(|e| e.to_string())?;
             let (fanout, visual) = HardwareMidiFanout::new(audio, recording, 2048);
-            endpoint
-                .dispatch
-                .store(Some(Box::new(Sink { router, fanout })));
+            endpoint.connect(Box::new(Sink {
+                router,
+                fanout,
+                port: port_id(slot),
+                strikes: self.strikes.clone(),
+                since: self.clock.now_us(),
+                inbox: None,
+            }));
             self.inputs.push(LiveInput {
                 endpoint,
                 slot,
@@ -465,6 +822,126 @@ impl AppController {
         });
         self.watch_inputs(cx);
         cx.notify();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keyboards(ids: &[&str]) -> InputLayout {
+        let mut layout = InputLayout::default();
+        for id in ids {
+            msk_core::part::ensure_keyboard(&mut layout.parts, id, id);
+        }
+        layout
+    }
+
+    #[test]
+    fn a_struck_key_adds_its_device_but_not_an_echo() {
+        let on = |at, pitch| TimestampedMidiEvent::note_on(at, 0, pitch, 90, 0, 0);
+        let assigned = strikes();
+        let mut a = vec![on(50_000, 60)];
+        let mut b = vec![on(50_400, 60)];
+        let find = |a: &mut _, b: &mut _, now| played(&mut [a, b], &assigned, now);
+        // Its echo on an assigned port may still be on the way.
+        assert_eq!(find(&mut a, &mut b, 55_000), None);
+        assert_eq!(find(&mut a, &mut b, 70_000), Some(0));
+        // "a" gets a part, which reports its strikes. "b" repeated the press.
+        assigned[60].store(50_000, Ordering::Relaxed);
+        a.clear();
+        assert_eq!(find(&mut a, &mut b, 70_000), None);
+        assert!(b.is_empty());
+        // Someone else plays the same key later.
+        b.push(on(150_000, 60));
+        assert_eq!(find(&mut a, &mut b, 170_000), Some(1));
+        assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn a_pedal_pressed_before_the_first_note_is_kept() {
+        let cc =
+            |controller, value| TimestampedMidiEvent::new(1, [0xb0, controller, value], 3, 0, 0);
+        let off = TimestampedMidiEvent::note_off(1, 0, 60, 0, 0, 0);
+        let mut events = vec![
+            cc(64, 127),
+            cc(1, 9),
+            cc(67, 80),
+            off,
+            cc(64, 90),
+            cc(67, 0),
+        ];
+        assert_eq!(played(&mut [&mut events], &strikes(), 90_000), None);
+        assert_eq!(events, [cc(64, 90)]);
+    }
+
+    #[test]
+    fn events_before_the_part_reach_it_in_order_and_not_in_the_past() -> Result<(), String> {
+        let (mut tx, inbox) = rtrb::RingBuffer::new(8);
+        let heard = Arc::new(AtomicCell::new(Vec::new()));
+        let output = heard.clone();
+        let audio: AudioPush = Box::new(move |event| {
+            let mut all: Vec<TimestampedMidiEvent> = output.take();
+            all.push(event);
+            output.store(all);
+        });
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut worker, _updates) =
+            RecordingWorker::start(None, root.path().to_owned()).map_err(|e| e.to_string())?;
+        let recording = worker.connect_at(1, 2, 0).map_err(|e| e.to_string())?;
+        let (fanout, _visual) = HardwareMidiFanout::new(audio, recording, 8);
+        let struck = strikes();
+        let mut sink = Sink {
+            router: keyboards(&["a", "b"]).router("b")?,
+            fanout,
+            port: 2,
+            strikes: struck.clone(),
+            since: 100,
+            inbox: Some(inbox),
+        };
+        for (at, pitch) in [(80, 60), (140, 62)] {
+            let event = TimestampedMidiEvent::note_on(at, 0, pitch, 90, 0, 0);
+            tx.push(event).map_err(|e| e.to_string())?;
+        }
+        sink.catch_up();
+        let heard: Vec<_> = heard
+            .take()
+            .iter()
+            .map(|e| (e.monotonic_us, e.bytes, e.port_id))
+            .collect();
+        // The second part plays on channel 2.
+        assert_eq!(heard, [(100, [0x91, 60, 90], 2), (140, [0x91, 62, 90], 2)]);
+        assert_eq!(struck[60].load(Ordering::Relaxed), 80);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_connected_device_that_was_turned_off_is_ignored() {
+        let port = |id: &str| MidiPortInfo {
+            index: 0,
+            id: id.into(),
+            name: id.into(),
+        };
+        let ports = [port("a"), port("b"), port("new")];
+        let old = keyboards(&["a", "b", "unplugged"]);
+        let mut layout = keyboards(&["a"]);
+        remember_ignored(&old, &mut layout, &ports);
+        assert_eq!(layout.ignored, ["b"]);
+        // Turning it on again forgets that.
+        let mut back = keyboards(&["a", "b"]);
+        back.ignored.clone_from(&layout.ignored);
+        remember_ignored(&layout, &mut back, &ports);
+        assert!(back.ignored.is_empty());
+    }
+
+    #[test]
+    fn a_second_keyboard_leaves_the_first_ones_channel_alone() -> Result<(), String> {
+        let (one, two) = (keyboards(&["a"]), keyboards(&["a", "b"]));
+        let (old, new) = (one.router("a")?, two.router("a")?);
+        assert!(!old.same_routes(&new));
+        assert!(old.same_routes_on(&new, 1));
+        assert!(!old.same_routes_on(&new, 0b11));
         Ok(())
     }
 }

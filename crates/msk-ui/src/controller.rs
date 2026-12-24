@@ -71,7 +71,7 @@ use msk_scene::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 pub(crate) use timeline::DisplayTarget;
 
 /// Folder for recordings, saved clips and recovered takes. An app started from
@@ -355,6 +355,16 @@ impl IndexedSong {
         })
     }
 
+    /// Until the player chooses. Several parts, such as the two hands of a piano,
+    /// each get their own color and marker.
+    fn coloring(&self) -> ColoringMode {
+        if self.styles.len() > 1 {
+            ColoringMode::Part
+        } else {
+            ColoringMode::default()
+        }
+    }
+
     fn set_visibility(&mut self, index: Option<usize>) {
         match index {
             Some(i) => {
@@ -424,6 +434,13 @@ pub struct AppController {
     midi_ports: Vec<MidiPortInfo>,
     inputs: Vec<LiveInput>,
     input_revision: u64,
+    /// Nothing is assigned or saved yet, so the app picks the keyboard.
+    auto_inputs: bool,
+    input_retry: Option<Instant>,
+    listeners: Vec<inputs::Listener>,
+    strikes: inputs::Strikes,
+    arranging: std::sync::Weak<()>,
+    listen_task: Option<Task<()>>,
     midi_wake_task: Option<Task<()>>,
     pc_held: HeldMidi,
 
@@ -540,6 +557,12 @@ impl AppController {
             midi_ports,
             inputs: Vec::new(),
             input_revision: 0,
+            auto_inputs: false,
+            input_retry: None,
+            listeners: Vec::new(),
+            strikes: inputs::strikes(),
+            arranging: std::sync::Weak::new(),
+            listen_task: None,
             midi_wake_task: None,
             pc_held: HeldMidi::default(),
             recorder,
@@ -768,16 +791,7 @@ impl AppController {
         self.cached_telemetry = telemetry;
         self.refresh_app_nap_guard();
 
-        let local = timeline::Timing::local(&telemetry, self.control_interval);
-        let capture = timeline::Timing::capture(
-            &telemetry,
-            self.audio
-                .as_ref()
-                .and_then(|(_, stream)| stream.master_output_latency_us()),
-            self.engine_monitor(),
-            self.capture_interval,
-            self.capture.offset_ms,
-        );
+        let [local, capture] = self.timings();
         self.timeline
             .follow(&telemetry, self.requested_playing.is_none());
         self.timeline.advance(
@@ -799,6 +813,44 @@ impl AppController {
                 .filter(|_| telemetry.is_playing)
                 .unwrap_or(telemetry.song_position_us);
         }
+    }
+
+    /// Delays of the control window and ViewOnly.
+    fn timings(&self) -> [timeline::Timing; 2] {
+        let telemetry = &self.cached_telemetry;
+        [
+            timeline::Timing::local(telemetry, self.control_interval),
+            timeline::Timing::capture(
+                telemetry,
+                self.audio
+                    .as_ref()
+                    .and_then(|(_, stream)| stream.master_output_latency_us()),
+                self.engine_monitor(),
+                self.capture_interval,
+                self.capture.offset_ms,
+            ),
+        ]
+    }
+
+    /// Call when a window draws, right before reading its frame.
+    pub(crate) fn present(&mut self, target: DisplayTarget) {
+        let [local, capture] = self.timings();
+        let (timing, interval) = match target {
+            DisplayTarget::Local => (local, self.control_interval),
+            DisplayTarget::ViewOnly => (capture, self.capture_interval),
+        };
+        self.timeline.present(
+            target,
+            &timeline::Tick {
+                now: self.clock.now_us(),
+                config: &self.visualizer_config,
+                channels: self.input_layout.visible_channels(),
+                song: self.song.as_ref(),
+                manual_ms: self.manual_av_offset_ms,
+            },
+            timing,
+            interval,
+        );
     }
 
     pub(crate) fn visual_frame(&self, target: DisplayTarget) -> VisualFrame<'_> {
@@ -1001,12 +1053,18 @@ impl AppController {
             let _ = this.update(cx, |controller, cx| {
                 controller.smf_load = None;
                 let installed = result.and_then(|(song, sound)| {
+                    let raised = song.playback.smf.raised_strikes;
                     controller.install_loaded_smf(song, label.clone())?;
-                    Ok(sound)
+                    Ok((sound, raised))
                 });
                 match installed {
-                    Ok(sound) => {
+                    Ok((sound, raised)) => {
                         controller.status_message = format!("Loaded MIDI · {label}");
+                        if raised > 0 {
+                            controller.status_message.push_str(&format!(
+                                ". Raised {raised} nearly silent notes to the level around them"
+                            ));
+                        }
                         controller.follow_song(Some(path), sound, cx);
                     }
                     Err(err) => {
@@ -1034,12 +1092,7 @@ impl AppController {
             self.requested_playing = Some(false);
         }
         if !self.coloring_chosen {
-            // The demo shows its two hands apart.
-            self.visualizer_config.coloring_mode = if name == DEMO_NAME {
-                ColoringMode::Part
-            } else {
-                ColoringMode::default()
-            };
+            self.visualizer_config.coloring_mode = song.coloring();
         }
         self.song = Some(song);
         self.song_generation = self.song_generation.wrapping_add(1);
@@ -2132,10 +2185,8 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
         let mut last_drops = 0;
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let connected = this.update(cx, |controller, _| {
-                (!controller.input_layout.parts.is_empty()).then_some(controller.input_revision)
-            });
-            let ports = if let Ok(Some(revision)) = connected {
+            let revision = this.update(cx, |controller, _| controller.input_revision);
+            let ports = if let Ok(revision) = revision {
                 cx.background_spawn(async move { list_input_ports().ok().map(|ports| (revision, ports)) })
                     .await
             } else {
@@ -2151,6 +2202,7 @@ fn spawn_maintenance_task(cx: &mut Context<AppController>) -> Task<()> {
                     }
                     cx.notify();
                 }
+                controller.settle_inputs(cx);
                 let prev_playing = controller.cached_telemetry.is_playing;
                 controller.run_maintenance();
                 controller.check_master_health(cx);
@@ -2215,6 +2267,30 @@ mod tests {
             assert_eq!(pc_key_to_midi_pitch(label), pitch);
             assert_eq!(pc_key_to_midi_pitch(&label.to_lowercase()), pitch);
         }
+    }
+
+    #[test]
+    fn a_song_with_several_parts_starts_with_a_color_and_marker_for_each() -> Result<(), UiError> {
+        use msk_midi::{SmfWriteEvent, load_smf_bytes, write_smf_960_multitrack};
+        // Two hands on one channel, as notation programs write a piano.
+        let hand = |pitch| {
+            [(0, 80), (960, 0)].map(|(tick, velocity)| SmfWriteEvent {
+                tick,
+                event: TimestampedMidiEvent::note_on(0, 0, pitch, velocity, 0, 0),
+            })
+        };
+        let song = |hands: &[Vec<SmfWriteEvent>]| -> Result<_, UiError> {
+            IndexedSong::new(load_smf_bytes(&write_smf_960_multitrack(hands, &[], &[])?)?)
+        };
+        let both = song(&[hand(72).to_vec(), hand(48).to_vec()])?;
+        assert_eq!(both.coloring(), ColoringMode::Part);
+        let markers: Vec<_> = (0..2)
+            .map(|part| both.coloring().palette_index(part, 0, 0))
+            .map(|index| both.styles[0].style.marker_at(index))
+            .collect();
+        assert_ne!(markers[0], markers[1]);
+        assert_eq!(song(&[hand(72).to_vec()])?.coloring(), ColoringMode::default());
+        Ok(())
     }
 
     #[test]

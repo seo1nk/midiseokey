@@ -202,6 +202,10 @@ fn rgba(color: Hsla) -> [f32; 4] {
 }
 
 impl Canvas for Picture {
+    fn pixel(&self) -> f32 {
+        1. / self.size.scale()
+    }
+
     fn bordered(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -358,5 +362,116 @@ impl Canvas for Picture {
         ];
         paint(self);
         self.clip = outer;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visualizer::paint_scene;
+    use msk_core::{Rgba, SmfNoteSpan};
+    use msk_scene::{FlowMode, NoteStyle, Viewport, VisualizerConfig, VisualizerProjector};
+
+    /// What notes look like at `time`, seen from their top row.
+    fn look(projector: &VisualizerProjector, notes: &[SmfNoteSpan], time: u64) -> Vec<Shape> {
+        let scene = projector.project_smf(notes, time, 0.);
+        let empty = projector.project_smf(&[], time, 0.);
+        let mut pictures = [&empty, &scene].map(|scene| {
+            let mut picture = Picture::new(VideoSize::FullHd);
+            let bounds = picture.bounds();
+            paint_scene(bounds, scene, Rgba::TRANSPARENT, &mut picture);
+            picture.shapes
+        });
+        let mut shapes = std::mem::take(&mut pictures[1]);
+        shapes.retain(|shape| !pictures[0].contains(shape));
+        let top = shapes.iter().map(|s| s.shape[1]).fold(f32::MAX, f32::min);
+        for shape in &mut shapes {
+            shape.area = [0.; 4];
+            // A diamond is not rounded and keeps its fraction of a pixel.
+            shape.shape[1] = ((shape.shape[1] - top) * 64.).round();
+        }
+        shapes
+    }
+
+    #[test]
+    fn equal_strikes_look_equal_on_black_and_white_keys() -> Result<(), msk_scene::SceneError> {
+        for (width, height) in [(1_283., 747.), (1_920., 1_080.), (960., 580.)] {
+            let viewport = Viewport::new(width, height, 0.2)?;
+            let projector = VisualizerProjector::new(viewport, VisualizerConfig::default())?;
+            let sizes = [60, 61, 65, 70].map(|pitch| {
+                let note = SmfNoteSpan {
+                    start_us: 5_000_000,
+                    end_us: 5_300_000,
+                    track_index: 0,
+                    channel: 0,
+                    pitch,
+                    velocity_norm: 0.7,
+                };
+                let shapes = look(&projector, &[note], 6_600_000);
+                shapes
+                    .iter()
+                    .map(|s| (s.shape[2], s.shape[3]))
+                    .collect::<Vec<_>>()
+            });
+            assert!(!sizes[0].is_empty());
+            assert!(sizes.iter().all(|s| *s == sizes[0]), "{sizes:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_keeps_every_pixel_of_its_shape_on_its_way() -> Result<(), msk_scene::SceneError> {
+        // A window of any size at 144 pictures per second.
+        for (flow_mode, note_style) in [
+            (FlowMode::Rising, NoteStyle::LightStrings),
+            (FlowMode::Falling, NoteStyle::LightStrings),
+            (FlowMode::Falling, NoteStyle::Bars),
+        ] {
+            let config = VisualizerConfig {
+                flow_mode,
+                note_style,
+                ..Default::default()
+            };
+            let viewport = Viewport::new(1_283., 747., 0.2)?;
+            let projector = VisualizerProjector::new(viewport, config)?;
+            for (pitch, length) in [(60, 700_000), (61, 90_000), (96, 433_000)] {
+                let note = SmfNoteSpan {
+                    start_us: 5_000_000,
+                    end_us: 5_000_000 + length,
+                    track_index: 0,
+                    channel: 0,
+                    pitch,
+                    velocity_norm: 0.7,
+                };
+                // Between the keyboard and the far edge.
+                let from = match flow_mode {
+                    FlowMode::Rising => note.end_us + 1_550_000,
+                    FlowMode::Falling => 4_700_000,
+                };
+                let looks: Vec<_> = (0..90)
+                    .map(|n| look(&projector, &[note], from - n * 6_944))
+                    .collect();
+                assert!(!looks[0].is_empty());
+                let changes = looks.windows(2).filter(|w| w[0] != w[1]).count();
+                assert_eq!(changes, 0, "{flow_mode:?} {note_style:?} {pitch}");
+            }
+            // Notes that start at any time move as one picture.
+            let notes = [(60, 0), (64, 37_123), (67, 91_457)].map(|(pitch, late)| SmfNoteSpan {
+                start_us: 5_000_000 + late,
+                end_us: 5_200_000 + late,
+                track_index: 0,
+                channel: 0,
+                pitch,
+                velocity_norm: 0.7,
+            });
+            let from = match flow_mode {
+                FlowMode::Rising => 6_600_000,
+                FlowMode::Falling => 4_700_000,
+            };
+            let mut looks = (0..90).map(|n| look(&projector, &notes, from - n * 6_944));
+            let first = looks.next();
+            assert!(looks.all(|look| Some(&look) == first.as_ref()));
+        }
+        Ok(())
     }
 }

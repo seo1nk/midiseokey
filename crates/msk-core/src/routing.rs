@@ -27,6 +27,9 @@ pub struct InputLayout {
     pub parts: Vec<Part>,
     /// Additional pedal assignments.
     pub pedals: Vec<PedalInput>,
+    /// Devices turned off on purpose. Playing one does not add a part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 impl InputLayout {
@@ -259,10 +262,20 @@ pub struct InputRouter {
 impl InputRouter {
     /// Compare effective destinations without considering pending velocity prefixes.
     pub fn same_routes(&self, other: &Self) -> bool {
+        self.same_routes_on(other, u16::MAX)
+    }
+
+    /// Compare only the source channels set in `channels`. If they agree,
+    /// notes held on those channels survive a change of tables.
+    pub fn same_routes_on(&self, other: &Self, channels: u16) -> bool {
         self.channels
             .iter()
             .zip(other.channels.iter())
-            .all(|(a, b)| a.notes == b.notes && a.controls == b.controls && a.pedals == b.pedals)
+            .enumerate()
+            .filter(|(ch, _)| channels & (1 << ch) != 0)
+            .all(|(_, (a, b))| {
+                a.notes == b.notes && a.controls == b.controls && a.pedals == b.pedals
+            })
     }
 
     /// Emit matching channel messages without allocating or locking.

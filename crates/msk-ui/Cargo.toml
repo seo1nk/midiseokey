@@ -19,6 +19,7 @@ msk-midi.workspace = true
 msk-plugin.workspace = true
 msk-scene.workspace = true
 raw-window-handle.workspace = true
+rtrb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -41,7 +42,6 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["CA
 
 [dev-dependencies]
 png = "0.18"
-rtrb.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack"] }

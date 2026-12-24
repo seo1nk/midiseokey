@@ -166,6 +166,10 @@ impl Stage {
             *r = sample(*r);
             peak[0] = peak[0].max(l.abs());
             peak[1] = peak[1].max(r.abs());
+            // Beyond full scale, Windows would turn everything down for a moment,
+            // new notes included.
+            *l = l.clamp(-1., 1.);
+            *r = r.clamp(-1., 1.);
         }
         let decay = if gain == 0. {
             0.

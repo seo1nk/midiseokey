@@ -65,6 +65,9 @@ pub struct LoadedSmf {
     pub total_ticks: u64,
     /// Total file length in song microseconds (`1.0x` nominal speed).
     pub duration_us: u64,
+    /// Strikes that the file gives almost no strength in the middle of normal
+    /// music. They were raised to the level around them.
+    pub raised_strikes: usize,
 }
 
 impl LoadedSmf {
@@ -284,7 +287,14 @@ pub fn load_smf_bytes(data: &[u8]) -> Result<LoadedSmf, MidiError> {
         });
     }
 
+    // The player's own touch in a recording stays as it is.
+    let raised_strikes = if recording_keys.iter().all(Option::is_none) {
+        raise_lost_strikes(&mut events)
+    } else {
+        0
+    };
     let mut notes = build_note_spans(&mut events, tempo_map.tick_to_us(max_tick));
+    release_before_strike(&mut events);
     notes.sort_by_key(|n| (n.start_us, n.pitch, n.track_index));
 
     let last_note_end = notes.iter().map(|n| n.end_us).max().unwrap_or(0);
@@ -305,7 +315,86 @@ pub fn load_smf_bytes(data: &[u8]) -> Result<LoadedSmf, MidiError> {
         notes,
         total_ticks: max_tick,
         duration_us,
+        raised_strikes,
     })
+}
+
+/// Raises strikes that a score program exported with next to no strength.
+///
+/// Some programs write accented notes with velocity 1. The strongest beats of
+/// the song are then missing. Such files use a few fixed strengths, unlike a
+/// performance, whose faint touches are real. Therefore a faint strike counts
+/// as lost only between normal strikes of few different strengths.
+fn raise_lost_strikes(events: &mut [SmfTimelineEvent]) -> usize {
+    const FAINT: u8 = 10;
+    const NORMAL: u8 = 40;
+    const NEAR: usize = 8;
+    const STRENGTHS: usize = 6;
+
+    let mut tracks: HashMap<u16, Vec<(usize, u8)>> = HashMap::new();
+    for (index, ev) in events.iter().enumerate() {
+        // Channel 10 holds drums, where ghost notes are common.
+        if let ParsedMidiMessage::NoteOn {
+            channel, velocity, ..
+        } = ev.event.parse()
+            && velocity > 0
+            && channel != 9
+        {
+            tracks
+                .entry(ev.track_index)
+                .or_default()
+                .push((index, velocity));
+        }
+    }
+    let mut raised = 0;
+    for strikes in tracks.values() {
+        for (n, _) in strikes.iter().enumerate().filter(|(_, s)| s.1 <= FAINT) {
+            let normal = |s: &&(usize, u8)| s.1 > FAINT;
+            let before = strikes[..n].iter().rev().filter(normal).take(NEAR);
+            let after = strikes[n..].iter().filter(normal).take(NEAR);
+            let mut near: Vec<u8> = before.chain(after).map(|s| s.1).collect();
+            near.sort_unstable();
+            let level = near.get(near.len() / 2).copied().unwrap_or(0);
+            let count = near.len();
+            near.dedup();
+            if count >= NEAR && near.len() <= STRENGTHS && level >= NORMAL {
+                events[strikes[n].0].event.bytes[2] = level;
+                raised += 1;
+            }
+        }
+    }
+    raised
+}
+
+/// Two hands can hand over a key at the same instant on one channel. The hand
+/// that lets go must come first, or its release would end the other's new note.
+fn release_before_strike(events: &mut [SmfTimelineEvent]) {
+    for group in events.chunk_by_mut(|a, b| a.tick == b.tick) {
+        for n in 1..group.len() {
+            let (ParsedMidiMessage::NoteOff { channel, pitch, .. }
+            | ParsedMidiMessage::NoteOn {
+                channel,
+                pitch,
+                velocity: 0,
+            }) = group[n].event.parse()
+            else {
+                continue;
+            };
+            let track = group[n].track_index;
+            let strike = |ev: &SmfTimelineEvent| {
+                matches!(ev.event.parse(), ParsedMidiMessage::NoteOn { channel: c, pitch: p, velocity }
+                    if (c, p, velocity > 0) == (channel, pitch, true))
+            };
+            let Some(first) = group[..n].iter().position(strike) else {
+                continue;
+            };
+            // A note without length belongs to one hand and keeps its order.
+            let own = |ev: &SmfTimelineEvent| ev.track_index == track && strike(ev);
+            if !group[..n].iter().any(own) {
+                group[first..=n].rotate_right(1);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -680,6 +769,68 @@ mod tests {
         CC_HIGH_RES_VELOCITY, CC_SUSTAIN, combine_velocity_14bit, normalize_velocity_14bit,
     };
 
+    /// One track of `(tick, pitch, velocity)`, where velocity 0 is a release.
+    fn hand(events: &[(u64, u8, u8)]) -> Vec<SmfWriteEvent> {
+        events
+            .iter()
+            .map(|&(tick, pitch, velocity)| SmfWriteEvent {
+                tick,
+                event: TimestampedMidiEvent::note_on(0, 0, pitch, velocity, 0, 0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accents_exported_without_strength_get_the_level_around_them() -> Result<(), MidiError> {
+        let song = |strength: &dyn Fn(u64) -> u8| {
+            let strikes: Vec<_> = (0..24)
+                .flat_map(|n| [(n * 480, 60, strength(n)), (n * 480 + 240, 60, 0)])
+                .collect();
+            load_smf_bytes(&write_smf_960_multitrack(&[hand(&strikes)], &[], &[])?)
+        };
+        let score = song(&|n| if n % 8 == 4 { 1 } else { 80 })?;
+        assert_eq!(score.raised_strikes, 3);
+        assert!(score.notes.iter().all(|n| n.velocity_norm > 0.6));
+        // A player's touch varies, a fade is meant and a quiet song has no gap.
+        let player = song(&|n| {
+            if n % 8 == 4 {
+                1
+            } else {
+                60 + (n * 7 % 23) as u8
+            }
+        })?;
+        assert_eq!(player.raised_strikes, 0);
+        assert_eq!(song(&|n| 1 + 2 * n as u8)?.raised_strikes, 0);
+        assert_eq!(
+            song(&|n| if n % 8 == 4 { 1 } else { 20 })?.raised_strikes,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_handed_from_one_hand_to_the_other_keeps_sounding() -> Result<(), MidiError> {
+        let right = hand(&[(480, 60, 80), (960, 60, 0)]);
+        // The left hand lets go when the right one strikes, then plays a note
+        // without length, whose release must stay behind its strike.
+        let left = hand(&[(0, 60, 80), (480, 60, 0), (960, 72, 80), (960, 72, 0)]);
+        let song = load_smf_bytes(&write_smf_960_multitrack(&[right, left], &[], &[])?)?;
+        let order: Vec<_> = song
+            .events
+            .iter()
+            .filter_map(|ev| match ev.event.parse() {
+                ParsedMidiMessage::NoteOn {
+                    pitch, velocity, ..
+                } => Some((ev.tick, pitch, velocity > 0)),
+                ParsedMidiMessage::NoteOff { pitch, .. } => Some((ev.tick, pitch, false)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order[1..3], [(480, 60, false), (480, 60, true)]);
+        assert_eq!(order[4..], [(960, 72, true), (960, 72, false)]);
+        Ok(())
+    }
+
     #[test]
     fn recorded_parts_share_clock_and_keep_duplicate_names() -> Result<(), MidiError> {
         let names = ["鍵盤".to_owned(), "unused".to_owned(), "鍵盤".to_owned()];
@@ -729,8 +880,13 @@ mod tests {
             (1, TimestampedMidiEvent::note_on(10, 7, 60, 90, 0, 0)),
             (1, TimestampedMidiEvent::note_off(600_000, 7, 60, 0, 0, 0)),
         ];
-        let bytes =
-            write_recorded_parts(events.into_iter(), &names, &[], Some(100_000), Some(1_100_000))?;
+        let bytes = write_recorded_parts(
+            events.into_iter(),
+            &names,
+            &[],
+            Some(100_000),
+            Some(1_100_000),
+        )?;
         let loaded = load_smf_bytes(&bytes)?;
         assert_eq!(loaded.format, SmfFormat::Format0);
         assert_eq!(loaded.track_names, [Some(names[1].clone())]);

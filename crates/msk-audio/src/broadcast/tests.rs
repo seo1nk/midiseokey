@@ -134,14 +134,14 @@ fn uneven_host_blocks_reassemble_in_order_and_panic_keeps_new_notes() -> Result<
     let mut l = [0.; 128];
     let mut r = [0.; 128];
     for n in 0..4 {
-        feed.publish(&[n as f32; 512], &[-1.; 512]);
+        feed.publish(&[n as f32 * 0.25; 512], &[-1.; 512]);
     }
     reader.fill(&mut l, &mut r, 48_000);
     assert_eq!(r, [0.; 128]);
-    feed.publish(&[4.; 128], &[-1.; 128]);
+    feed.publish(&[1.; 128], &[-1.; 128]);
     for n in 0..17 {
         reader.fill(&mut l, &mut r, 48_000);
-        assert_eq!(l, [(n / 4) as f32; 128]);
+        assert_eq!(l, [(n / 4) as f32 * 0.25; 128]);
         assert_eq!(r, [-1.; 128]);
     }
     assert_eq!(reader.bus.levels().errors, 0);
@@ -488,4 +488,13 @@ fn master_latency_covers_a_late_worker_and_recovers_after_a_gap() -> Result<(), 
     reader.track(head, 304_000, 256, 48_000, delay);
     assert_eq!(reported(&reader), 9_000);
     Ok(())
+}
+
+#[test]
+fn a_device_never_gets_more_than_full_scale_and_the_meter_still_shows_it() {
+    let bus = Bus::new(100, false, Default::default());
+    let (mut l, mut r) = ([1.4, 1., -0.99, f32::NAN], [-3., 0.2, -1., 0.]);
+    let peaks = Stage::default().process(&bus, 48_000, &mut l, &mut r);
+    assert_eq!((l, r), ([1., 1., -0.99, 0.], [-1., 0.2, -1., 0.]));
+    assert_eq!(peaks, [1.4, 3.]);
 }

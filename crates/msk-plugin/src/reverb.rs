@@ -10,8 +10,10 @@ use crate::processor::{
     RealtimeAudioProcessor, SampleAccurateEvent, validate_prepare_params,
 };
 
-/// Initial reverb level in percent, shared with the control surface.
-pub const DEFAULT_WET_PERCENT: u8 = 22;
+/// Initial reverb level in percent, shared with the control surface. About
+/// 12 dB under a dense piano song, so that quiet notes stay clear.
+pub const DEFAULT_WET_PERCENT: u8 = 10;
+const DEFAULT_ROOM_SIZE: f32 = 0.6;
 
 /// Parameter ID: Wet/Dry mix (`0.0` = dry, `1.0` = 100% wet).
 pub const REVERB_PARAM_WET: u32 = 0;
@@ -121,13 +123,13 @@ impl Default for BuiltInReverbProcessor {
 }
 
 impl BuiltInReverbProcessor {
-    /// Creates a concert hall reverb with balanced piano defaults (`wet = 0.22`, `room = 0.78`).
+    /// Creates a concert hall reverb with balanced piano defaults (`wet = 0.10`, `room = 0.60`).
     #[must_use]
     pub fn new() -> Self {
         let mut r = Self {
             sample_rate: 48_000.0,
             wet: DEFAULT_WET_PERCENT as f32 / 100.0,
-            room_size: 0.78,
+            room_size: DEFAULT_ROOM_SIZE,
             damping: 0.45,
             width: 0.85,
             combs_l: Vec::new(),

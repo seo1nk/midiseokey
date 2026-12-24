@@ -61,7 +61,8 @@ struct PianoVoice {
     age_counter: u64,
     key_held: bool,
     sostenuto_latched: bool,
-    restruck: bool,
+    /// The damper fell on this note. Pressing the pedal again cannot revive it.
+    damped: bool,
     samples: &'static [i16],
     position: f64,
     step: f64,
@@ -113,7 +114,7 @@ impl PianoVoice {
         self.pitch = pitch;
         self.key_held = true;
         self.sostenuto_latched = false;
-        self.restruck = false;
+        self.damped = false;
         let key = ((f32::from(pitch) - 21.0) / 87.0).clamp(0.0, 1.0);
         let pan = (key * 2.0 - 1.0) * 0.38;
         (self.pan_right, self.pan_left) = ((1.0 + pan) * FRAC_PI_4).sin_cos();
@@ -146,7 +147,7 @@ impl PianoVoice {
 
     fn mix(&mut self, left: &mut [f32], right: &mut [f32], bend: f32, pedal: f32) {
         // The scheduler splits the range at every MIDI event, including CCs.
-        let lift = if self.restruck {
+        let lift = if self.damped {
             0.0
         } else if self.key_held || self.sostenuto_latched {
             1.0
@@ -328,7 +329,7 @@ impl BuiltInPianoProcessor {
                         && v.channel == ch
                         && v.pitch == pitch & 0x7F
                     {
-                        v.restruck = true;
+                        v.damped = true;
                     }
                 }
                 let slot = self.allocate_voice_slot(ch, pitch & 0x7F, hardware);
@@ -367,6 +368,7 @@ impl BuiltInPianoProcessor {
                 match controller {
                     CC_SUSTAIN => {
                         state.sustain = norm;
+                        self.drop_dampers(ch, hardware);
                     }
                     CC_SOSTENUTO => {
                         let now_down = value >= 64;
@@ -390,6 +392,7 @@ impl BuiltInPianoProcessor {
                                     v.sostenuto_latched = false;
                                 }
                             }
+                            self.drop_dampers(ch, hardware);
                         }
                     }
                     CC_SOFT => {
@@ -402,6 +405,7 @@ impl BuiltInPianoProcessor {
                                 v.sostenuto_latched = false;
                             }
                         }
+                        self.drop_dampers(ch, hardware);
                     }
                     CC_ALL_NOTES_OFF => {
                         for v in &mut self.voices {
@@ -438,6 +442,23 @@ impl BuiltInPianoProcessor {
             | PluginEventKind::PolyPressure { .. }
             | PluginEventKind::ChannelPressure { .. }
             | PluginEventKind::ParameterChange { .. } => {}
+        }
+    }
+
+    /// A pedal that comes all the way up ends the notes of released keys, even
+    /// if it is down again at once. Files often change the pedal within 1 ms.
+    fn drop_dampers(&mut self, channel: usize, hardware: bool) {
+        if damper_lift(self.controls[usize::from(hardware)][channel].sustain) > 0. {
+            return;
+        }
+        for v in &mut self.voices {
+            if v.hardware == hardware
+                && usize::from(v.channel) == channel
+                && !v.key_held
+                && !v.sostenuto_latched
+            {
+                v.damped = true;
+            }
         }
     }
 
@@ -688,8 +709,8 @@ mod tests {
             }
             assert!(rms(&l) > 0.001);
             piano.process(&mut l, &mut r, &[on], &ctx);
-            assert!(piano.voices[0].restruck);
-            assert!(!piano.voices[1].restruck);
+            assert!(piano.voices[0].damped);
+            assert!(!piano.voices[1].damped);
             for _ in 0..(rate as usize * 2 / 512) {
                 piano.process(&mut l, &mut r, &[], &ctx);
             }
@@ -783,6 +804,39 @@ mod tests {
 
         assert!(rms_full > rms_half, "full ({rms_full}) > half ({rms_half})");
         assert!(rms_half > rms_up, "half ({rms_half}) > up ({rms_up})");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pedal_change_within_a_millisecond_ends_old_notes_but_not_held_ones()
+    -> Result<(), PluginError> {
+        let ctx = ProcessTransportContext::new(48_000.0);
+        let mut p = BuiltInPianoProcessor::new();
+        p.prepare(48_000.0, 512)?;
+        let (mut l, mut r) = ([0.0; 512], [0.0; 512]);
+        let pedal = |at, value| SampleAccurateEvent::control_change(at, 0, CC_SUSTAIN, value);
+        p.process(
+            &mut l,
+            &mut r,
+            &[
+                pedal(0, 127),
+                SampleAccurateEvent::note_on(0, 0, 48, 0.8),
+                SampleAccurateEvent::note_on(0, 0, 55, 0.8),
+                SampleAccurateEvent::note_off(100, 0, 48, 0.0),
+                // Half way up still keeps the note.
+                pedal(200, 60),
+                pedal(220, 127),
+            ],
+            &ctx,
+        );
+        assert!(!p.voices[0].damped);
+        p.process(&mut l, &mut r, &[pedal(100, 0), pedal(126, 127)], &ctx);
+        assert!(p.voices[0].damped && !p.voices[1].damped);
+        for _ in 0..180 {
+            p.process(&mut l, &mut r, &[], &ctx);
+        }
+        assert!(!p.voices[0].active);
+        assert!(p.voices[1].active);
         Ok(())
     }
 
